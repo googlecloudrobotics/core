@@ -26,7 +26,8 @@ spec:
           registry={{ .Values.registry }},\
           deploy_environment={{ .Values.deploy_environment }},\
           region={{ .Values.region }},\
-          use_tv_verbose={{ .Values.use_tv_verbose }}"
+          use_tv_verbose={{ .Values.use_tv_verbose }},\
+          use_gateway={{ .Values.use_gateway }}"
         - --webhook-port=9876
         - --cert-dir=/tls
         - --trace-stackdriver-project-id={{ .Values.project }}

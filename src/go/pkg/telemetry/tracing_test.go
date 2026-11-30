@@ -19,7 +19,10 @@ import (
 	"net/http"
 	"testing"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -119,6 +122,97 @@ func TestIgnoreHealthAndMetrics(t *testing.T) {
 		}
 		if got := IgnoreHealthAndMetrics(req); got != tc.want {
 			t.Errorf("IgnoreHealthAndMetrics(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestSetupOTLPTracing_InvalidEndpoint(t *testing.T) {
+	invalid := []string{
+		"",
+		"otel-collector:4317",
+		"127.0.0.1:4317",
+		"grpc://otel-collector:4317",
+		"http://",
+		"https://:4317",
+		"http:otel-collector:4317",
+	}
+	for _, endpoint := range invalid {
+		t.Run(fmt.Sprintf("%q", endpoint), func(t *testing.T) {
+			if _, err := SetupOTLPTracing(t.Context(), endpoint, "test-service", 1.0); err == nil {
+				t.Errorf("SetupOTLPTracing(%q) succeeded, want error", endpoint)
+			}
+		})
+	}
+}
+
+func TestSetupOTLPTracing(t *testing.T) {
+	endpoints := []string{
+		"http://127.0.0.1:4317",
+		"https://127.0.0.1:4317",
+	}
+	for _, endpoint := range endpoints {
+		t.Run(endpoint, func(t *testing.T) {
+			prev := otel.GetTracerProvider()
+			t.Cleanup(func() { otel.SetTracerProvider(prev) })
+
+			tp, err := SetupOTLPTracing(t.Context(), endpoint, "test-service", 0.0)
+			if err != nil {
+				t.Fatalf("SetupOTLPTracing(%q) failed: %v", endpoint, err)
+			}
+			if got := otel.GetTracerProvider(); got != tp {
+				t.Errorf("otel.GetTracerProvider() = %v, want %v", got, tp)
+			}
+			_, span := tp.Tracer("test").Start(t.Context(), "unsampled")
+			if span.SpanContext().IsSampled() {
+				t.Errorf("span with probability 0.0 was sampled")
+			}
+			span.End()
+			if err := tp.Shutdown(t.Context()); err != nil {
+				t.Errorf("tp.Shutdown() failed: %v", err)
+			}
+		})
+	}
+}
+
+func TestInitTracerProvider_ExplicitAttributesOverrideEnv(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "gcp.project_id=env-project,service.name=env-service,custom.key=env-value")
+
+	prev := otel.GetTracerProvider()
+	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+
+	exporter := tracetest.NewInMemoryExporter()
+	tp := initTracerProvider(t.Context(), exporter, "flag-service", 1.0, nil, gcpProjectKey.String("flag-project"))
+	t.Cleanup(func() {
+		_ = tp.Shutdown(t.Context())
+	})
+
+	_, span := tp.Tracer("test").Start(t.Context(), "test-span")
+	span.End()
+	if err := tp.ForceFlush(t.Context()); err != nil {
+		t.Fatalf("ForceFlush() failed: %v", err)
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+	resSet := spans[0].Resource.Set()
+	tests := []struct {
+		key  attribute.Key
+		want string
+	}{
+		{key: gcpProjectKey, want: "flag-project"},
+		{key: attribute.Key("service.name"), want: "flag-service"},
+		{key: attribute.Key("custom.key"), want: "env-value"},
+	}
+	for _, tc := range tests {
+		val, ok := resSet.Value(tc.key)
+		if !ok {
+			t.Errorf("resource missing attribute %q", tc.key)
+			continue
+		}
+		if got := val.AsString(); got != tc.want {
+			t.Errorf("resource[%q] = %q, want %q", tc.key, got, tc.want)
 		}
 	}
 }
