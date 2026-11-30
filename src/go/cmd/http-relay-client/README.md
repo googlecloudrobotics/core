@@ -28,6 +28,7 @@ For the complete architecture, sequence diagrams, and scalability considerations
 - `--max_idle_conns_per_host`: Maximum number of idle (keep-alive) connections to keep per host (default: `50`).
 - `--disable_http2`: Disable HTTP/2 protocol usage (e.g. for channels that require HTTP/1.1 protocol upgrades such as SPDY) (default: `false`).
 - `--force_http2`: Force HTTP/2 transport usage (e.g. when relaying cleartext gRPC) (default: `false`).
+- `--ws_wire`: Keep a WebSocket tunnel to the relay server open, next to polling. A relay server that supports the tunnel uses it for requests instead of polling (default: `true`). See [WebSocket tunnel](../http-relay-server/README.md#websocket-tunnel).
 - `--disable_auth_for_remote`: Disable authentication when talking to the relay server for local testing (default: `false`).
 - `--trace-stackdriver-project-id`: If non-empty, uploads OpenTelemetry traces directly to this Google Cloud Project (default: `""`; mutually exclusive with `--trace-otlp-endpoint`).
 - `--trace-otlp-endpoint`: If non-empty, exports OpenTelemetry traces over OTLP gRPC to this collector endpoint URL, using plaintext for `http://` and TLS for `https://`, e.g. `http://otel-collector.monitoring.svc.cluster.local:4317` (default: `""`; mutually exclusive with `--trace-stackdriver-project-id`).

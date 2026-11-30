@@ -22,6 +22,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -104,12 +106,28 @@ type RelayEnv struct {
 
 // InMemoryRelayEnv holds an in-memory relay test environment backed by httptest.NewTestServer.
 type InMemoryRelayEnv struct {
-	Client   *http.Client
-	RelayURL string
+	Client      *http.Client
+	RelayURL    string
+	RelayServer *server.Server
 }
 
 type SetupRelayOptions struct {
 	SetupHTTPClients func(relayHTTPClient, backendHTTPClient *http.Client)
+	// WSWire connects relay client and relay server over the WebSocket tunnel
+	// as well. Tests that use it have to run in WSSyncTest.
+	WSWire bool
+}
+
+// WSSyncTest is synctest.Test for tests that use the WebSocket tunnel. yamux
+// keeps its timers in a package-level sync.Pool, and a timer of one bubble
+// must not be used in another one. Two garbage collections empty the pool.
+func WSSyncTest(t *testing.T, f func(t *testing.T)) {
+	t.Helper()
+	defer func() {
+		runtime.GC()
+		runtime.GC()
+	}()
+	synctest.Test(t, f)
 }
 
 // SetupInMemoryRelay creates an in-memory relay environment using httptest.NewTestServer,
@@ -119,6 +137,7 @@ func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler
 
 	relayServer := server.NewServer(server.Config{
 		BlockSize: 10 * 1024,
+		WSWire:    opts.WSWire,
 	})
 	relayTS := httptest.NewTestServer(t, relayServer.Handler())
 	backendTS := httptest.NewTestServer(t, backendHandler)
@@ -131,6 +150,15 @@ func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler
 	}
 	if opts.SetupHTTPClients != nil {
 		opts.SetupHTTPClients(relayHTTPClient, &backendHTTPClient)
+	}
+
+	config.WSWire = opts.WSWire
+	if opts.WSWire {
+		config.RelayScheme = "http"
+		config.RelayAddress = strings.TrimPrefix(relayTS.URL, "http://")
+		config.BackendScheme = "http"
+		config.BackendAddress = strings.TrimPrefix(backendTS.URL, "http://")
+		config.DisableAuthForRemote = true
 	}
 
 	relayClient := client.NewClient(config)
@@ -155,8 +183,9 @@ func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler
 	synctest.Wait()
 
 	return &InMemoryRelayEnv{
-		Client:   relayHTTPClient,
-		RelayURL: relayTS.URL,
+		Client:      relayHTTPClient,
+		RelayURL:    relayTS.URL,
+		RelayServer: relayServer,
 	}
 }
 

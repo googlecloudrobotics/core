@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -176,6 +177,94 @@ func TestHttpChunkedRequestBody(t *testing.T) {
 		}
 		if !bytes.Equal(observedResponse, expectedResponseBody) {
 			t.Errorf("received wrong response.\n\tExpected: %s\n\tObserved: %s", expectedResponseBody, observedResponse)
+		}
+	})
+}
+
+// setupTunnelRelay is setupRelay for a relay client that does not poll, so
+// that requests can only use the WebSocket tunnel. Tests that use it have to
+// run in rt.WSSyncTest.
+func setupTunnelRelay(t *testing.T, handler http.Handler) *rt.InMemoryRelayEnv {
+	t.Helper()
+
+	config := client.DefaultClientConfig()
+	config.NumPendingRequests = 0
+
+	return rt.SetupInMemoryRelay(t, config, handler, rt.SetupRelayOptions{WSWire: true})
+}
+
+func TestHttpRequestBodyOverWebSocketTunnel(t *testing.T) {
+	rt.WSSyncTest(t, func(t *testing.T) {
+		env := setupTunnelRelay(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			// The backend still works on the request after it has read it.
+			time.Sleep(time.Second)
+			w.Write(append([]byte("received: "), body...))
+		}))
+
+		relayAddress := fmt.Sprint(env.RelayURL, "/client/server_name/upload")
+		res, err := env.Client.Post(relayAddress, "text/plain", strings.NewReader("request body"))
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", relayAddress, err)
+		}
+		defer res.Body.Close()
+		got, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatalf("POST %s: reading the response failed: %v", relayAddress, err)
+		}
+		if want := "received: request body"; res.StatusCode != http.StatusOK || string(got) != want {
+			t.Errorf("POST %s = %d %q, want %d %q", relayAddress, res.StatusCode, got, http.StatusOK, want)
+		}
+	})
+}
+
+// TestHttpUpgradeOverWebSocketTunnel tests a request that the backend answers
+// with 101 Switching Protocols, like kubectl exec or a WebSocket.
+func TestHttpUpgradeOverWebSocketTunnel(t *testing.T) {
+	rt.WSSyncTest(t, func(t *testing.T) {
+		env := setupTunnelRelay(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, rw, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			defer conn.Close()
+			rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+			rw.Flush()
+			io.Copy(conn, rw)
+		}))
+
+		relayAddress := fmt.Sprint(env.RelayURL, "/client/server_name/echo")
+		req, err := http.NewRequest(http.MethodGet, relayAddress, nil)
+		if err != nil {
+			t.Fatalf("http.NewRequest(%s) failed: %v", relayAddress, err)
+		}
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "echo")
+		res, err := env.Client.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", relayAddress, err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("GET %s: status = %d, want %d", relayAddress, res.StatusCode, http.StatusSwitchingProtocols)
+		}
+		conn, ok := res.Body.(io.ReadWriter)
+		if !ok {
+			t.Fatalf("GET %s: body of the response is a %T, want a connection", relayAddress, res.Body)
+		}
+		for _, want := range []string{"ping", "pong"} {
+			if _, err := io.WriteString(conn, want); err != nil {
+				t.Fatalf("writing %q to the connection failed: %v", want, err)
+			}
+			got := make([]byte, len(want))
+			if _, err := io.ReadFull(conn, got); err != nil || string(got) != want {
+				t.Errorf("read %q, %v from the connection, want %q", got, err, want)
+			}
 		}
 	})
 }

@@ -51,6 +51,7 @@ import (
 	"golang.org/x/oauth2/google"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
 	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
 )
 
@@ -95,6 +96,7 @@ type ClientConfig struct {
 
 	DisableHttp2 bool
 	ForceHttp2   bool
+	WSWire       bool
 }
 
 type RelayServerError struct {
@@ -145,12 +147,14 @@ func DefaultClientConfig() ClientConfig {
 
 		DisableHttp2: false,
 		ForceHttp2:   false,
+		WSWire:       true,
 	}
 }
 
 type Client struct {
 	config ClientConfig
 	wg     sync.WaitGroup
+	ws     *wsRelay
 }
 
 func NewClient(config ClientConfig) *Client {
@@ -261,10 +265,29 @@ func (c *Client) Start(ctx context.Context) {
 		),
 	}
 
+	if c.config.WSWire {
+		wsClient, err := newWSHTTPClient(ctx, c.config)
+		if err != nil {
+			slog.Error("unable to set up credentials for the WebSocket tunnel to the relay-server", ilog.Err(err))
+			os.Exit(1)
+		}
+		c.ws = newWSRelay(c.config, wsClient, local.Transport)
+	}
+
 	c.StartWithClients(ctx, remote, local)
 }
 
 func (c *Client) StartWithClients(ctx context.Context, remote, local *http.Client) {
+	if c.ws == nil && c.config.WSWire {
+		// Start sets a client that speaks HTTP/1.1. A caller that brings its
+		// own clients has to make sure that remote does.
+		c.ws = newWSRelay(c.config, remote, local.Transport)
+	}
+	if c.ws != nil {
+		c.wg.Go(func() {
+			c.ws.run(ctx)
+		})
+	}
 	for i := 0; i < c.config.NumPendingRequests; i++ {
 		c.wg.Go(func() {
 			c.localProxyWorker(ctx, remote, local)
@@ -287,11 +310,25 @@ func (c *Client) getRequest(ctx context.Context, remote *http.Client, relayURL s
 		return nil, err
 	}
 
+	// See httprelay.ServerIDHeader.
+	var tunnelServerID string
+	if c.ws != nil {
+		tunnelServerID = c.ws.tunnelServerID()
+	}
+	if tunnelServerID != "" {
+		req.Header.Set(httprelay.ServerIDHeader, tunnelServerID)
+	}
+
 	resp, err := remote.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+
+	if id := resp.Header.Get(httprelay.ServerIDHeader); tunnelServerID != "" && id != "" && id != tunnelServerID {
+		c.ws.serverMoved(tunnelServerID)
+	}
+
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
