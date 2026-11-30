@@ -34,10 +34,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
 	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
@@ -79,11 +81,18 @@ type Config struct {
 	InactiveRequestTimeout time.Duration
 	// InactiveBackendTimeout is the timeout for inactive backends.
 	InactiveBackendTimeout time.Duration
+	// WSWire lets relay clients connect over a WebSocket yamux tunnel. Without
+	// it they fall back to HTTP polling.
+	WSWire bool
+	// MeterProvider records the metrics of the WebSocket tunnels. Without it
+	// they are not recorded.
+	MeterProvider metric.MeterProvider
 }
 
 type Server struct {
 	conf Config
 	b    *broker
+	ws   *wsRelay
 }
 
 func NewServer(conf Config) *Server {
@@ -102,6 +111,7 @@ func NewServer(conf Config) *Server {
 	s := &Server{
 		conf: conf,
 		b:    newBroker(),
+		ws:   newWSRelay(conf.MeterProvider),
 	}
 	return s
 }
@@ -384,6 +394,11 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if sess := s.ws.session(backendCtx.ServerName); sess != nil {
+		s.ws.serveHTTP(ctx, w, r, *backendCtx, sess)
+		return
+	}
+
 	body, err := s.readRequestBody(ctx, r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -489,6 +504,17 @@ func (s *Server) serverRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Missing server query parameter", http.StatusBadRequest)
 		return
 	}
+	if s.conf.WSWire {
+		w.Header().Set(httprelay.ServerIDHeader, s.ws.id)
+		if id := r.Header.Get(httprelay.ServerIDHeader); id != "" && id != s.ws.id {
+			// The relay client's tunnel is connected to another instance, e.g.
+			// because a load balancer moved the relay client here. Answer at
+			// once, so that it does not take a full poll until the relay
+			// client sees that and opens the tunnel again.
+			http.Error(w, "WebSocket tunnel is connected to another relay server instance", http.StatusRequestTimeout)
+			return
+		}
+	}
 	slog.Info("Relay client connected", slog.String("ServerName", server))
 
 	// Get pending request from client and sent as a reply to the relay-client.
@@ -562,6 +588,11 @@ func (s *Server) serverResponse(w http.ResponseWriter, r *http.Request) {
 	slog.Info("Relay client sent response", slog.String("ID", *br.Id))
 }
 
+// HasWSSession reports whether server currently has an active WebSocket tunnel.
+func (s *Server) HasWSSession(server string) bool {
+	return s.ws.session(server) != nil
+}
+
 func (s *Server) Start(ctx context.Context) {
 	addr := fmt.Sprintf(":%d", s.conf.Port)
 	ln, err := net.Listen("tcp", addr)
@@ -579,6 +610,13 @@ func (s *Server) Handler() http.Handler {
 	h.HandleFunc("/server/request", s.serverRequest)
 	h.HandleFunc("/server/requeststream", s.serverRequestStream)
 	h.HandleFunc("/server/response", s.serverResponse)
+	if s.conf.WSWire {
+		h.HandleFunc(httprelay.WSPath, s.ws.handleConnect)
+	} else {
+		h.HandleFunc(httprelay.WSPath, func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "WebSocket relay disabled", http.StatusNotFound)
+		})
+	}
 	h.Handle("/metrics", promhttp.Handler())
 
 	h2s := &http2.Server{}
@@ -609,6 +647,7 @@ func (s *Server) StartReaper(ctx context.Context) {
 }
 
 func (s *Server) StartOnListener(ctx context.Context, ln net.Listener) {
+	s.ws.stopping = ctx
 	h1s := &http.Server{
 		Handler: s.Handler(),
 		BaseContext: func(l net.Listener) context.Context {
@@ -637,6 +676,13 @@ func (s *Server) StartOnListener(ctx context.Context, ln net.Listener) {
 		ctx, cancel := context.WithTimeout(context.Background(), cleanShutdownTimeout)
 		defer cancel()
 		return h1s.Shutdown(ctx)
+	})
+	g.Go(func() error {
+		<-gCtx.Done()
+		// Shutdown does not wait for all connections that can have requests
+		// on tunnels, e.g. not for HTTP/2 ones.
+		s.ws.shutdown()
+		return nil
 	})
 
 	if err := g.Wait(); err != nil {
