@@ -93,7 +93,7 @@ func init() {
 	flag.StringVar(&stackdriverProjectID, "trace-stackdriver-project-id", "",
 		"If not empty, traces will be uploaded to this Google Cloud Project. Mutually exclusive with --trace-otlp-endpoint.")
 	flag.StringVar(&otlpEndpoint, "trace-otlp-endpoint", "",
-		"If not empty, traces will be exported over insecure OTLP gRPC to this endpoint (e.g. oc-agent:4317). Mutually exclusive with --trace-stackdriver-project-id.")
+		"If not empty, traces will be exported over OTLP gRPC to this endpoint URL (http:// for plaintext, https:// for TLS, e.g. http://otel-collector:4317). Mutually exclusive with --trace-stackdriver-project-id.")
 	flag.Float64Var(&traceProbability, "trace-probability", 1e-4,
 		"Probability of sampling a root trace span (0.0 to 1.0).")
 	flag.IntVar(&logLevel, "log_level", int(slog.LevelInfo),

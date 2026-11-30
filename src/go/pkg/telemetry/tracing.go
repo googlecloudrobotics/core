@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 
 	"go.opentelemetry.io/contrib/detectors/gcp"
 	b3prop "go.opentelemetry.io/contrib/propagators/b3"
@@ -65,15 +66,22 @@ func IgnoreHealthAndMetrics(r *http.Request) bool {
 	}
 }
 
-func initTracerProvider(ctx context.Context, exporter sdktrace.SpanExporter, serviceName string, traceProbability float64, extraResOpts ...resource.Option) *sdktrace.TracerProvider {
-	resOpts := append([]resource.Option{}, extraResOpts...)
+func initTracerProvider(ctx context.Context, exporter sdktrace.SpanExporter, serviceName string, traceProbability float64, detectors []resource.Detector, attrs ...attribute.KeyValue) *sdktrace.TracerProvider {
+	var resOpts []resource.Option
+	if len(detectors) > 0 {
+		resOpts = append(resOpts, resource.WithDetectors(detectors...))
+	}
 	resOpts = append(resOpts,
 		resource.WithTelemetrySDK(),
 		resource.WithHost(),
 		resource.WithFromEnv(),
 	)
+	resAttrs := append([]attribute.KeyValue{}, attrs...)
 	if serviceName != "" {
-		resOpts = append(resOpts, resource.WithAttributes(semconv.ServiceName(serviceName)))
+		resAttrs = append(resAttrs, semconv.ServiceName(serviceName))
+	}
+	if len(resAttrs) > 0 {
+		resOpts = append(resOpts, resource.WithAttributes(resAttrs...))
 	}
 	res, err := resource.New(ctx, resOpts...)
 	if err != nil {
@@ -109,24 +117,31 @@ func SetupCloudTracing(ctx context.Context, projectID, serviceName string, trace
 	}
 
 	return initTracerProvider(ctx, exporter, serviceName, traceProbability,
-		resource.WithDetectors(gcp.NewDetector()),
-		resource.WithAttributes(gcpProjectKey.String(projectID)),
+		[]resource.Detector{gcp.NewDetector()},
+		gcpProjectKey.String(projectID),
 	), nil
 }
 
-// SetupOTLPTracing initializes OpenTelemetry tracing exporting over insecure
-// OTLP gRPC to a collector endpoint (e.g. an in-cluster OpenTelemetry collector).
+// SetupOTLPTracing initializes OpenTelemetry tracing exporting over OTLP gRPC
+// to a collector endpoint URL (e.g. "http://otel-collector:4317" for plaintext
+// or "https://otel-collector.example.com:4317" for TLS).
 func SetupOTLPTracing(ctx context.Context, endpoint, serviceName string, traceProbability float64) (*sdktrace.TracerProvider, error) {
 	if endpoint == "" {
 		return nil, fmt.Errorf("endpoint must be specified")
 	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("invalid endpoint URL %q: %w", endpoint, err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil, fmt.Errorf("invalid endpoint URL %q: must use http:// or https:// scheme with a non-empty host", endpoint)
+	}
 	exporter, err := otlptracegrpc.New(ctx,
-		otlptracegrpc.WithEndpoint(endpoint),
-		otlptracegrpc.WithInsecure(),
+		otlptracegrpc.WithEndpointURL(endpoint),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create trace exporter: %w", err)
 	}
 
-	return initTracerProvider(ctx, exporter, serviceName, traceProbability), nil
+	return initTracerProvider(ctx, exporter, serviceName, traceProbability, nil), nil
 }

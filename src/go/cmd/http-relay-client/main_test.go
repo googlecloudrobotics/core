@@ -31,23 +31,37 @@ func TestSetupTracing_Disabled(t *testing.T) {
 }
 
 func TestSetupTracing_MutuallyExclusive(t *testing.T) {
-	if _, err := setupTracing(t.Context(), "my-project", "oc-agent:4317", 1e-4); err == nil {
+	if _, err := setupTracing(t.Context(), "my-project", "http://otel-collector:4317", 1e-4); err == nil {
 		t.Fatal("setupTracing() with both flags succeeded, want error")
 	}
 }
 
 func TestSetupTracing_OTLP(t *testing.T) {
-	prev := otel.GetTracerProvider()
-	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+	endpoints := []string{
+		"http://127.0.0.1:4317",
+		"https://127.0.0.1:4317",
+	}
+	for _, endpoint := range endpoints {
+		t.Run(endpoint, func(t *testing.T) {
+			prev := otel.GetTracerProvider()
+			t.Cleanup(func() { otel.SetTracerProvider(prev) })
 
-	shutdown, err := setupTracing(t.Context(), "", "127.0.0.1:4317", 0.0)
-	if err != nil {
-		t.Fatalf("setupTracing() failed: %v", err)
+			shutdown, err := setupTracing(t.Context(), "", endpoint, 0.0)
+			if err != nil {
+				t.Fatalf("setupTracing(%q) failed: %v", endpoint, err)
+			}
+			if shutdown == nil {
+				t.Fatal("setupTracing() returned nil shutdown func")
+			}
+			if err := shutdown(t.Context()); err != nil {
+				t.Errorf("shutdown() failed: %v", err)
+			}
+		})
 	}
-	if shutdown == nil {
-		t.Fatal("setupTracing() returned nil shutdown func")
-	}
-	if err := shutdown(t.Context()); err != nil {
-		t.Errorf("shutdown() failed: %v", err)
+}
+
+func TestSetupTracing_OTLPInvalidEndpoint(t *testing.T) {
+	if _, err := setupTracing(t.Context(), "", "otel-collector:4317", 1e-4); err == nil {
+		t.Fatal("setupTracing() with missing scheme succeeded, want error")
 	}
 }
