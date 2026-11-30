@@ -39,6 +39,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
@@ -83,6 +84,9 @@ type Config struct {
 	// WSWire lets relay clients connect over a WebSocket yamux tunnel. Without
 	// it they fall back to HTTP polling.
 	WSWire bool
+	// MeterProvider records the metrics of the WebSocket tunnels. Without it
+	// they are not recorded.
+	MeterProvider metric.MeterProvider
 }
 
 type Server struct {
@@ -107,7 +111,7 @@ func NewServer(conf Config) *Server {
 	s := &Server{
 		conf: conf,
 		b:    newBroker(),
-		ws:   newWSRelay(),
+		ws:   newWSRelay(conf.MeterProvider),
 	}
 	return s
 }
@@ -643,6 +647,7 @@ func (s *Server) StartReaper(ctx context.Context) {
 }
 
 func (s *Server) StartOnListener(ctx context.Context, ln net.Listener) {
+	s.ws.stopping = ctx
 	h1s := &http.Server{
 		Handler: s.Handler(),
 		BaseContext: func(l net.Listener) context.Context {
@@ -671,6 +676,13 @@ func (s *Server) StartOnListener(ctx context.Context, ln net.Listener) {
 		ctx, cancel := context.WithTimeout(context.Background(), cleanShutdownTimeout)
 		defer cancel()
 		return h1s.Shutdown(ctx)
+	})
+	g.Go(func() error {
+		<-gCtx.Done()
+		// Shutdown does not wait for all connections that can have requests
+		// on tunnels, e.g. not for HTTP/2 ones.
+		s.ws.shutdown()
+		return nil
 	})
 
 	if err := g.Wait(); err != nil {

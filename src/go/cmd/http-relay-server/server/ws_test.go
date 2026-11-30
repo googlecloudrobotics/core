@@ -28,6 +28,9 @@ import (
 	"github.com/coder/websocket"
 	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
 	"github.com/hashicorp/yamux"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 // startWSServer starts a relay server with the WebSocket wire enabled. It
@@ -35,11 +38,16 @@ import (
 // has stopped. The test waits for that before it ends.
 func startWSServer(ctx context.Context, t *testing.T) (*Server, string, <-chan struct{}) {
 	t.Helper()
+	return startWSServerWithConfig(ctx, t, Config{WSWire: true})
+}
+
+func startWSServerWithConfig(ctx context.Context, t *testing.T, conf Config) (*Server, string, <-chan struct{}) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.Listen() failed: %v", err)
 	}
-	s := NewServer(Config{WSWire: true})
+	s := NewServer(conf)
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -191,7 +199,93 @@ func TestWSRelayKeepsGRPCWebStatusInHeaders(t *testing.T) {
 	}
 }
 
-func TestWSRelayShutdownAnswersPendingRequest(t *testing.T) {
+// waitUntilShuttingDown returns when the server at addr takes no new
+// connections, which is the first thing it does when it shuts down.
+func waitUntilShuttingDown(t *testing.T, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			return
+		}
+		conn.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("the server still takes connections 5s after it was told to shut down")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestWSRelayShutdownWaitsForOpenRequest(t *testing.T) {
+	http1, http2 := new(http.Protocols), new(http.Protocols)
+	http1.SetHTTP1(true)
+	http2.SetUnencryptedHTTP2(true)
+	tests := []struct {
+		name string
+		// protocols is what the user client speaks. The server's Shutdown
+		// waits for the requests of HTTP/1 connections only.
+		protocols *http.Protocols
+	}{
+		{name: "http1", protocols: http1},
+		{name: "http2", protocols: http2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, shutdown := context.WithCancel(t.Context())
+			defer shutdown()
+			s, addr, stopped := startWSServer(ctx, t)
+			backendGotRequest := make(chan struct{})
+			finish := make(chan struct{})
+			connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(backendGotRequest)
+				<-finish
+				w.Write([]byte("done"))
+			}))
+
+			userClient := &http.Client{Transport: &http.Transport{Protocols: tc.protocols}}
+			defer userClient.CloseIdleConnections()
+			result := make(chan string, 1)
+			go func() {
+				resp, err := userClient.Get(fmt.Sprintf("http://%s/client/bot/slow", addr))
+				if err != nil {
+					result <- err.Error()
+					return
+				}
+				defer resp.Body.Close()
+				body, _ := io.ReadAll(resp.Body)
+				result <- fmt.Sprintf("%d %s", resp.StatusCode, body)
+			}()
+			<-backendGotRequest
+			shutdown()
+			waitUntilShuttingDown(t, addr)
+
+			// A server that does not wait for the request would be done by now.
+			select {
+			case <-stopped:
+				t.Fatal("the server stopped while a request was open on a tunnel")
+			case got := <-result:
+				t.Fatalf("the open request ended with %q when the server started to shut down", got)
+			case <-time.After(200 * time.Millisecond):
+			}
+
+			close(finish)
+			if got, want := <-result, "200 done"; got != want {
+				t.Errorf("the request that was open at shutdown ended with %q, want %q", got, want)
+			}
+			select {
+			case <-stopped:
+			case <-time.After(5 * time.Second):
+				t.Error("the server still runs 5s after its last request ended")
+			}
+		})
+	}
+}
+
+func TestWSRelayShutdownCutsRequestsAfterTimeout(t *testing.T) {
+	defer func(d time.Duration) { tunnelShutdownTimeout = d }(tunnelShutdownTimeout)
+	tunnelShutdownTimeout = 200 * time.Millisecond
+
 	ctx, shutdown := context.WithCancel(t.Context())
 	defer shutdown()
 	s, addr, stopped := startWSServer(ctx, t)
@@ -203,7 +297,7 @@ func TestWSRelayShutdownAnswersPendingRequest(t *testing.T) {
 
 	status := make(chan int, 1)
 	go func() {
-		resp, err := http.Get(fmt.Sprintf("http://%s/client/bot/slow", addr))
+		resp, err := http.Get(fmt.Sprintf("http://%s/client/bot/never", addr))
 		if err != nil {
 			status <- 0
 			return
@@ -215,13 +309,136 @@ func TestWSRelayShutdownAnswersPendingRequest(t *testing.T) {
 	shutdown()
 
 	if got := <-status; got != http.StatusBadGateway {
-		t.Errorf("status of the pending request after shutdown = %d, want %d", got, http.StatusBadGateway)
+		t.Errorf("status of the request that was still open after the timeout = %d, want %d", got, http.StatusBadGateway)
 	}
 	for name, ch := range map[string]<-chan struct{}{"relay server": stopped, "relay client session": sess.CloseChan()} {
 		select {
 		case <-ch:
 		case <-time.After(5 * time.Second):
 			t.Errorf("%s still running 5s after shutdown", name)
+		}
+	}
+}
+
+// collectMetrics returns the metrics of reader by name. The value of a
+// histogram is the number of values that were recorded. The HTTP metrics have
+// the response status after their name.
+func collectMetrics(t *testing.T, reader *sdkmetric.ManualReader) map[string]int64 {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatalf("reader.Collect() failed: %v", err)
+	}
+	got := map[string]int64{}
+	add := func(name string, attrs attribute.Set, value int64) {
+		if status, ok := attrs.Value("http.response.status_code"); ok {
+			name = fmt.Sprintf("%s %d", name, status.AsInt64())
+			if wire, _ := attrs.Value("relay.wire"); wire.AsString() != "tunnel" {
+				t.Errorf("metric %s: attribute relay.wire = %q, want %q", name, wire.AsString(), "tunnel")
+			}
+			if server, _ := attrs.Value("server.address"); server.AsString() != "http-relay-server" {
+				t.Errorf("metric %s: attribute server.address = %q, want %q", name, server.AsString(), "http-relay-server")
+			}
+			// The user client sets the port of the Host header.
+			if port, ok := attrs.Value("server.port"); ok {
+				t.Errorf("metric %s: attribute server.port = %d, want none", name, port.AsInt64())
+			}
+		}
+		got[name] += value
+	}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			switch data := m.Data.(type) {
+			case metricdata.Histogram[float64]:
+				for _, dp := range data.DataPoints {
+					add(m.Name, dp.Attributes, int64(dp.Count))
+				}
+			case metricdata.Histogram[int64]:
+				for _, dp := range data.DataPoints {
+					add(m.Name, dp.Attributes, int64(dp.Count))
+				}
+			case metricdata.Sum[int64]:
+				for _, dp := range data.DataPoints {
+					add(m.Name, dp.Attributes, dp.Value)
+				}
+			case metricdata.Gauge[int64]:
+				for _, dp := range data.DataPoints {
+					add(m.Name, dp.Attributes, dp.Value)
+				}
+			default:
+				t.Errorf("metric %s has data of the unexpected type %T", m.Name, m.Data)
+			}
+		}
+	}
+	return got
+}
+
+func TestWSRelayMetrics(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	s, addr, _ := startWSServerWithConfig(t.Context(), t, Config{
+		WSWire:        true,
+		MeterProvider: sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)),
+	})
+	backendGotRequest := make(chan struct{})
+	sess := connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/open" {
+			close(backendGotRequest)
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+
+	// One request that the backend answers, and one that is open when the
+	// tunnel closes.
+	resp, err := http.Get(fmt.Sprintf("http://%s/client/bot/answered", addr))
+	if err != nil {
+		t.Fatalf("GET /client/bot/answered failed: %v", err)
+	}
+	resp.Body.Close()
+	openRequestDone := make(chan struct{})
+	go func() {
+		defer close(openRequestDone)
+		if resp, err := http.Get(fmt.Sprintf("http://%s/client/bot/open", addr)); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	<-backendGotRequest
+
+	got := collectMetrics(t, reader)
+	for name, want := range map[string]int64{
+		"relay.tunnel.sessions":            1,
+		"relay.tunnel.active_requests":     1,
+		"http.server.request.duration 202": 1,
+		"http.server.request.duration 502": 0,
+		"relay.tunnel.duration":            0,
+	} {
+		if got[name] != want {
+			t.Errorf("with an open tunnel and an open request: metric %q = %d, want %d", name, got[name], want)
+		}
+	}
+
+	sess.Close()
+	<-openRequestDone
+	// The relay server records the end of the tunnel after it has noticed it.
+	deadline := time.Now().Add(5 * time.Second)
+	for collectMetrics(t, reader)["relay.tunnel.duration"] == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("metric relay.tunnel.duration has no value 5s after the tunnel was closed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	got = collectMetrics(t, reader)
+	for name, want := range map[string]int64{
+		"relay.tunnel.sessions":            0,
+		"relay.tunnel.active_requests":     0,
+		"relay.tunnel.duration":            1,
+		"relay.tunnel.aborted_requests":    1,
+		"http.server.request.duration 202": 1,
+		"http.server.request.duration 502": 1,
+	} {
+		if got[name] != want {
+			t.Errorf("after the tunnel was closed with an open request: metric %q = %d, want %d", name, got[name], want)
 		}
 	}
 }
@@ -269,7 +486,7 @@ func TestWSRelayKeepsNewestSessionWhenPreviousOneCloses(t *testing.T) {
 	}
 	previous, newest := newSession(), newSession()
 
-	w := newWSRelay()
+	w := newWSRelay(nil)
 	w.registerSession("bot", previous)
 	w.registerSession("bot", newest)
 	w.unregisterSession("bot", previous)
@@ -297,7 +514,7 @@ func TestWSRelayClosesSessionWhenStreamCannotBeOpened(t *testing.T) {
 	}
 	defer sess.Close()
 
-	w := newWSRelay()
+	w := newWSRelay(nil)
 	ctx := context.WithValue(t.Context(), targetKey{}, proxyTarget{
 		server: "bot",
 		path:   "/",
