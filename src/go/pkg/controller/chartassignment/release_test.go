@@ -15,7 +15,12 @@
 package chartassignment
 
 import (
+	"bytes"
+	"compress/gzip"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"testing/synctest"
 
@@ -290,14 +295,74 @@ func TestReleases_EnsureUpdated_Busy(t *testing.T) {
 
 		<-blockChan
 
-		// Now worker is busy. ensureUpdated should return false.
+		// Now worker is busy. ensureUpdated should return false without clobbering status.
 		started := rs.ensureUpdated(as)
 		if started {
 			t.Error("Expected ensureUpdated to return false because worker is busy")
 		}
+		if status, _ := rs.status(as.Name); status.phase != apps.ChartAssignmentPhaseAccepted {
+			t.Errorf("Expected phase to remain Accepted while worker is busy, got %q", status.phase)
+		}
 
 		close(unblockChan)
 	})
+}
+
+func TestReleases_EnsureUpdated_TransientErrorPreservesErrOnRetry(t *testing.T) {
+	transientErr := fmt.Errorf("temporary network error")
+	r := &release{
+		ctx:    t.Context(),
+		name:   "my-release",
+		actorc: make(chan func(), 1),
+		gen:    1,
+		status: releaseStatus{
+			phase: apps.ChartAssignmentPhaseLoadingChart,
+			err:   transientErr,
+			retry: true,
+		},
+	}
+	rs := &releases{
+		ctx: t.Context(),
+		m:   map[string]*release{"my-release": r},
+	}
+	as := &apps.ChartAssignment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "my-release",
+			Generation: 1,
+		},
+	}
+
+	// Retrying the same generation should preserve the previous error so setStatus can report it.
+	if !rs.ensureUpdated(as) {
+		t.Fatal("Expected ensureUpdated to start retry")
+	}
+	status, ok := rs.status(as.Name)
+	if !ok {
+		t.Fatal("Expected release status to exist")
+	}
+	if status.phase != apps.ChartAssignmentPhaseLoadingChart {
+		t.Errorf("Expected phase LoadingChart, got %q", status.phase)
+	}
+	if status.err != transientErr {
+		t.Errorf("Expected error %v to be preserved on retry, got %v", transientErr, status.err)
+	}
+	if status.retry {
+		t.Error("Expected retry flag to be cleared once retry started")
+	}
+
+	// Drain queued work and verify a new generation clears the old error.
+	<-r.actorc
+	as.Generation = 2
+	if !rs.ensureUpdated(as) {
+		t.Fatal("Expected ensureUpdated to start update for new generation")
+	}
+	status, _ = rs.status(as.Name)
+	if status.err != nil {
+		t.Errorf("Expected error to be cleared for new generation, got %v", status.err)
+	}
+	if r.generation() != 2 {
+		t.Errorf("Expected generation 2, got %d", r.generation())
+	}
 }
 
 func TestReleases_EnsureUpdated_TransientErrorRetry(t *testing.T) {
@@ -435,4 +500,91 @@ func TestExtractParentSpanContext(t *testing.T) {
 			t.Errorf("Expected TraceID = 4bf92f3577b34da6a3ce929d0e0e4736, got %q", got)
 		}
 	})
+}
+
+func Test_httpGetter(t *testing.T) {
+	g, err := newHTTPGetter()
+	if err != nil {
+		t.Fatalf("newHTTPGetter() error = %v", err)
+	}
+
+	t.Run("200 OK", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte("chart-bytes"))
+		}))
+		defer srv.Close()
+
+		buf, err := g.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("Get() error = %v", err)
+		}
+		if got := buf.String(); got != "chart-bytes" {
+			t.Errorf("Get() = %q, want %q", got, "chart-bytes")
+		}
+	})
+
+	t.Run("preserves gzip body when Content-Encoding is gzip", func(t *testing.T) {
+		var gzBuf bytes.Buffer
+		zw := gzip.NewWriter(&gzBuf)
+		zw.Write([]byte("tar-content"))
+		zw.Close()
+		rawGzip := gzBuf.Bytes()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Write(rawGzip)
+		}))
+		defer srv.Close()
+
+		buf, err := g.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("Get() error = %v", err)
+		}
+		if !bytes.Equal(buf.Bytes(), rawGzip) {
+			t.Errorf("Get() modified gzip payload; got %d bytes, want %d raw gzip bytes", buf.Len(), len(rawGzip))
+		}
+	})
+
+	statusCases := []struct {
+		code          int
+		wantTransient bool
+	}{
+		{http.StatusBadRequest, false},
+		{http.StatusUnauthorized, false},
+		{http.StatusForbidden, false},
+		{http.StatusNotFound, false},
+		{http.StatusGone, false},
+		{http.StatusRequestTimeout, true},
+		{http.StatusTooManyRequests, true},
+		{http.StatusInternalServerError, true},
+		{http.StatusNotImplemented, false},
+		{http.StatusBadGateway, true},
+		{http.StatusServiceUnavailable, true},
+		{http.StatusGatewayTimeout, true},
+		{http.StatusHTTPVersionNotSupported, false},
+		{http.StatusLoopDetected, false},
+	}
+	for _, tc := range statusCases {
+		t.Run(fmt.Sprintf("status_%d", tc.code), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "fail", tc.code)
+			}))
+			defer srv.Close()
+
+			_, err := g.Get(srv.URL)
+			if err == nil {
+				t.Fatalf("Get() succeeded, want error for status %d", tc.code)
+			}
+			var statusErr *httpStatusError
+			if !errors.As(err, &statusErr) {
+				t.Fatalf("Get() error = %T (%v), want *httpStatusError", err, err)
+			}
+			if statusErr.statusCode != tc.code {
+				t.Errorf("statusErr.statusCode = %d, want %d", statusErr.statusCode, tc.code)
+			}
+			if got := statusErr.isTransient(); got != tc.wantTransient {
+				t.Errorf("statusErr.isTransient() = %v, want %v", got, tc.wantTransient)
+			}
+		})
+	}
 }
