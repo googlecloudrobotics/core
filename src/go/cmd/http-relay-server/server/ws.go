@@ -72,14 +72,16 @@ type proxyTarget struct {
 // each in a yamux.Client session, and opens yamux streams on demand to proxy
 // user-client HTTP requests via httputil.ReverseProxy.
 type wsRelay struct {
-	proxy *httputil.ReverseProxy
+	serverID string
+	proxy    *httputil.ReverseProxy
 
 	mu       sync.Mutex
 	sessions map[string]*yamux.Session
 }
 
-func newWSRelay() *wsRelay {
+func newWSRelay(serverID string) *wsRelay {
 	w := &wsRelay{
+		serverID: serverID,
 		sessions: make(map[string]*yamux.Session),
 	}
 	transport := &http.Transport{
@@ -148,6 +150,9 @@ func (w *wsRelay) handleConnect(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if w.serverID != "" {
+		rw.Header().Set(httprelay.ServerIDHeader, w.serverID)
+	}
 	ws, err := websocket.Accept(rw, r, nil)
 	if err != nil {
 		slog.Error("Failed to accept relay WebSocket", slog.String("ServerName", server), ilog.Err(err))
@@ -210,10 +215,17 @@ func (w *wsRelay) dialStream(ctx context.Context, _, _ string) (net.Conn, error)
 
 	stream, err := target.sess.Open()
 	if err != nil {
-		// yamux can fail to open a stream and keep the session alive, e.g.
-		// after a write timeout. Close it so that the relay client reconnects
-		// instead of keeping a tunnel that is no longer used.
-		go target.sess.Close()
+		if errors.Is(err, yamux.ErrRemoteGoAway) {
+			// The relay client is draining this session (e.g. after moving to
+			// another shard); stop routing new requests to it without closing
+			// its active streams.
+			w.unregisterSession(target.server, target.sess)
+		} else {
+			// yamux can fail to open a stream and keep the session alive, e.g.
+			// after a write timeout. Close it so that the relay client
+			// reconnects instead of keeping a tunnel that is no longer used.
+			go target.sess.Close()
+		}
 		return nil, fmt.Errorf("opening stream to relay client %q: %w", target.server, err)
 	}
 	return stream, nil

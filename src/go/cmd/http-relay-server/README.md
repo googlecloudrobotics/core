@@ -130,6 +130,13 @@ The tunnel trades some of the robustness of polling for streaming:
 - **Memory.** Each open request can buffer up to 4 MiB on the receiving side
   when the reader is slower than the tunnel. The relay-client's
   `--max_chunk_size` and `--block_size` do not apply.
+- **Sharding / multi-replica deployments.** `/server/ws?server=$foo` carries
+  the `server` query parameter for consistent hashing alongside the polling
+  endpoints. Each relay-server replica returns an ephemeral
+  `X-Relay-Server-Id` header on `/server/ws` and `/server/request` so that when
+  consistent hashing moves a backend to a new replica, the relay-client detects
+  the replica change on its next poll, drains in-flight streams on the old
+  tunnel via yamux `GoAway`, and opens a new tunnel to the new replica.
 - **Proxies.** Proxies between relay-client and relay-server must allow
   WebSocket upgrades on `/server/ws` and long-lived connections. The tunnel
   sends a keepalive every 20s.
@@ -145,7 +152,10 @@ It has been tested with the following traffic:
 - HTTP 1.1 chunked request bodies (`Transfer-Encoding: chunked` in the request header, buffered before relaying)
 - SPDY from kubectl (via HTTP 101 Switching Protocols) for `kubectl exec`
 - Unidirectional gRPC (HTTP2 cleartext and HTTP trailers)
-- Streaming gRPC (server, client, and bi-directional)
+
+With polling, streaming gRPC does not work in general as it tries to read the entire request body before forwarding the response.
+In limited cases (where the client closes the request body before reading the response body) it may work.
+With `--ws_wire`, streaming gRPC (server, client, and interactive bidirectional) is streamed over the WebSocket tunnel.
 
 ## Flags
 

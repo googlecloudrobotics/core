@@ -1,3 +1,6 @@
+{{- if and (gt (int .Values.kubernetes_relay_server.replicas) 1) (ne (toString .Values.use_gateway) "true") }}
+{{- fail "kubernetes_relay_server.replicas > 1 requires use_gateway=true (Envoy Gateway consistent hashing)" }}
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -10,7 +13,7 @@ kind: Deployment
 metadata:
   name: kubernetes-relay-server
 spec:
-  replicas: 1
+  replicas: {{ .Values.kubernetes_relay_server.replicas }}
   selector:
     matchLabels:
       app: kubernetes-relay-server

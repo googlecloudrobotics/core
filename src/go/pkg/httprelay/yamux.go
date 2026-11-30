@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package httprelay provides shared yamux configuration for the HTTP relay
-// WebSocket tunnel.
+// Package httprelay provides shared yamux configuration and protocol constants
+// for the HTTP relay WebSocket tunnel.
 package httprelay
 
 import (
@@ -25,6 +25,12 @@ import (
 
 	"github.com/hashicorp/yamux"
 )
+
+// ServerIDHeader carries an ephemeral relay-server instance ID on /server/ws
+// and /server/request responses (and on /server/request requests from a
+// WebSocket-connected relay client) so sharded relay clients detect replica
+// moves and migrate their WebSocket tunnel to the new shard.
+const ServerIDHeader = "X-Relay-Server-Id"
 
 const (
 	// yamuxKeepAliveInterval sends yamux PING frames below common 30s L7 proxy
