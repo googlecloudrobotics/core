@@ -18,13 +18,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
@@ -168,25 +171,32 @@ func (rs *releases) add(name string) *release {
 // It returns true if it could initiate an update successfully.
 func (rs *releases) ensureUpdated(as *apps.ChartAssignment) bool {
 	r := rs.add(as.Name)
-	status, _ := rs.status(as.Name)
+	asCopy := as.DeepCopy()
+
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
 
 	// If the last generation we deployed matches the provided one, there's
 	// nothing to do. Unless the previous update set the retry flag due to
 	// a transient error.
 	// For a fresh release object, a first update will always happen as
-	// r.generation is 0 and resource generations start at 1.
-	if r.generation() == as.Generation && !status.retry {
+	// r.gen is 0 and resource generations start at 1.
+	if r.gen == as.Generation && !r.status.retry {
 		return true
 	}
-	// update() starts by loading the chart. Set this before returning so the
-	// caller sees the right phase.
-	r.setPhase(apps.ChartAssignmentPhaseLoadingChart)
-	asCopy := as.DeepCopy()
-	started := r.start(func() { r.update(asCopy) })
-	if started {
-		r.setGeneration(as.Generation)
+	if !r.start(func() { r.update(asCopy) }) {
+		return false
 	}
-	return started
+	// update() starts by loading the chart. Set this under the lock so the
+	// caller sees the right phase. Preserve any error when retrying the same
+	// generation so transient errors remain visible in ChartAssignment status.
+	if r.gen != as.Generation {
+		r.status.err = nil
+	}
+	r.status.phase = apps.ChartAssignmentPhaseLoadingChart
+	r.status.retry = false
+	r.gen = as.Generation
+	return true
 }
 
 // ensureDeleted ensures that deletion of the release is run.
@@ -291,10 +301,10 @@ func (r *release) delete(as *apps.ChartAssignment) {
 }
 
 func (r *release) update(as *apps.ChartAssignment) {
-	resources, retry, err := loadAndExpandChart(as)
+	resources, err := loadAndExpandChart(as)
 	if err != nil {
 		r.recorder.Event(as, core.EventTypeWarning, "Failure", err.Error())
-		r.setFailed(err, retry)
+		r.setFailed(err, isTransientChartErr(err))
 		return
 	}
 
@@ -333,10 +343,10 @@ func (r *release) update(as *apps.ChartAssignment) {
 	r.setPhase(apps.ChartAssignmentPhaseSettled)
 }
 
-func loadAndExpandChart(as *apps.ChartAssignment) ([]*unstructured.Unstructured, bool, error) {
+func loadAndExpandChart(as *apps.ChartAssignment) ([]*unstructured.Unstructured, error) {
 	c, values, err := loadChart(&as.Spec.Chart)
 	if err != nil {
-		return nil, true, err
+		return nil, err
 	}
 
 	values, err = chartutil.ToRenderValues(c, values, chartutil.ReleaseOptions{
@@ -345,22 +355,22 @@ func loadAndExpandChart(as *apps.ChartAssignment) ([]*unstructured.Unstructured,
 		IsInstall: true,
 	}, chartutil.DefaultCapabilities)
 	if err != nil {
-		return nil, true, err
+		return nil, fmt.Errorf("prepare render values: %w", err)
 	}
 
 	// Expand chart.
 	manifests, err := engine.Render(c, values)
 	if err != nil {
-		return nil, false, fmt.Errorf("render chart: %w", err)
+		return nil, fmt.Errorf("render chart: %w", err)
 	}
 	// TODO(ensonic): consider giving the synk package first-class support for raw manifests
 	// so that their decoding errors are fully surfaced in the ResourceSet. Otherwise,
 	// common YAML errors will only be surfaced one-by-one, which is tedious to handle.
 	res, err := decodeManifests(manifests)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return res, false, nil
+	return res, nil
 }
 
 // loadChart loads an assigned chart.
@@ -407,25 +417,142 @@ func loadChart(cspec *apps.AssignedChart) (*chart.Chart, chartutil.Values, error
 	return c, userVals, nil
 }
 
+// httpStatusError records a non-200 HTTP response from a chart repository.
+type httpStatusError struct {
+	url        string
+	statusCode int
+	status     string
+}
+
+// Error implements the error interface.
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("failed to fetch %s : %s", e.url, e.status)
+}
+
+// isTransient reports whether the HTTP status code may succeed on retry
+// (408, 429, 500, 502, 503, 504).
+func (e *httpStatusError) isTransient() bool {
+	switch e.statusCode {
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// httpGetter implements Helm's getter.Getter using net/http and returns a
+// typed httpStatusError on non-200 responses so callers can distinguish
+// permanent HTTP errors from transient failures.
+type httpGetter struct {
+	client *http.Client
+}
+
+// newHTTPGetter constructs an httpGetter for Helm's getter.Providers.
+// Options are ignored for the same reason as in httpGetter.Get.
+func newHTTPGetter(_ ...getter.Option) (getter.Getter, error) {
+	// Disable transparent gzip decompression (matching Helm's HTTPGetter) so
+	// .tgz chart archives served with Content-Encoding: gzip stay compressed
+	// for loader.LoadArchive.
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	tr.DisableCompression = true
+	return &httpGetter{
+		client: &http.Client{
+			Transport: tr,
+			Timeout:   getter.DefaultHTTPTimeout * time.Second,
+		},
+	}, nil
+}
+
+// Get implements Helm's getter.Getter by performing an HTTP GET for href and
+// returning the response body, or an *httpStatusError on non-200 responses.
+//
+// getter.Option arguments are intentionally ignored: Helm's getter.options
+// struct is unexported so external Getter implementations cannot inspect them,
+// and fetchChartTar only performs unauthenticated HTTP(S) fetches without
+// custom TLS or credential options.
+func (g *httpGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer, error) {
+	req, err := http.NewRequest(http.MethodGet, href, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := g.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &httpStatusError{
+			url:        href,
+			statusCode: resp.StatusCode,
+			status:     resp.Status,
+		}
+	}
+	buf := bytes.NewBuffer(nil)
+	if _, err := io.Copy(buf, resp.Body); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+// transientError wraps an error that may resolve on retry.
+type transientError struct {
+	err error
+}
+
+// Error implements the error interface.
+func (e *transientError) Error() string { return e.err.Error() }
+
+// Unwrap returns the underlying error for errors.Is and errors.As.
+func (e *transientError) Unwrap() error { return e.err }
+
+// isTransientChartErr reports whether an error from loading or expanding a
+// chart may resolve on retry.
+func isTransientChartErr(err error) bool {
+	var t *transientError
+	return errors.As(err, &t)
+}
+
+// isTransientFetchErr reports whether a download error may resolve on retry
+// (transient HTTP status codes or non-HTTP network/I/O errors).
+func isTransientFetchErr(err error) bool {
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.isTransient()
+	}
+	// Fail open to transient for non-HTTP errors (e.g. DNS, connection, TLS,
+	// timeout, or mid-stream I/O failures) so temporarily offline clusters
+	// recover automatically rather than risking a permanent failure on an
+	// unrecognized wrapped transport error.
+	return true
+}
+
 func fetchChartTar(repoURL, name, version string) (io.Reader, error) {
 	c := downloader.ChartDownloader{
 		Getters: getter.Providers{
-			{Schemes: []string{"http", "https"}, New: getter.NewHTTPGetter},
+			{Schemes: []string{"http", "https"}, New: newHTTPGetter},
 		},
 		Out:     os.Stderr,
 		Keyring: os.ExpandEnv("$HOME/.gnupg/pubring.gpg"),
 		Verify:  downloader.VerifyIfPossible,
 	}
 
-	dir, err := os.MkdirTemp("", name)
+	dir, err := os.MkdirTemp("", "chart-*")
 	if err != nil {
-		return nil, err
+		return nil, &transientError{err: err}
 	}
 	defer os.RemoveAll(dir)
 
-	// This is only called when we fetch by repo URL rather than simply
-	// by e.g. stable/postgresql.
-	chartURL, err := repo.FindChartInRepoURL(repoURL, name, version, "", "", "", c.Getters)
+	chartURL, err := findChartURL(repoURL, name, version, filepath.Join(dir, "cache"), c.Getters)
 	if err != nil {
 		return nil, err
 	}
@@ -437,13 +564,59 @@ func fetchChartTar(repoURL, name, version string) (io.Reader, error) {
 	// strategies we want to support and how users can configure them.
 	filename, _, err := c.DownloadTo(chartURL, version, dir)
 	if err != nil {
+		if isTransientFetchErr(err) {
+			return nil, &transientError{err: err}
+		}
 		return nil, err
 	}
 	b, err := os.ReadFile(filename)
 	if err != nil {
-		return nil, err
+		return nil, &transientError{err: err}
 	}
 	return bytes.NewReader(b), nil
+}
+
+// findChartURL downloads the repository index and returns the absolute download
+// URL for the requested chart name and version.
+func findChartURL(repoURL, name, version, cachePath string, getters getter.Providers) (string, error) {
+	r, err := repo.NewChartRepository(&repo.Entry{
+		Name: "repo",
+		URL:  repoURL,
+	}, getters)
+	if err != nil {
+		return "", err
+	}
+	r.CachePath = cachePath
+
+	idx, err := r.DownloadIndexFile()
+	if err != nil {
+		if isTransientFetchErr(err) {
+			err = &transientError{err: err}
+		}
+		return "", fmt.Errorf("looks like %q is not a valid chart repository or cannot be reached: %w", repoURL, err)
+	}
+
+	repoIndex, err := repo.LoadIndexFile(idx)
+	if err != nil {
+		return "", err
+	}
+
+	errMsg := fmt.Sprintf("chart %q", name)
+	if version != "" {
+		errMsg = fmt.Sprintf("%s version %q", errMsg, version)
+	}
+	cv, err := repoIndex.Get(name, version)
+	if err != nil {
+		return "", fmt.Errorf("%s not found in %s repository: %w", errMsg, repoURL, err)
+	}
+	if len(cv.URLs) == 0 {
+		return "", fmt.Errorf("%s has no downloadable URLs", errMsg)
+	}
+	chartURL, err := repo.ResolveReferenceURL(repoURL, cv.URLs[0])
+	if err != nil {
+		return "", fmt.Errorf("failed to make chart URL absolute: %w", err)
+	}
+	return chartURL, nil
 }
 
 func decodeManifests(manifests map[string]string) ([]*unstructured.Unstructured, error) {

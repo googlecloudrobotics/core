@@ -17,12 +17,16 @@ package client
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
+	"github.com/hashicorp/yamux"
 )
 
 func TestWSHandshakeErrorIncludesStatusAndBody(t *testing.T) {
@@ -41,12 +45,16 @@ func TestWSHandshakeErrorIncludesStatusAndBody(t *testing.T) {
 		t.Fatalf("newWSRelay() failed: %v", err)
 	}
 
-	connectedAt, err := wsr.connectAndServe(t.Context())
+	ts, connectedAt, err := wsr.connect(t.Context())
+	if ts != nil {
+		_ = ts.Close()
+		t.Errorf("connect() returned non-nil session on handshake failure")
+	}
 	if !connectedAt.IsZero() {
 		t.Errorf("connectedAt = %v, want zero time on handshake failure", connectedAt)
 	}
 	if err == nil {
-		t.Fatal("connectAndServe() = nil, want handshake error")
+		t.Fatal("connect() = nil, want handshake error")
 	}
 
 	var hsErr *wsHandshakeError
@@ -94,5 +102,90 @@ func TestWSRelayExponentialBackoffOnUnsupportedServer(t *testing.T) {
 	// jitter) we should only see a handful of attempts.
 	if got < 2 || got > 7 {
 		t.Errorf("attempts in 220ms = %d, want between 2 and 7 (exponential backoff)", got)
+	}
+}
+
+func TestWSRelayObserveServerIDIgnoresStaleEpoch(t *testing.T) {
+	wsr := newWSRelayWithClient(DefaultClientConfig(), http.DefaultClient, nil, http.DefaultTransport)
+
+	wsr.setCurrent(&wsSession{serverID: "pod-a"})
+	idA, epochA := wsr.currentServer()
+	if idA != "pod-a" {
+		t.Fatalf("currentServer() = %q, want %q", idA, "pod-a")
+	}
+
+	// Simulate shard move to pod-b.
+	wsr.setCurrent(&wsSession{serverID: "pod-b"})
+	idB, epochB := wsr.currentServer()
+	if idB != "pod-b" || epochB == epochA {
+		t.Fatalf("after setCurrent(pod-b): (%q, %d), want (pod-b, != %d)", idB, epochB, epochA)
+	}
+
+	// A late poll response captured at epochA from pod-a must NOT trigger migration.
+	wsr.observeServerID(epochA, "pod-a")
+	select {
+	case <-wsr.migrateCh:
+		t.Fatal("stale poll response from previous epoch triggered migration")
+	default:
+	}
+
+	// A poll response captured at epochB from pod-c MUST trigger migration and
+	// clear currentServer synchronously.
+	wsr.observeServerID(epochB, "pod-c")
+	select {
+	case <-wsr.migrateCh:
+	default:
+		t.Fatal("mismatched server ID at current epoch did not trigger migration")
+	}
+	if got, _ := wsr.currentServer(); got != "" {
+		t.Errorf("currentServer() after migration trigger = %q, want empty", got)
+	}
+}
+
+func TestWSSessionDrainWaitsForActiveStream(t *testing.T) {
+	c1, c2 := net.Pipe()
+	clientSess, err := yamux.Client(c1, httprelay.YamuxConfig())
+	if err != nil {
+		t.Fatalf("yamux.Client() failed: %v", err)
+	}
+	defer clientSess.Close()
+	serverSess, err := yamux.Server(c2, httprelay.YamuxConfig())
+	if err != nil {
+		t.Fatalf("yamux.Server() failed: %v", err)
+	}
+	defer serverSess.Close()
+
+	ws := &wsSession{serverID: "pod-a", sess: serverSess}
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := ws.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+
+	peerStream, err := clientSess.Open()
+	if err != nil {
+		t.Fatalf("clientSess.Open() failed: %v", err)
+	}
+	defer peerStream.Close()
+	srvConn := <-accepted
+
+	// Draining while a stream is active sends GoAway but keeps the session open.
+	ws.drain()
+	select {
+	case <-serverSess.CloseChan():
+		t.Fatal("drain() closed session while stream was still active")
+	default:
+	}
+
+	// Closing the last active stream closes the draining session automatically.
+	if err := srvConn.Close(); err != nil {
+		t.Fatalf("srvConn.Close() failed: %v", err)
+	}
+	select {
+	case <-serverSess.CloseChan():
+	case <-time.After(2 * time.Second):
+		t.Fatal("draining session stayed open after last active stream closed")
 	}
 }

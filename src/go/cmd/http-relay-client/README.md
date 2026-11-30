@@ -30,6 +30,8 @@ For the complete architecture, sequence diagrams, and scalability considerations
 - `--force_http2`: Force HTTP/2 transport usage (e.g. when relaying cleartext gRPC) (default: `false`).
 - `--ws_wire`: Also keep a WebSocket tunnel to the relay server, which it uses instead of polling when it supports it (default: `true`). See [WebSocket tunnel](../http-relay-server/README.md#websocket-tunnel).
 - `--disable_auth_for_remote`: Disable authentication when talking to the relay server for local testing (default: `false`).
-- `--trace-stackdriver-project-id`: If non-empty, uploads OpenTelemetry traces to this Google Cloud Project (default: `""`).
+- `--trace-stackdriver-project-id`: If non-empty, uploads OpenTelemetry traces directly to this Google Cloud Project (default: `""`; mutually exclusive with `--trace-otlp-endpoint`).
+- `--trace-otlp-endpoint`: If non-empty, exports OpenTelemetry traces over OTLP gRPC to this collector endpoint URL, using plaintext for `http://` and TLS for `https://`, e.g. `http://otel-collector.monitoring.svc.cluster.local:4317` (default: `""`; mutually exclusive with `--trace-stackdriver-project-id`).
+- `--trace-probability`: Probability of sampling a root trace span from `0.0` to `1.0` (default: `1e-4`).
 - `--log_level`: Minimum log message level required to be logged (default: `0` / `INFO`).
 - `--pprof_port`: If non-zero, serves Go `pprof` profiling endpoints on this port (default: `0`).

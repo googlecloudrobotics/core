@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 
 	"go.opentelemetry.io/contrib/detectors/gcp"
 	b3prop "go.opentelemetry.io/contrib/propagators/b3"
@@ -65,6 +66,38 @@ func IgnoreHealthAndMetrics(r *http.Request) bool {
 	}
 }
 
+func initTracerProvider(ctx context.Context, exporter sdktrace.SpanExporter, serviceName string, traceProbability float64, detectors []resource.Detector, attrs ...attribute.KeyValue) *sdktrace.TracerProvider {
+	var resOpts []resource.Option
+	if len(detectors) > 0 {
+		resOpts = append(resOpts, resource.WithDetectors(detectors...))
+	}
+	resOpts = append(resOpts,
+		resource.WithTelemetrySDK(),
+		resource.WithHost(),
+		resource.WithFromEnv(),
+	)
+	resAttrs := append([]attribute.KeyValue{}, attrs...)
+	if serviceName != "" {
+		resAttrs = append(resAttrs, semconv.ServiceName(serviceName))
+	}
+	if len(resAttrs) > 0 {
+		resOpts = append(resOpts, resource.WithAttributes(resAttrs...))
+	}
+	res, err := resource.New(ctx, resOpts...)
+	if err != nil {
+		// resource.New returns a partial resource on failure.
+		slog.WarnContext(ctx, "Failed to create telemetry resource", slog.String("error", err.Error()))
+	}
+
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithBatcher(exporter),
+		sdktrace.WithResource(res),
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(traceProbability))),
+	)
+	otel.SetTracerProvider(tp)
+	return tp
+}
+
 // SetupCloudTracing initializes OpenTelemetry tracing exporting over OTLP gRPC
 // to the Google Cloud Telemetry API (telemetry.googleapis.com:443).
 func SetupCloudTracing(ctx context.Context, projectID, serviceName string, traceProbability float64) (*sdktrace.TracerProvider, error) {
@@ -83,29 +116,32 @@ func SetupCloudTracing(ctx context.Context, projectID, serviceName string, trace
 		return nil, fmt.Errorf("create trace exporter: %w", err)
 	}
 
-	resAttrs := []attribute.KeyValue{
+	return initTracerProvider(ctx, exporter, serviceName, traceProbability,
+		[]resource.Detector{gcp.NewDetector()},
 		gcpProjectKey.String(projectID),
+	), nil
+}
+
+// SetupOTLPTracing initializes OpenTelemetry tracing exporting over OTLP gRPC
+// to a collector endpoint URL (e.g. "http://otel-collector:4317" for plaintext
+// or "https://otel-collector.example.com:4317" for TLS).
+func SetupOTLPTracing(ctx context.Context, endpoint, serviceName string, traceProbability float64) (*sdktrace.TracerProvider, error) {
+	if endpoint == "" {
+		return nil, fmt.Errorf("endpoint must be specified")
 	}
-	if serviceName != "" {
-		resAttrs = append(resAttrs, semconv.ServiceName(serviceName))
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("invalid endpoint URL %q: %w", endpoint, err)
 	}
-	res, err := resource.New(ctx,
-		resource.WithDetectors(gcp.NewDetector()),
-		resource.WithTelemetrySDK(),
-		resource.WithHost(),
-		resource.WithFromEnv(),
-		resource.WithAttributes(resAttrs...),
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil, fmt.Errorf("invalid endpoint URL %q: must use http:// or https:// scheme with a non-empty host", endpoint)
+	}
+	exporter, err := otlptracegrpc.New(ctx,
+		otlptracegrpc.WithEndpointURL(endpoint),
 	)
 	if err != nil {
-		// resource.New returns a partial resource on failure.
-		slog.WarnContext(ctx, "Failed to create telemetry resource", slog.String("error", err.Error()))
+		return nil, fmt.Errorf("create trace exporter: %w", err)
 	}
 
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exporter),
-		sdktrace.WithResource(res),
-		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(traceProbability))),
-	)
-	otel.SetTracerProvider(tp)
-	return tp, nil
+	return initTracerProvider(ctx, exporter, serviceName, traceProbability, nil), nil
 }

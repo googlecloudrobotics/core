@@ -34,6 +34,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
 	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
@@ -85,6 +86,7 @@ type Config struct {
 }
 
 type Server struct {
+	id   string
 	conf Config
 	b    *broker
 	ws   *wsRelay
@@ -103,10 +105,12 @@ func NewServer(conf Config) *Server {
 	if conf.InactiveBackendTimeout == 0 {
 		conf.InactiveBackendTimeout = DefaultInactiveBackendTimeout
 	}
+	id := createId()
 	s := &Server{
+		id:   id,
 		conf: conf,
 		b:    newBroker(),
-		ws:   newWSRelay(),
+		ws:   newWSRelay(id),
 	}
 	return s
 }
@@ -499,6 +503,17 @@ func (s *Server) serverRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Missing server query parameter", http.StatusBadRequest)
 		return
 	}
+	if s.conf.WSWire {
+		w.Header().Set(httprelay.ServerIDHeader, s.id)
+		if wsServerID := r.Header.Get(httprelay.ServerIDHeader); wsServerID != "" && wsServerID != s.id {
+			// The relay client's WebSocket tunnel is still connected to another
+			// server replica (e.g. after a shard move). Return 408 immediately
+			// so it learns our ID and moves its tunnel without waiting for a
+			// full poll timeout.
+			http.Error(w, "Server instance changed", http.StatusRequestTimeout)
+			return
+		}
+	}
 	slog.Info("Relay client connected", slog.String("ServerName", server))
 
 	// Get pending request from client and sent as a reply to the relay-client.
@@ -614,6 +629,22 @@ func (s *Server) Handler() http.Handler {
 	)
 }
 
+// StartReaper periodically reaps inactive requests and backends until ctx is cancelled.
+func (s *Server) StartReaper(ctx context.Context) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case t := <-ticker.C:
+			s.b.ReapInactiveRequests(t.Add(-1 * s.conf.InactiveRequestTimeout))
+			// Reap backends that have been inactive for InactiveBackendTimeout.
+			s.b.ReapInactiveBackends(t.Add(-1 * s.conf.InactiveBackendTimeout))
+		}
+	}
+}
+
 func (s *Server) StartOnListener(ctx context.Context, ln net.Listener) {
 	h1s := &http.Server{
 		Handler: s.Handler(),
@@ -627,18 +658,8 @@ func (s *Server) StartOnListener(ctx context.Context, ln net.Listener) {
 	slog.Info("Relay server listening", slog.Int("Port", ln.Addr().(*net.TCPAddr).Port))
 
 	g.Go(func() error {
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-gCtx.Done():
-				return nil
-			case t := <-ticker.C:
-				s.b.ReapInactiveRequests(t.Add(-1 * s.conf.InactiveRequestTimeout))
-				// Reap backends that have been inactive for InactiveBackendTimeout.
-				s.b.ReapInactiveBackends(t.Add(-1 * s.conf.InactiveBackendTimeout))
-			}
-		}
+		s.StartReaper(gCtx)
+		return nil
 	})
 
 	g.Go(func() error {

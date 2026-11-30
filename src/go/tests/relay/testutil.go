@@ -22,7 +22,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -103,17 +105,24 @@ type RelayEnv struct {
 
 // InMemoryRelayEnv holds an in-memory relay test environment backed by httptest.NewTestServer.
 type InMemoryRelayEnv struct {
-	Client   *http.Client
-	RelayURL string
+	Client      *http.Client
+	RelayURL    string
+	RelayServer *server.Server
+}
+
+type SetupRelayOptions struct {
+	SetupHTTPClients func(relayHTTPClient, backendHTTPClient *http.Client)
+	WSWire           bool
 }
 
 // SetupInMemoryRelay creates an in-memory relay environment using httptest.NewTestServer,
 // suitable for use with testing/synctest.
-func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler http.Handler) *InMemoryRelayEnv {
+func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler http.Handler, opts SetupRelayOptions) *InMemoryRelayEnv {
 	t.Helper()
 
 	relayServer := server.NewServer(server.Config{
 		BlockSize: 10 * 1024,
+		WSWire:    opts.WSWire,
 	})
 	relayTS := httptest.NewTestServer(t, relayServer.Handler())
 	backendTS := httptest.NewTestServer(t, backendHandler)
@@ -124,17 +133,32 @@ func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler
 	backendHTTPClient.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
+	if opts.SetupHTTPClients != nil {
+		opts.SetupHTTPClients(relayHTTPClient, &backendHTTPClient)
+	}
+
+	config.WSWire = opts.WSWire
+	if opts.WSWire {
+		config.RelayScheme = "http"
+		config.RelayAddress = strings.TrimPrefix(relayTS.URL, "http://")
+		config.BackendScheme = "http"
+		config.BackendAddress = strings.TrimPrefix(backendTS.URL, "http://")
+		config.DisableAuthForRemote = true
+	}
 
 	relayClient := client.NewClient(config)
-	ctx, cancel := context.WithCancel(t.Context())
+	reaperCtx, cancelReaper := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		relayClient.StartWithClients(ctx, relayHTTPClient, &backendHTTPClient)
+		relayServer.StartReaper(reaperCtx)
+	})
+	wg.Go(func() {
+		relayClient.StartWithClients(t.Context(), relayHTTPClient, &backendHTTPClient)
 	})
 
 	t.Cleanup(func() {
 		synctest.Wait()
-		cancel()
+		cancelReaper()
 		relayTS.CloseClientConnections()
 		backendTS.CloseClientConnections()
 		wg.Wait()
@@ -144,8 +168,9 @@ func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler
 	synctest.Wait()
 
 	return &InMemoryRelayEnv{
-		Client:   relayHTTPClient,
-		RelayURL: relayTS.URL,
+		Client:      relayHTTPClient,
+		RelayURL:    relayTS.URL,
+		RelayServer: relayServer,
 	}
 }
 
@@ -174,4 +199,63 @@ func SetupRelay(t testing.TB, config client.ClientConfig) (*RelayEnv, net.Listen
 		RelayPort:   relayPort,
 		BackendPort: backendPort,
 	}, backendLn, cleanup
+}
+
+// MockTransport wraps a `http.RoundTripper` with assertion.
+// If the transport receives requests without an expectation, it will be reported as an error in the test.
+type MockTransport struct {
+	t          *testing.T
+	impl       http.RoundTripper
+	expectReqs []func(req *http.Request)
+	m          sync.Mutex
+}
+
+func (m *MockTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	m.m.Lock()
+	if len(m.expectReqs) == 0 {
+		m.m.Unlock()
+		m.t.Errorf("unexpected request %s %s", req.Method, req.URL)
+		return m.impl.RoundTrip(req)
+	}
+	expect := m.expectReqs[0]
+	m.expectReqs = m.expectReqs[1:]
+	m.m.Unlock()
+	expect(req)
+	return m.impl.RoundTrip(req)
+}
+
+func (m *MockTransport) ExpectRequest(expect func(req *http.Request)) {
+	m.expectReqs = append(m.expectReqs, expect)
+}
+
+func NewMockTransport(t *testing.T, impl http.RoundTripper) *MockTransport {
+	m := &MockTransport{t: t, impl: impl}
+	t.Cleanup(func() {
+		m.m.Lock()
+		defer m.m.Unlock()
+		if len(m.expectReqs) != 0 {
+			t.Errorf("%d expected requests were not received", len(m.expectReqs))
+		}
+	})
+	return m
+}
+
+// SwappableTransport is a concurrency-safe http.RoundTripper whose underlying
+// transport can be replaced at runtime without mutating http.Client.Transport.
+type SwappableTransport struct {
+	current atomic.Pointer[http.RoundTripper]
+}
+
+func NewSwappableTransport(backend http.RoundTripper) *SwappableTransport {
+	t := &SwappableTransport{}
+	t.current.Store(&backend)
+	return t
+}
+
+func (t *SwappableTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return (*t.current.Load()).RoundTrip(req)
+}
+
+func (t *SwappableTransport) SwapBackend(backend http.RoundTripper) {
+	t.current.Store(&backend)
 }
