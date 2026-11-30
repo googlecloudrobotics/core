@@ -3,7 +3,11 @@ prometheus:
   serviceMonitor:
     metricRelabelings:  []
 
+# Populated by app-rollout-controller from the base chart's use_gateway setting.
+use_gateway: "false"
+
 kubernetes_relay_server:
+  # Setting replicas > 1 requires use_gateway="true" (Envoy Gateway consistent hashing).
   replicas: 1
   resources:
     requests:
