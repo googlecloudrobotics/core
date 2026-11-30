@@ -16,9 +16,11 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -31,6 +33,9 @@ import (
 	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
 
 	hijacktest "github.com/getlantern/httptest"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -836,5 +841,131 @@ func TestResponseFilterChunking(t *testing.T) {
 	_, more := <-chunks
 	if more {
 		t.Error("Expected chunks channel to be closed")
+	}
+}
+
+func TestH2CPerStreamTracing(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSyncer(exporter),
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.NeverSample())),
+	)
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() failed: %v", err)
+	}
+	s := NewServer(Config{TracerProvider: tp})
+	s.b.req["robot"] = &backendState{reqChan: make(chan *pb.HttpRequest), lastActivity: time.Now()}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	var srvWG sync.WaitGroup
+	srvWG.Go(func() { s.StartOnListener(ctx, ln) })
+	t.Cleanup(func() {
+		cancel()
+		srvWG.Wait()
+	})
+
+	// Answer two relayed requests from the broker in the background.
+	relayed := make(chan *pb.HttpRequest, 2)
+	go func() {
+		for range 2 {
+			req, err := s.b.GetRequest(ctx, "robot", "/")
+			if err != nil {
+				return
+			}
+			relayed <- req
+			_ = s.b.SendResponse(&pb.HttpResponse{
+				Id:         req.Id,
+				StatusCode: proto.Int32(http.StatusOK),
+				Body:       []byte("ok"),
+				Eof:        proto.Bool(true),
+			})
+		}
+	}()
+
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			Protocols:       h2cProtocols,
+			MaxConnsPerHost: 1,
+		},
+	}
+	t.Cleanup(httpClient.CloseIdleConnections)
+
+	traceIDs := []string{
+		"11111111111111111111111111111111",
+		"22222222222222222222222222222222",
+	}
+	parentSpanIDs := []string{
+		"aaaaaaaaaaaaaaaa",
+		"bbbbbbbbbbbbbbbb",
+	}
+
+	for i, tid := range traceIDs {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+			fmt.Sprintf("http://%s/pkg.Svc/Method%d", ln.Addr().String(), i),
+			strings.NewReader("payload"))
+		if err != nil {
+			t.Fatalf("http.NewRequestWithContext() failed: %v", err)
+		}
+		req.Header.Set("X-Server-Name", "robot")
+		req.Header.Set("Content-Type", "application/grpc")
+		req.Header.Set("traceparent", fmt.Sprintf("00-%s-%s-01", tid, parentSpanIDs[i]))
+
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("request %d failed: %v", i, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.ProtoMajor != 2 {
+			t.Fatalf("request %d used HTTP/%d.%d, want HTTP/2", i, resp.ProtoMajor, resp.ProtoMinor)
+		}
+
+		backendReq := <-relayed
+		var gotTraceparent string
+		for _, h := range backendReq.Header {
+			if strings.EqualFold(h.GetName(), "traceparent") {
+				gotTraceparent = h.GetValue()
+			}
+		}
+		wantPrefix := fmt.Sprintf("00-%s-", tid)
+		if !strings.HasPrefix(gotTraceparent, wantPrefix) || !strings.HasSuffix(gotTraceparent, "-01") {
+			t.Errorf("request %d forwarded traceparent = %q, want prefix %q and sampled flag -01", i, gotTraceparent, wantPrefix)
+		}
+	}
+
+	if err := tp.ForceFlush(t.Context()); err != nil {
+		t.Fatalf("tp.ForceFlush() failed: %v", err)
+	}
+
+	spans := exporter.GetSpans()
+	seenTrace := map[string]bool{}
+	for _, sp := range spans {
+		if sp.Name == "*" {
+			t.Errorf("unexpected HTTP/2 preface span %q recorded", sp.Name)
+		}
+		if sp.Name == "/pkg.Svc/Method0" || sp.Name == "/pkg.Svc/Method1" {
+			tid := sp.SpanContext.TraceID().String()
+			seenTrace[tid] = true
+			if sp.SpanKind != trace.SpanKindServer {
+				t.Errorf("span %q kind = %v, want SpanKindServer", sp.Name, sp.SpanKind)
+			}
+			idx := 0
+			if sp.Name == "/pkg.Svc/Method1" {
+				idx = 1
+			}
+			if sp.Parent.SpanID().String() != parentSpanIDs[idx] {
+				t.Errorf("span %q parent = %s, want %s", sp.Name, sp.Parent.SpanID(), parentSpanIDs[idx])
+			}
+		}
+	}
+	for _, tid := range traceIDs {
+		if !seenTrace[tid] {
+			t.Errorf("missing server span for trace ID %s (recorded spans: %d)", tid, len(spans))
+		}
 	}
 }
