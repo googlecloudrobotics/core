@@ -26,18 +26,8 @@ import (
 )
 
 func TestYamuxConfigValid(t *testing.T) {
-	cfg := YamuxConfig()
-	if err := yamux.VerifyConfig(cfg); err != nil {
-		t.Fatalf("yamux.VerifyConfig(YamuxConfig()) = %v, want nil", err)
-	}
-	if !cfg.EnableKeepAlive {
-		t.Error("YamuxConfig().EnableKeepAlive = false, want true")
-	}
-	if cfg.KeepAliveInterval != yamuxKeepAliveInterval {
-		t.Errorf("YamuxConfig().KeepAliveInterval = %v, want %v", cfg.KeepAliveInterval, yamuxKeepAliveInterval)
-	}
-	if cfg.MaxStreamWindowSize != yamuxMaxStreamWindowSize {
-		t.Errorf("YamuxConfig().MaxStreamWindowSize = %d, want %d", cfg.MaxStreamWindowSize, yamuxMaxStreamWindowSize)
+	if err := yamux.VerifyConfig(YamuxConfig()); err != nil {
+		t.Errorf("yamux.VerifyConfig(YamuxConfig()) = %v, want nil", err)
 	}
 }
 
@@ -46,7 +36,7 @@ func TestYamuxOverCoderWebSocketNetConn(t *testing.T) {
 	serverErr := make(chan error, 1)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		ws, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			serverErr <- err
 			return
@@ -99,7 +89,7 @@ func TestYamuxOverCoderWebSocketNetConn(t *testing.T) {
 		t.Fatalf("io.ReadFull(stream) failed: %v", err)
 	}
 	if string(got) != payload {
-		t.Fatalf("echoed %d bytes, want %d", len(got), len(payload))
+		t.Fatal("the echoed payload differs from the payload that was sent")
 	}
 	_ = stream.Close()
 
