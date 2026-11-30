@@ -16,6 +16,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +27,10 @@ import (
 
 	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
 
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -395,5 +400,105 @@ func TestStreamToBackend(t *testing.T) {
 	}
 	if !backendWriter.closed {
 		t.Errorf("Expected backendWriter to be closed")
+	}
+}
+
+func TestHandleRequestSpanHierarchy(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSyncer(exporter),
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.NeverSample())),
+	)
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	cfg := DefaultClientConfig()
+	cfg.ServerName = "foo"
+	cfg.MaxChunkSize = 4
+	cfg.BlockSize = 4
+	cfg.TracerProvider = tp
+	c := NewClient(cfg)
+
+	var postCount int
+	relayClient := &http.Client{
+		Transport: &mockTransport{
+			roundTrip: func(req *http.Request) (*http.Response, error) {
+				postCount++
+				_, _ = io.ReadAll(req.Body)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("ok")),
+				}, nil
+			},
+		},
+	}
+	backendClient := &http.Client{
+		Transport: &mockTransport{
+			roundTrip: func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/grpc"}},
+					Body:       io.NopCloser(strings.NewReader("chunk1-chunk2-chunk3")),
+				}, nil
+			},
+		},
+	}
+
+	const parentTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const parentSpanID = "00f067aa0ba902b7"
+	pbreq := &pb.HttpRequest{
+		Id:     proto.String("foo:1"),
+		Method: proto.String(http.MethodPost),
+		Url:    proto.String("http://invalid/pkg.Svc/Stream"),
+		Header: []*pb.HttpHeader{
+			{Name: proto.String("Content-Type"), Value: proto.String("application/grpc")},
+			{Name: proto.String("Traceparent"), Value: proto.String("00-" + parentTraceID + "-" + parentSpanID + "-01")},
+		},
+	}
+
+	c.handleRequest(t.Context(), relayClient, backendClient, pbreq)
+	if err := tp.ForceFlush(t.Context()); err != nil {
+		t.Fatalf("ForceFlush() failed: %v", err)
+	}
+	if postCount < 2 {
+		t.Fatalf("expected chunked response (>1 posts), got %d", postCount)
+	}
+
+	byName := map[string]tracetest.SpanStub{}
+	var forwardSpans int
+	for _, sp := range exporter.GetSpans() {
+		if sp.Name == "Forwarding response to relay" {
+			forwardSpans++
+		}
+		byName[sp.Name] = sp
+	}
+	if forwardSpans != 1 {
+		t.Fatalf("got %d 'Forwarding response to relay' spans across %d chunks, want 1", forwardSpans, postCount)
+	}
+
+	recvSpan, ok := byName["Recv./pkg.Svc/Stream"]
+	if !ok {
+		t.Fatalf("missing Recv./pkg.Svc/Stream span; got %v", byName)
+	}
+	if recvSpan.SpanKind != trace.SpanKindServer {
+		t.Errorf("Recv span kind = %v, want SpanKindServer", recvSpan.SpanKind)
+	}
+	if recvSpan.SpanContext.TraceID().String() != parentTraceID || recvSpan.Parent.SpanID().String() != parentSpanID {
+		t.Errorf("Recv span trace/parent = (%s, %s), want (%s, %s)",
+			recvSpan.SpanContext.TraceID(), recvSpan.Parent.SpanID(), parentTraceID, parentSpanID)
+	}
+
+	fwdSpan := byName["Forwarding response to relay"]
+	if fwdSpan.Parent.SpanID() != recvSpan.SpanContext.SpanID() {
+		t.Errorf("Forwarding response span parent = %s, want Recv span %s (not ended channel span)",
+			fwdSpan.Parent.SpanID(), recvSpan.SpanContext.SpanID())
+	}
+	var gotBytes int64
+	for _, a := range fwdSpan.Attributes {
+		if a.Key == attribute.Key("relay.bytes") {
+			gotBytes = a.Value.AsInt64()
+		}
+	}
+	if gotBytes != int64(len("chunk1-chunk2-chunk3")) {
+		t.Errorf("relay.bytes = %d, want %d", gotBytes, len("chunk1-chunk2-chunk3"))
 	}
 }
