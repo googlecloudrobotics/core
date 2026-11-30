@@ -49,6 +49,22 @@ The benchmarks vary two key parameters in the `RelayClient`:
 | 1 MB | 10 KB | 1 MB | ~180 MB/s |
 | 100 MB | 64 KB | 1 MB | ~400 MB/s |
 
+## Latency Benchmarks
+
+`BenchmarkThroughput` runs everything on `localhost`, where the round trips between relay-client and relay-server are almost free. In production they dominate. `BenchmarkUpload`, `BenchmarkGRPCUnary` and `BenchmarkGRPCBiDiStream` therefore run with and without a simulated round-trip time between relay-client and relay-server (`RTT20ms` and `RTT0s`).
+
+They also report `relay-reqs/op`, the number of requests the relay-client made per operation. It hardly depends on the machine, so it shows a change of the relay protocol even on a noisy machine.
+
+## Comparing Two Revisions
+
+Run the benchmarks several times on both revisions, on the same machine, and compare the results with [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat):
+
+```bash
+bazel run //src/go/tests/relay:throughput_benchmark_test -- -test.run='^$' -test.bench='Upload|GRPC' -test.count=10 > new.txt
+# Check out the base revision and write its results to old.txt in the same way.
+benchstat old.txt new.txt
+```
+
 ## Design Considerations
 
 Based on this data, future optimizations could include:
