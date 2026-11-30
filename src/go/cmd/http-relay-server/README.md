@@ -105,41 +105,45 @@ The relay-client keeps polling as well. For each request, the relay-server uses
 the tunnel if the backend has one and polling otherwise, so relay-clients and
 relay-servers with and without the tunnel work together.
 
-#### What changes for requests that use the tunnel
+#### Where the tunnel is not on par with polling
 
-The tunnel trades some of the robustness of polling for streaming:
+Polling is stateful: the relay-server keeps each request and its response in
+memory, and the relay-client fetches and delivers them in separate HTTP
+requests that it sends again when they fail. The tunnel is a pipe: what is in
+flight when the connection is lost is gone, and nothing is sent again. Requests
+that use the tunnel are therefore less robust than with polling:
 
-- **Shared fate.** All requests of a backend share one TCP connection. When it
-  is cut (gateway restart, network change, missed keepalive), every in-flight
-  request of that backend fails, including long-lived ones such as
-  `kubectl logs -f`. With polling, each chunk is a separate HTTP request that
-  is retried, so such requests survive short interruptions.
-- **Silent fallback.** While the tunnel is down, requests use polling, and
-  streaming requests hang as they do without the tunnel. The relay-client
-  reconnects with a backoff of 1s to 1min.
-- **Shutdown.** When the relay-server shuts down, in-flight tunnel requests are
-  cancelled at once with `502`. Polling requests get up to 20s to finish.
-- **Timeouts and errors.** `--inactive_request_timeout` does not apply: a
-  request waits for the backend for as long as the user-client does. Tunnel
-  failures are reported as `502`, not `504`.
-- **Several relay-clients with one name.** The relay-client that connected last
-  gets all new requests. With polling they share them.
-- **Authentication.** The relay-client authenticates when it opens the tunnel,
-  not for each request.
-- **Metrics.** The `broker_*` metrics only count polling requests.
-- **Memory.** Each open request can buffer up to 4 MiB on the receiving side
-  when the reader is slower than the tunnel. The relay-client's
-  `--max_chunk_size` and `--block_size` do not apply.
-- **Sharding / multi-replica deployments.** `/server/ws?server=$foo` carries
-  the `server` query parameter for consistent hashing alongside the polling
-  endpoints. Each relay-server replica returns an ephemeral
-  `X-Relay-Server-Id` header on `/server/ws` and `/server/request` so that when
-  consistent hashing moves a backend to a new replica, the relay-client detects
-  the replica change on its next poll, drains in-flight streams on the old
-  tunnel via yamux `GoAway`, and opens a new tunnel to the new replica.
-- **Proxies.** Proxies between relay-client and relay-server must allow
-  WebSocket upgrades on `/server/ws` and long-lived connections. The tunnel
-  sends a keepalive every 20s.
+| Case | Polling | Tunnel |
+| --- | --- | --- |
+| The connection between relay-client and relay-server is cut (network change, gateway restart, TCP reset) | The response of an open request goes on: each part is sent again until it arrives, for up to `--inactive_request_timeout` (60s). | Every open request of the backend fails at once, including long-lived ones such as `kubectl logs -f`. |
+| The connection stalls without being cut | The response of an open request goes on if the connection comes back within `--inactive_request_timeout`. | Open requests go on if the connection comes back within 10s. Otherwise they fail, at the latest when the tunnel is closed because a keepalive (sent every 20s) was not answered within 10s. |
+| A request arrives while the connection is down | Often still succeeds: the request is handed to a poll that is already open, or waits up to 10s for one, and its response may take up to `--inactive_request_timeout`. | Fails with `502` when the loss is noticed. After that, and until the relay-client has opened the tunnel again (it tries after about 1s, then with delays that grow up to 90s), requests use polling, where streaming requests hang as they do without the tunnel. |
+| The relay-server shuts down | Open requests get up to 20s to finish. | Open requests are cancelled at once: `502` if the response has not started, otherwise the response is cut off. |
+| The backend does not answer | `504` after `--inactive_request_timeout`. | The request waits for as long as the user-client does. |
+| Errors of the relay itself | `503` for an unknown relay-client, `500` when no poll takes the request within 10s, `504` for a timeout. | `502` for every failure of the tunnel. |
+| Several relay-clients with one name | They share the requests. | The one that connected last gets all new requests. When it disconnects, requests use polling until a relay-client opens a tunnel, even if another one still has its tunnel. |
+| Request body without `Content-Length`, e.g. from an HTTP/2 user-client | The backend gets it with a `Content-Length`. | The backend gets it without one (chunked over HTTP/1.1). |
+| Hop-by-hop request headers such as `Connection`, `Keep-Alive` and `Proxy-Authorization` | Passed on to the backend. | Not passed on, except for protocol upgrades. |
+| Authentication of the relay-client | For each request. | Once, when it opens the tunnel. |
+| Metrics and logs | `broker_*` metrics and a log line with the request ID for each request. | None for each request. |
+| Memory | The whole request body, and the response in parts of the relay-client's `--max_chunk_size`. | Up to 4 MiB for each direction of an open request whose reader is slower than the tunnel. `--max_chunk_size` and `--block_size` do not apply. |
+
+Proxies between relay-client and relay-server must allow WebSocket upgrades on
+`/server/ws` and connections that stay open. A proxy that limits the lifetime
+of a connection cuts the tunnel, with the effect described above, each time the
+limit is reached.
+
+#### Several relay-server instances
+
+When a load balancer distributes relay-clients over several relay-server
+instances by the `server` query parameter, `/server/ws` is routed like
+`/server/request`. When it moves a relay-client to another instance, polling
+follows with the next poll. Relay-client and relay-server notice from the
+`X-Relay-Server-Id` header of that poll that the tunnel is still connected to
+the previous instance, and the relay-client opens a tunnel to the new one. As
+with polling, this takes up to 30s, during which new requests fail with `503`.
+Requests that are open on the previous tunnel finish there, which polling does
+not support. The previous tunnel is closed when the last of them is done.
 
 ## Tested capabilities
 

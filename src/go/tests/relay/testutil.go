@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -112,7 +113,21 @@ type InMemoryRelayEnv struct {
 
 type SetupRelayOptions struct {
 	SetupHTTPClients func(relayHTTPClient, backendHTTPClient *http.Client)
-	WSWire           bool
+	// WSWire connects relay client and relay server over the WebSocket tunnel
+	// as well. Tests that use it have to run in WSSyncTest.
+	WSWire bool
+}
+
+// WSSyncTest is synctest.Test for tests that use the WebSocket tunnel. yamux
+// keeps its timers in a package-level sync.Pool, and a timer of one bubble
+// must not be used in another one. Two garbage collections empty the pool.
+func WSSyncTest(t *testing.T, f func(t *testing.T)) {
+	t.Helper()
+	defer func() {
+		runtime.GC()
+		runtime.GC()
+	}()
+	synctest.Test(t, f)
 }
 
 // SetupInMemoryRelay creates an in-memory relay environment using httptest.NewTestServer,

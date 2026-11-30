@@ -15,6 +15,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -26,8 +27,8 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -42,181 +43,66 @@ import (
 )
 
 const (
-	wsPath                  = "/server/ws"
-	wsHandshakeTimeout      = 30 * time.Second
-	wsInitialReconnectDelay = time.Second
-	wsMaxReconnectDelay     = time.Minute
-	wsStableSessionDuration = 30 * time.Second
-	wsMaxErrorBodyBytes     = 256
+	// The tunnel is opened again after a delay that grows from the minimum to
+	// the maximum, each changed by up to 50% at random. A tunnel that stayed
+	// open for wsStableDuration starts at the minimum again.
+	wsMinReconnectDelay = time.Second
+	wsMaxReconnectDelay = time.Minute
+	wsStableDuration    = 30 * time.Second
 )
 
-var preservedForwardHeaders = []string{
-	"Forwarded",
-	"X-Forwarded-For",
-	"X-Forwarded-Host",
-	"X-Forwarded-Proto",
-}
-
-type wsHandshakeError struct {
-	statusCode int
-	body       string
-	err        error
-}
-
-func (e *wsHandshakeError) Error() string {
-	if e.body != "" {
-		return fmt.Sprintf("WebSocket handshake failed (HTTP %d %s: %s): %v", e.statusCode, http.StatusText(e.statusCode), e.body, e.err)
-	}
-	return fmt.Sprintf("WebSocket handshake failed (HTTP %d %s): %v", e.statusCode, http.StatusText(e.statusCode), e.err)
-}
-
-func (e *wsHandshakeError) Unwrap() error {
-	return e.err
-}
-
-func (e *wsHandshakeError) isUnsupported() bool {
-	switch e.statusCode {
-	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUpgradeRequired, http.StatusNotImplemented:
-		return true
-	default:
-		return false
-	}
-}
-
-// wsSession wraps a yamux session with active-stream tracking so a session
-// can drain its in-flight requests after GoAway before closing.
-type wsSession struct {
-	serverID string
-	sess     *yamux.Session
-
-	mu       sync.Mutex
-	active   int
-	draining bool
-	closed   bool
-}
-
-func (s *wsSession) Accept() (net.Conn, error) {
-	conn, err := s.sess.Accept()
-	if err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		_ = conn.Close()
-		return nil, net.ErrClosed
-	}
-	s.active++
-	s.mu.Unlock()
-	return &trackedConn{Conn: conn, session: s}, nil
-}
-
-func (s *wsSession) Close() error {
-	s.mu.Lock()
-	s.closed = true
-	s.mu.Unlock()
-	return s.sess.Close()
-}
-
-func (s *wsSession) Addr() net.Addr {
-	return s.sess.Addr()
-}
-
-func (s *wsSession) drain() {
-	_ = s.sess.GoAway()
-	s.mu.Lock()
-	s.draining = true
-	shouldClose := s.active == 0 && !s.closed
-	if shouldClose {
-		s.closed = true
-	}
-	s.mu.Unlock()
-	if shouldClose {
-		_ = s.sess.Close()
-	}
-}
-
-type trackedConn struct {
-	net.Conn
-	session *wsSession
-	once    sync.Once
-}
-
-func (c *trackedConn) Close() error {
-	err := c.Conn.Close()
-	c.once.Do(func() {
-		s := c.session
-		s.mu.Lock()
-		s.active--
-		shouldClose := s.draining && s.active == 0 && !s.closed
-		if shouldClose {
-			s.closed = true
-		}
-		s.mu.Unlock()
-		if shouldClose {
-			_ = s.sess.Close()
-		}
-	})
-	return err
-}
-
-// wsRelay maintains a persistent WebSocket + yamux.Server tunnel to
-// http-relay-server and serves incoming yamux streams via net/http's
-// ReverseProxy, completely independent of the HTTP polling path.
+// wsRelay keeps a WebSocket tunnel to the relay server open and serves the
+// requests that the relay server sends over it. It runs next to the polling
+// workers; the relay server picks one of the two for each request.
 type wsRelay struct {
-	config      ClientConfig
-	httpClient  *http.Client
-	tokenSource oauth2.TokenSource
-	handler     http.Handler
+	config     ClientConfig
+	httpClient *http.Client
+	handler    http.Handler
 
-	initialReconnectDelay time.Duration
-	maxReconnectDelay     time.Duration
-	stableSessionDuration time.Duration
-
-	mu        sync.Mutex
-	epoch     uint64
-	current   *wsSession
-	migrateCh chan struct{}
+	mu sync.Mutex
+	// serverID is the relay-server instance that the tunnel is connected to,
+	// or "" without a tunnel.
+	serverID string
+	// moved is closed when polling reaches another instance than serverID.
+	moved chan struct{}
 }
 
-func newWSRelay(ctx context.Context, cfg ClientConfig, localTransport http.RoundTripper) (*wsRelay, error) {
-	var ts oauth2.TokenSource
-	if cfg.RelayScheme == "https" && !cfg.DisableAuthForRemote {
-		const scope = "https://www.googleapis.com/auth/cloud-platform.read-only"
+// newWSHTTPClient returns the client that opens the tunnel. It authenticates
+// like the polling client, but speaks HTTP/1.1 only, as the WebSocket
+// handshake needs it.
+func newWSHTTPClient(ctx context.Context, cfg ClientConfig) (*http.Client, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	client := &http.Client{Transport: transport}
+	if !cfg.DisableAuthForRemote {
+		ctx := context.WithValue(ctx, oauth2.HTTPClient, client)
+		scope := "https://www.googleapis.com/auth/cloud-platform.read-only"
 		var err error
-		ts, err = google.DefaultTokenSource(ctx, scope)
-		if err != nil {
-			return nil, fmt.Errorf("configuring relay WebSocket credentials: %w", err)
+		if client, err = google.DefaultClient(ctx, scope); err != nil {
+			return nil, err
 		}
 	}
-
-	wsTransport := http.DefaultTransport.(*http.Transport).Clone()
-	wsTransport.ForceAttemptHTTP2 = false
-	wsTransport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
-
-	return newWSRelayWithClient(cfg, &http.Client{Transport: wsTransport}, ts, localTransport), nil
+	// Limits the handshake, not the lifetime of the tunnel.
+	client.Timeout = cfg.RemoteRequestTimeout
+	return client, nil
 }
 
-func newWSRelayWithClient(cfg ClientConfig, httpClient *http.Client, tokenSource oauth2.TokenSource, localTransport http.RoundTripper) *wsRelay {
+// newWSRelay returns a wsRelay that opens the tunnel with httpClient, which
+// must speak HTTP/1.1, and sends requests to the backend with localTransport.
+func newWSRelay(cfg ClientConfig, httpClient *http.Client, localTransport http.RoundTripper) *wsRelay {
 	proxy := &httputil.ReverseProxy{
-		Transport:     localTransport,
+		Transport: localTransport,
+		// Flush every write, e.g. each message of a gRPC stream.
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			for _, h := range preservedForwardHeaders {
-				if v, ok := pr.In.Header[h]; ok {
-					pr.Out.Header[h] = v
-				}
-			}
+			httprelay.PreserveRequest(pr)
 			pr.Out.URL.Scheme = cfg.BackendScheme
 			pr.Out.URL.Host = cfg.BackendAddress
 			pr.Out.URL.Path = cfg.BackendPath + pr.In.URL.Path
-			if pr.In.URL.RawPath != "" && cfg.BackendPath != "" {
-				pr.Out.URL.RawPath = cfg.BackendPath + pr.In.URL.RawPath
-			}
+			pr.Out.URL.RawPath = ""
+			pr.Out.Host = cfg.BackendAddress
 			if cfg.PreserveHost {
 				pr.Out.Host = pr.In.Host
-			} else {
-				pr.Out.Host = cfg.BackendAddress
 			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
@@ -228,8 +114,11 @@ func newWSRelayWithClient(cfg ClientConfig, httpClient *http.Client, tokenSource
 		},
 	}
 
-	baseHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = http.NewResponseController(w).EnableFullDuplex()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		// Let the backend answer while the request body is still open.
+		_ = rc.EnableFullDuplex()
+		r.Body = &abortableBody{body: r.Body, rc: rc}
 		if cfg.AuthenticationTokenFile != "" {
 			token, err := os.ReadFile(cfg.AuthenticationTokenFile)
 			if err != nil {
@@ -243,259 +132,196 @@ func newWSRelayWithClient(cfg ClientConfig, httpClient *http.Client, tokenSource
 		proxy.ServeHTTP(w, r)
 	})
 
-	tracedHandler := otelhttp.NewHandler(
-		baseHandler,
-		"",
-		otelhttp.WithPropagators(telemetry.HTTPPropagator),
-		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-			return "Recv." + r.URL.Path
-		}),
-	)
-
 	return &wsRelay{
-		config:                cfg,
-		httpClient:            httpClient,
-		tokenSource:           tokenSource,
-		handler:               tracedHandler,
-		initialReconnectDelay: wsInitialReconnectDelay,
-		maxReconnectDelay:     wsMaxReconnectDelay,
-		stableSessionDuration: wsStableSessionDuration,
-		migrateCh:             make(chan struct{}, 1),
+		config:     cfg,
+		httpClient: httpClient,
+		handler: otelhttp.NewHandler(handler, "",
+			otelhttp.WithPropagators(telemetry.HTTPPropagator),
+			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+				return "Recv." + r.URL.Path
+			}),
+		),
 	}
 }
 
-// currentServer returns the server instance ID of the active WebSocket session
-// along with its monotonic epoch. Polling requests capture both before sending
-// so late responses from a previous shard cannot trigger a spurious migration.
-func (w *wsRelay) currentServer() (string, uint64) {
+// abortableBody is the body of a request from the tunnel. Unlike the body of
+// an HTTP/1 request, which waits for the rest of the request when it is
+// closed, its Close stops a Read that is in flight. ReverseProxy and the
+// backend transport close the body when the backend has answered. Without
+// this, the end of a response would wait for the user client to end its
+// request, e.g. when the backend ends a gRPC stream with an error while the
+// user client keeps its side open.
+type abortableBody struct {
+	body io.Reader
+	rc   *http.ResponseController
+	// eof is set when the request has been read to its end. The connection is
+	// then only read to notice that the relay server closed it, which cancels
+	// the request, so that Close must not stop that Read.
+	eof atomic.Bool
+}
+
+func (b *abortableBody) Read(p []byte) (int, error) {
+	n, err := b.body.Read(p)
+	if err == io.EOF {
+		b.eof.Store(true)
+	}
+	return n, err
+}
+
+func (b *abortableBody) Close() error {
+	if b.eof.Load() {
+		return nil
+	}
+	return b.rc.SetReadDeadline(time.Now())
+}
+
+// tunnelServerID returns the relay-server instance that the tunnel is
+// connected to, or "" without a tunnel.
+func (w *wsRelay) tunnelServerID() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.current == nil {
-		return "", w.epoch
-	}
-	return w.current.serverID, w.epoch
+	return w.serverID
 }
 
-// observeServerID triggers a tunnel migration when a polling response shows
-// that consistent hashing has routed this backend to a different server replica.
-func (w *wsRelay) observeServerID(reqEpoch uint64, serverID string) {
-	if serverID == "" {
-		return
-	}
+// serverMoved tells the tunnel that a poll was answered by another relay-server
+// instance than from, which the tunnel was connected to when the poll started.
+// A load balancer in front of several instances does that when it moves this
+// relay client to another one. The tunnel then has to move as well, as user
+// requests arrive at that instance from now on.
+func (w *wsRelay) serverMoved(from string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if reqEpoch != w.epoch || w.current == nil || w.current.serverID == "" || w.current.serverID == serverID {
-		return
-	}
-	// Clear current synchronously so the next /server/request stops sending the
-	// old server ID while the WebSocket reconnects to the new replica.
-	w.current = nil
-	w.epoch++
-	select {
-	case w.migrateCh <- struct{}{}:
-	default:
+	// Polls run concurrently, so the tunnel can have moved already.
+	if from != "" && w.serverID == from {
+		w.serverID = ""
+		close(w.moved)
 	}
 }
 
-func (w *wsRelay) setCurrent(s *wsSession) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	select {
-	case <-w.migrateCh:
-	default:
-	}
-	w.epoch++
-	w.current = s
-}
-
-func (w *wsRelay) clearCurrent(s *wsSession) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.current == s {
-		w.current = nil
-		w.epoch++
-	}
-}
-
+// run keeps the tunnel open until ctx is done.
 func (w *wsRelay) run(ctx context.Context) {
-	var drainWg sync.WaitGroup
-	defer drainWg.Wait()
+	// Tunnels that were replaced after a move and still have open requests.
+	var replaced sync.WaitGroup
+	defer replaced.Wait()
 
-	bo := backoff.NewExponentialBackOff()
-	bo.InitialInterval = w.initialReconnectDelay
-	bo.RandomizationFactor = 0.5
-	bo.Multiplier = 2
-	bo.MaxInterval = w.maxReconnectDelay
-	bo.MaxElapsedTime = 0
-	bo.Reset()
-
-	loggedUnsupported := false
-	var lastMigration time.Time
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		ts, connectedAt, err := w.connect(ctx)
-		if ctx.Err() != nil {
-			if ts != nil {
-				_ = ts.Close()
-			}
-			return
-		}
-
+	delays := backoff.NewExponentialBackOff(
+		backoff.WithInitialInterval(wsMinReconnectDelay),
+		backoff.WithMaxInterval(wsMaxReconnectDelay),
+		backoff.WithMaxElapsedTime(0),
+	)
+	failing := false
+	for ctx.Err() == nil {
+		sess, serverID, err := w.connect(ctx)
 		if err == nil {
-			loggedUnsupported = false
-			w.setCurrent(ts)
-
-			srv := &http.Server{
-				Handler: w.handler,
-				BaseContext: func(net.Listener) context.Context {
-					return ctx
-				},
-			}
-			serveDone := make(chan error, 1)
-			go func() {
-				serveDone <- srv.Serve(ts)
-			}()
-
-			migrated := false
-			select {
-			case <-ctx.Done():
-				_ = ts.Close()
-				<-serveDone
-				return
-			case err = <-serveDone:
-				w.clearCurrent(ts)
-				_ = ts.Close()
-			case <-w.migrateCh:
-				migrated = true
-				slog.Info("Relay server replica changed, migrating WebSocket tunnel",
-					slog.String("ServerName", w.config.ServerName))
-				drainWg.Go(func() {
-					ts.drain()
-					<-serveDone
-				})
-			}
-
-			if ctx.Err() != nil {
-				return
-			}
-			if migrated {
-				// Migrate immediately on normal shard moves, but fall through
-				// to exponential backoff if migrations repeat rapidly (e.g.
-				// behind a non-sticky load balancer).
-				if lastMigration.IsZero() || time.Since(lastMigration) >= w.stableSessionDuration {
-					lastMigration = time.Now()
-					bo.Reset()
-					continue
-				}
-				lastMigration = time.Now()
-			} else if time.Since(connectedAt) >= w.stableSessionDuration {
-				bo.Reset()
+			slog.Info("Connected to relay server over WebSocket", slog.String("ServerName", w.config.ServerName))
+			failing = false
+			connected := time.Now()
+			err = w.serve(ctx, sess, serverID, &replaced)
+			if time.Since(connected) >= wsStableDuration {
+				delays.Reset()
 			}
 		}
+		if ctx.Err() != nil {
+			return
+		}
 
-		delay := bo.NextBackOff()
+		delay := delays.NextBackOff()
 		if err != nil {
-			var hsErr *wsHandshakeError
-			switch {
-			case errors.As(err, &hsErr) && hsErr.isUnsupported():
-				if !loggedUnsupported {
-					slog.Info("Relay server does not support WebSocket tunnel, backing off",
-						slog.Int("StatusCode", hsErr.statusCode),
-						slog.Duration("RetryIn", delay),
-						ilog.Err(err))
-					loggedUnsupported = true
-				} else {
-					slog.Debug("Relay server WebSocket endpoint still unavailable, retrying",
-						slog.Int("StatusCode", hsErr.statusCode),
-						slog.Duration("RetryIn", delay))
-				}
-			case errors.As(err, &hsErr) && (hsErr.statusCode == http.StatusUnauthorized || hsErr.statusCode == http.StatusForbidden):
-				slog.Warn("WebSocket relay authentication failed, retrying",
-					slog.Int("StatusCode", hsErr.statusCode),
-					slog.Duration("RetryIn", delay),
-					ilog.Err(err))
-			default:
-				slog.Warn("WebSocket relay tunnel disconnected, retrying",
-					slog.Duration("RetryIn", delay),
-					ilog.Err(err))
+			// A relay server without the tunnel refuses every attempt, so
+			// only the first of a series of refused attempts is a warning.
+			level := slog.LevelWarn
+			if failing {
+				level = slog.LevelDebug
 			}
+			failing = true
+			slog.Log(ctx, level, "No WebSocket tunnel to relay server, requests use polling",
+				slog.String("ServerName", w.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
 		}
-
-		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+		case <-time.After(delay):
 		}
 	}
 }
 
-func (w *wsRelay) connect(ctx context.Context) (*wsSession, time.Time, error) {
-	scheme := "ws"
-	if w.config.RelayScheme == "https" {
-		scheme = "wss"
-	}
-	query := url.Values{}
-	query.Set("server", w.config.ServerName)
-	wsURL := (&url.URL{
-		Scheme:   scheme,
+// connect opens a tunnel. The relay server opens one stream per request on the
+// returned session. The string names the relay-server instance.
+func (w *wsRelay) connect(ctx context.Context) (*yamux.Session, string, error) {
+	u := url.URL{
+		Scheme:   w.config.RelayScheme,
 		Host:     w.config.RelayAddress,
-		Path:     w.config.RelayPrefix + wsPath,
-		RawQuery: query.Encode(),
-	}).String()
-
-	var header http.Header
-	if w.tokenSource != nil {
-		tok, err := w.tokenSource.Token()
-		if err != nil {
-			return nil, time.Time{}, fmt.Errorf("fetching relay auth token: %w", err)
-		}
-		header = http.Header{}
-		tok.SetAuthHeader(&http.Request{Header: header})
+		Path:     w.config.RelayPrefix + httprelay.WSPath,
+		RawQuery: url.Values{"server": {w.config.ServerName}}.Encode(),
 	}
-
-	dialCtx, cancelDial := context.WithTimeout(ctx, wsHandshakeTimeout)
-	ws, resp, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
-		HTTPClient: w.httpClient,
-		HTTPHeader: header,
-	})
-	cancelDial()
+	ws, resp, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{HTTPClient: w.httpClient})
 	if err != nil {
-		if resp != nil {
-			return nil, time.Time{}, formatHandshakeError(resp, err)
+		if resp != nil && resp.Body != nil {
+			// The body says why the relay server, or a proxy in front of it,
+			// refused the tunnel.
+			body, _ := io.ReadAll(resp.Body)
+			err = fmt.Errorf("relay server answered %s: %w", bytes.TrimSpace(body), err)
 		}
-		return nil, time.Time{}, err
+		return nil, "", err
 	}
-
-	nc := websocket.NetConn(ctx, ws, websocket.MessageBinary)
-	sess, err := yamux.Server(nc, httprelay.YamuxConfig())
+	// The connection is closed when ctx is done.
+	sess, err := yamux.Server(websocket.NetConn(ctx, ws, websocket.MessageBinary), httprelay.YamuxConfig())
 	if err != nil {
-		_ = nc.Close()
-		return nil, time.Time{}, err
+		_ = ws.CloseNow()
+		return nil, "", err
 	}
-
-	var serverID string
-	if resp != nil {
-		serverID = resp.Header.Get(httprelay.ServerIDHeader)
-	}
-	connectedAt := time.Now()
-	slog.Info("Connected to relay server over WebSocket", slog.String("ServerName", w.config.ServerName))
-	return &wsSession{serverID: serverID, sess: sess}, connectedAt, nil
+	return sess, resp.Header.Get(httprelay.ServerIDHeader), nil
 }
 
-func formatHandshakeError(resp *http.Response, err error) error {
-	var body string
-	if resp.Body != nil {
-		defer resp.Body.Close()
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, wsMaxErrorBodyBytes))
-		body = strings.TrimSpace(string(b))
+// serve handles the requests of a tunnel. It returns an error when the tunnel
+// was closed, and nil when the relay client was moved to another relay-server
+// instance. The tunnel then stays open in the background for as long as it has
+// open requests.
+func (w *wsRelay) serve(ctx context.Context, sess *yamux.Session, serverID string, replaced *sync.WaitGroup) error {
+	moved := make(chan struct{})
+	w.setTunnel(serverID, moved)
+	defer w.setTunnel("", nil)
+
+	srv := &http.Server{
+		Handler:     w.handler,
+		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
-	return &wsHandshakeError{
-		statusCode: resp.StatusCode,
-		body:       body,
-		err:        err,
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		// Returns when the session is closed.
+		_ = srv.Serve(sess)
+	}()
+
+	select {
+	case <-closed:
+		_ = sess.Close()
+		return errors.New("tunnel closed")
+	case <-moved:
+		slog.Info("Moved to another relay server instance, opening the WebSocket tunnel again",
+			slog.String("ServerName", w.config.ServerName))
+		replaced.Go(func() {
+			closeWhenIdle(sess)
+			<-closed
+		})
+		return nil
 	}
+}
+
+func (w *wsRelay) setTunnel(serverID string, moved chan struct{}) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.serverID = serverID
+	w.moved = moved
+}
+
+// closeWhenIdle closes sess once it has no open requests.
+func closeWhenIdle(sess *yamux.Session) {
+	for sess.NumStreams() > 0 {
+		select {
+		case <-sess.CloseChan():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+	_ = sess.Close()
 }

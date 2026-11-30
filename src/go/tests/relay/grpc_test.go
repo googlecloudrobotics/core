@@ -329,7 +329,8 @@ func mustInitWSRelay(t *testing.T) (int, net.Listener) {
 	cfg.BackendAddress = backendLn.Addr().String()
 	cfg.DisableAuthForRemote = true
 	cfg.ForceHttp2 = true
-	cfg.NumPendingRequests = 5
+	// No polling, so that a request can only use the tunnel.
+	cfg.NumPendingRequests = 0
 
 	relayClient := client.NewClient(cfg)
 	wg.Go(func() {
@@ -444,6 +445,69 @@ func TestGRPCErrorStatusOverWebSocketTunnel(t *testing.T) {
 	_, err := grpcClient.Unary(ctx, &rt.StringMessage{Value: "hello"})
 	if got, want := status.Code(err), codes.Unimplemented; got != want {
 		t.Errorf("Unary(\"hello\") returned code %v (%v), want %v", got, err, want)
+	}
+}
+
+// abortingServer ends a bidirectional stream with an error after the first
+// message.
+type abortingServer struct {
+	rt.UnimplementedTestServiceServer
+}
+
+func (*abortingServer) BiDiStream(stream rt.TestService_BiDiStreamServer) error {
+	req, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if err := stream.Send(&rt.StringMessage{Value: "Echo: " + req.Value}); err != nil {
+		return err
+	}
+	return status.Error(codes.Aborted, "aborted by the backend")
+}
+
+// TestBackendEndsStreamOverWebSocketTunnel tests that the user client gets the
+// status of a call that the backend ends while the user client still has its
+// side of the stream open.
+func TestBackendEndsStreamOverWebSocketTunnel(t *testing.T) {
+	tests := []struct {
+		name    string
+		backend rt.TestServiceServer
+		// messages is how many messages are exchanged before the call ends.
+		messages int
+		want     codes.Code
+	}{
+		{name: "without_a_message", backend: &rt.UnimplementedTestServiceServer{}, messages: 0, want: codes.Unimplemented},
+		{name: "after_a_message", backend: &abortingServer{}, messages: 1, want: codes.Aborted},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			relayPort, lis := mustInitWSRelay(t)
+			grpcServer := grpc.NewServer()
+			rt.RegisterTestServiceServer(grpcServer, tc.backend)
+			go func() {
+				_ = grpcServer.Serve(lis)
+			}()
+			defer grpcServer.Stop()
+
+			grpcClient, ctx := mustDialRelay(t, relayPort)
+			stream, err := grpcClient.BiDiStream(ctx)
+			if err != nil {
+				t.Fatalf("BiDiStream() failed: %v", err)
+			}
+			for range tc.messages {
+				if err := stream.Send(&rt.StringMessage{Value: "hello"}); err != nil {
+					t.Fatalf("stream.Send() failed: %v", err)
+				}
+				if _, err := stream.Recv(); err != nil {
+					t.Fatalf("stream.Recv() failed: %v", err)
+				}
+			}
+			// The user client does not call CloseSend.
+			_, err = stream.Recv()
+			if got := status.Code(err); got != tc.want {
+				t.Errorf("stream.Recv() at the end of the call returned code %v (%v), want %v", got, err, tc.want)
+			}
+		})
 	}
 }
 

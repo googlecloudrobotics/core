@@ -32,7 +32,7 @@ import (
 
 // startWSServer starts a relay server with the WebSocket wire enabled. It
 // returns the server, its address and a channel that is closed when the server
-// has stopped.
+// has stopped. The test waits for that before it ends.
 func startWSServer(ctx context.Context, t *testing.T) (*Server, string, <-chan struct{}) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -45,6 +45,7 @@ func startWSServer(ctx context.Context, t *testing.T) (*Server, string, <-chan s
 		defer close(stopped)
 		s.StartOnListener(ctx, ln)
 	}()
+	t.Cleanup(func() { <-stopped })
 	return s, ln.Addr().String(), stopped
 }
 
@@ -53,7 +54,7 @@ func startWSServer(ctx context.Context, t *testing.T) (*Server, string, <-chan s
 // server has registered it.
 func connectRelayClient(t *testing.T, s *Server, addr string, handler http.Handler) *yamux.Session {
 	t.Helper()
-	wsURL := fmt.Sprintf("ws://%s%s?server=bot", addr, wsPath)
+	wsURL := fmt.Sprintf("ws://%s%s?server=bot", addr, httprelay.WSPath)
 	ws, _, err := websocket.Dial(t.Context(), wsURL, nil)
 	if err != nil {
 		t.Fatalf("websocket.Dial(%q) failed: %v", wsURL, err)
@@ -83,21 +84,21 @@ func connectRelayClient(t *testing.T, s *Server, addr string, handler http.Handl
 
 func TestWSRelayMissingServerParam(t *testing.T) {
 	s := NewServer(Config{WSWire: true})
-	req := httptest.NewRequest(http.MethodGet, wsPath, nil)
+	req := httptest.NewRequest(http.MethodGet, httprelay.WSPath, nil)
 	rw := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rw, req)
 	if rw.Code != http.StatusBadRequest {
-		t.Errorf("GET %s without server parameter: status = %d, want %d", wsPath, rw.Code, http.StatusBadRequest)
+		t.Errorf("GET %s without server parameter: status = %d, want %d", httprelay.WSPath, rw.Code, http.StatusBadRequest)
 	}
 }
 
 func TestWSRelayDisabledReturnsNotFound(t *testing.T) {
 	s := NewServer(Config{})
-	req := httptest.NewRequest(http.MethodGet, wsPath+"?server=bot", nil)
+	req := httptest.NewRequest(http.MethodGet, httprelay.WSPath+"?server=bot", nil)
 	rw := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rw, req)
 	if rw.Code != http.StatusNotFound {
-		t.Errorf("GET %s with WSWire=false: status = %d, want %d", wsPath, rw.Code, http.StatusNotFound)
+		t.Errorf("GET %s with WSWire=false: status = %d, want %d", httprelay.WSPath, rw.Code, http.StatusNotFound)
 	}
 }
 
@@ -172,6 +173,24 @@ func TestWSRelayMovesGRPCStatusToTrailers(t *testing.T) {
 	}
 }
 
+func TestWSRelayKeepsGRPCWebStatusInHeaders(t *testing.T) {
+	s, addr, _ := startWSServer(t.Context(), t)
+	connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/grpc-web+proto")
+		w.Header().Set("Grpc-Status", "12")
+	}))
+
+	targetURL := fmt.Sprintf("http://%s/client/bot/pkg.Service/Method", addr)
+	resp, err := http.Get(targetURL)
+	if err != nil {
+		t.Fatalf("GET %q failed: %v", targetURL, err)
+	}
+	resp.Body.Close()
+	if got, want := resp.Header.Get("Grpc-Status"), "12"; got != want {
+		t.Errorf("header Grpc-Status = %q, want %q", got, want)
+	}
+}
+
 func TestWSRelayShutdownAnswersPendingRequest(t *testing.T) {
 	ctx, shutdown := context.WithCancel(t.Context())
 	defer shutdown()
@@ -207,104 +226,59 @@ func TestWSRelayShutdownAnswersPendingRequest(t *testing.T) {
 	}
 }
 
-func TestWSRelayServerIDHeaderAndShardMismatch(t *testing.T) {
+func TestWSRelaySendsInstanceIDWhenTunnelIsOpened(t *testing.T) {
 	s, addr, _ := startWSServer(t.Context(), t)
-	wsURL := fmt.Sprintf("ws://%s%s?server=bot", addr, wsPath)
-	ws, wsResp, err := websocket.Dial(t.Context(), wsURL, nil)
+	wsURL := fmt.Sprintf("ws://%s%s?server=bot", addr, httprelay.WSPath)
+	ws, resp, err := websocket.Dial(t.Context(), wsURL, nil)
 	if err != nil {
 		t.Fatalf("websocket.Dial(%q) failed: %v", wsURL, err)
 	}
 	defer ws.CloseNow()
-
-	wsServerID := wsResp.Header.Get(httprelay.ServerIDHeader)
-	if wsServerID == "" {
-		t.Fatalf("GET %s response missing %s header", wsPath, httprelay.ServerIDHeader)
-	}
-	if wsServerID != s.id {
-		t.Errorf("GET %s %s = %q, want %q", wsPath, httprelay.ServerIDHeader, wsServerID, s.id)
-	}
-
-	// A poll carrying a different replica's server ID returns 408 immediately
-	// with this server's ID so the client migrates its WebSocket without
-	// waiting for getRequestTimeout.
-	req := httptest.NewRequest(http.MethodGet, "/server/request?server=bot", nil)
-	req.Header.Set(httprelay.ServerIDHeader, "other-replica")
-	rw := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rw, req)
-	if rw.Code != http.StatusRequestTimeout {
-		t.Errorf("mismatched %s status = %d, want %d", httprelay.ServerIDHeader, rw.Code, http.StatusRequestTimeout)
-	}
-	if got := rw.Header().Get(httprelay.ServerIDHeader); got != s.id {
-		t.Errorf("mismatched poll response %s = %q, want %q", httprelay.ServerIDHeader, got, s.id)
-	}
-
-	// With WSWire disabled, serverRequest does not emit or act on ServerIDHeader.
-	pollingServer := NewServer(Config{})
-	req = httptest.NewRequest(http.MethodGet, "/server/request?server=bot", nil)
-	req.Header.Set(httprelay.ServerIDHeader, "other-replica")
-	rw = httptest.NewRecorder()
-	pollingServer.Handler().ServeHTTP(rw, req)
-	if got := rw.Header().Get(httprelay.ServerIDHeader); got != "" {
-		t.Errorf("polling server %s = %q, want empty", httprelay.ServerIDHeader, got)
-	}
-	if strings.Contains(rw.Body.String(), "Server instance changed") {
-		t.Errorf("polling server unexpectedly rejected mismatched %s: %q", httprelay.ServerIDHeader, rw.Body.String())
+	if got := resp.Header.Get(httprelay.ServerIDHeader); got != s.ws.id {
+		t.Errorf("GET %s: header %s = %q, want %q", httprelay.WSPath, httprelay.ServerIDHeader, got, s.ws.id)
 	}
 }
 
-func TestWSRelayUnregistersDrainingSessionOnGoAway(t *testing.T) {
-	s, addr, _ := startWSServer(t.Context(), t)
-	backendStarted := make(chan struct{})
-	finishStream := make(chan struct{})
-	sess := connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/stream" {
-			w.WriteHeader(http.StatusOK)
-			w.(http.Flusher).Flush()
-			close(backendStarted)
-			<-finishStream
-			_, _ = w.Write([]byte("done"))
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
+func TestWSRelayAnswersPollOfTunnelOnOtherInstanceAtOnce(t *testing.T) {
+	s := NewServer(Config{WSWire: true})
+	req := httptest.NewRequest(http.MethodGet, "/server/request?server=bot", nil)
+	req.Header.Set(httprelay.ServerIDHeader, "other-instance")
+	rw := httptest.NewRecorder()
+	s.serverRequest(rw, req)
 
-	streamResp, err := http.Get(fmt.Sprintf("http://%s/client/bot/stream", addr))
-	if err != nil {
-		t.Fatalf("GET /client/bot/stream failed: %v", err)
+	// An idle poll ends with the same status after getRequestTimeout; the
+	// message tells the two apart.
+	if rw.Code != http.StatusRequestTimeout || !strings.Contains(rw.Body.String(), "another relay server instance") {
+		t.Errorf("poll with the ID of another instance = %d %q, want %d and a message about another instance", rw.Code, rw.Body.String(), http.StatusRequestTimeout)
 	}
-	defer streamResp.Body.Close()
-	<-backendStarted
-
-	// Client initiates graceful drain on shard move.
-	if err := sess.GoAway(); err != nil {
-		t.Fatalf("sess.GoAway() failed: %v", err)
+	if got := rw.Header().Get(httprelay.ServerIDHeader); got != s.ws.id {
+		t.Errorf("poll with the ID of another instance: header %s = %q, want %q", httprelay.ServerIDHeader, got, s.ws.id)
 	}
+}
 
-	// A new request hitting this server after GoAway unregisters the session
-	// instead of closing it.
-	targetURL := fmt.Sprintf("http://%s/client/bot/other", addr)
-	deadline := time.After(5 * time.Second)
-	for s.HasWSSession("bot") {
-		resp, err := http.Get(targetURL)
+func TestWSRelayKeepsNewestSessionWhenPreviousOneCloses(t *testing.T) {
+	newSession := func() *yamux.Session {
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { c2.Close() })
+		sess, err := yamux.Client(c1, httprelay.YamuxConfig())
 		if err != nil {
-			t.Fatalf("GET %q failed: %v", targetURL, err)
+			t.Fatalf("yamux.Client() failed: %v", err)
 		}
-		resp.Body.Close()
-		select {
-		case <-deadline:
-			t.Fatal("relay server still had draining session registered 5s after GoAway")
-		case <-time.After(5 * time.Millisecond):
-		}
+		t.Cleanup(func() { sess.Close() })
+		return sess
 	}
+	previous, newest := newSession(), newSession()
 
-	// The in-flight stream must still finish cleanly.
-	close(finishStream)
-	body, err := io.ReadAll(streamResp.Body)
-	if err != nil {
-		t.Fatalf("reading draining stream failed: %v", err)
+	w := newWSRelay()
+	w.registerSession("bot", previous)
+	w.registerSession("bot", newest)
+	w.unregisterSession("bot", previous)
+	if got := w.session("bot"); got != newest {
+		t.Errorf("session(\"bot\") after the previous session was unregistered = %p, want the newest session %p", got, newest)
 	}
-	if got, want := string(body), "done"; got != want {
-		t.Errorf("draining stream body = %q, want %q", got, want)
+	w.unregisterSession("bot", newest)
+	if got := w.session("bot"); got != nil {
+		t.Errorf("session(\"bot\") after the newest session was unregistered = %p, want nil", got)
 	}
 }
 
@@ -323,7 +297,7 @@ func TestWSRelayClosesSessionWhenStreamCannotBeOpened(t *testing.T) {
 	}
 	defer sess.Close()
 
-	w := newWSRelay("test-id")
+	w := newWSRelay()
 	ctx := context.WithValue(t.Context(), targetKey{}, proxyTarget{
 		server: "bot",
 		path:   "/",
@@ -336,6 +310,6 @@ func TestWSRelayClosesSessionWhenStreamCannotBeOpened(t *testing.T) {
 	select {
 	case <-sess.CloseChan():
 	case <-time.After(5 * time.Second):
-		t.Fatal("relay client session still open 5s after dialStream failed with non-GoAway error")
+		t.Fatal("relay client session still open 5s after dialStream failed")
 	}
 }

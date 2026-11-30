@@ -37,9 +37,7 @@ go_test(
     embed = [":go_default_library"],
     visibility = ["//visibility:private"],
     deps = [
-        "//src/go/pkg/httprelay:go_default_library",
         "//src/proto/http-relay:go_default_library",
-        "@com_github_hashicorp_yamux//:yamux",
         "@org_golang_google_protobuf//proto:go_default_library",
     ],
 )

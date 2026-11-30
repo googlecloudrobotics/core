@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package httprelay provides shared yamux configuration and protocol constants
-// for the HTTP relay WebSocket tunnel.
+// Package httprelay holds what http-relay-server and http-relay-client share
+// for the WebSocket tunnel between them.
 package httprelay
 
 import (
@@ -26,11 +26,17 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
-// ServerIDHeader carries an ephemeral relay-server instance ID on /server/ws
-// and /server/request responses (and on /server/request requests from a
-// WebSocket-connected relay client) so sharded relay clients detect replica
-// moves and migrate their WebSocket tunnel to the new shard.
+// ServerIDHeader names a relay-server instance. The relay server sets it on
+// the responses of /server/ws and /server/request, and the relay client sends
+// the instance of its tunnel with each /server/request. When a load balancer
+// starts to send a relay client to another instance, both see that the tunnel
+// is on the wrong one, and the relay client opens it again.
 const ServerIDHeader = "X-Relay-Server-Id"
+
+// WSPath is the path on the relay server where the relay client opens the
+// tunnel. It is below /server like the paths for polling, so that ingresses
+// route it to the relay server without changes.
+const WSPath = "/server/ws"
 
 const (
 	// yamuxKeepAliveInterval sends yamux PING frames below common 30s L7 proxy
@@ -45,7 +51,6 @@ const (
 // http-relay-server and http-relay-client.
 func YamuxConfig() *yamux.Config {
 	cfg := yamux.DefaultConfig()
-	cfg.EnableKeepAlive = true
 	cfg.KeepAliveInterval = yamuxKeepAliveInterval
 	cfg.MaxStreamWindowSize = yamuxMaxStreamWindowSize
 	cfg.LogOutput = nil
@@ -75,5 +80,5 @@ func logYamux(msg string) {
 	if strings.HasPrefix(msg, "[ERR]") {
 		level = slog.LevelWarn
 	}
-	slog.Log(context.Background(), level, "yamux", slog.String("msg", msg))
+	slog.Log(context.Background(), level, msg)
 }

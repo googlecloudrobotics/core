@@ -266,11 +266,12 @@ func (c *Client) Start(ctx context.Context) {
 	}
 
 	if c.config.WSWire {
-		c.ws, err = newWSRelay(ctx, c.config, local.Transport)
+		wsClient, err := newWSHTTPClient(ctx, c.config)
 		if err != nil {
-			slog.Error("unable to set up WebSocket relay client", ilog.Err(err))
+			slog.Error("unable to set up credentials for the WebSocket tunnel to the relay-server", ilog.Err(err))
 			os.Exit(1)
 		}
+		c.ws = newWSRelay(c.config, wsClient, local.Transport)
 	}
 
 	c.StartWithClients(ctx, remote, local)
@@ -278,7 +279,9 @@ func (c *Client) Start(ctx context.Context) {
 
 func (c *Client) StartWithClients(ctx context.Context, remote, local *http.Client) {
 	if c.ws == nil && c.config.WSWire {
-		c.ws = newWSRelayWithClient(c.config, remote, nil, local.Transport)
+		// Start sets a client that speaks HTTP/1.1. A caller that brings its
+		// own clients has to make sure that remote does.
+		c.ws = newWSRelay(c.config, remote, local.Transport)
 	}
 	if c.ws != nil {
 		c.wg.Go(func() {
@@ -307,13 +310,13 @@ func (c *Client) getRequest(ctx context.Context, remote *http.Client, relayURL s
 		return nil, err
 	}
 
-	var wsEpoch uint64
+	// See httprelay.ServerIDHeader.
+	var tunnelServerID string
 	if c.ws != nil {
-		var wsServerID string
-		wsServerID, wsEpoch = c.ws.currentServer()
-		if wsServerID != "" {
-			req.Header.Set(httprelay.ServerIDHeader, wsServerID)
-		}
+		tunnelServerID = c.ws.tunnelServerID()
+	}
+	if tunnelServerID != "" {
+		req.Header.Set(httprelay.ServerIDHeader, tunnelServerID)
 	}
 
 	resp, err := remote.Do(req)
@@ -322,10 +325,8 @@ func (c *Client) getRequest(ctx context.Context, remote *http.Client, relayURL s
 	}
 	defer resp.Body.Close()
 
-	if c.ws != nil {
-		if respServerID := resp.Header.Get(httprelay.ServerIDHeader); respServerID != "" {
-			c.ws.observeServerID(wsEpoch, respServerID)
-		}
+	if id := resp.Header.Get(httprelay.ServerIDHeader); tunnelServerID != "" && id != "" && id != tunnelServerID {
+		c.ws.serverMoved(tunnelServerID)
 	}
 
 	body, err := io.ReadAll(resp.Body)
