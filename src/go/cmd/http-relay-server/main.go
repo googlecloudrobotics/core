@@ -36,6 +36,8 @@ import (
 	"github.com/googlecloudrobotics/core/src/go/cmd/http-relay-server/server"
 	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
 	"github.com/googlecloudrobotics/ilog"
+	otelprometheus "go.opentelemetry.io/otel/exporters/prometheus"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 )
 
 var (
@@ -85,12 +87,22 @@ func main() {
 		defer tp.Shutdown(context.Background())
 	}
 
+	// The metrics that are recorded with OpenTelemetry are served on /metrics
+	// with the others: the exporter adds them to the default Prometheus
+	// registry.
+	metricExporter, err := otelprometheus.New()
+	if err != nil {
+		slog.Error("Failed to setup metrics", ilog.Err(err))
+		os.Exit(1)
+	}
+
 	server := server.NewServer(server.Config{
 		Port:                   *port,
 		BlockSize:              *blockSize,
 		InactiveRequestTimeout: *inactiveRequestTimeout,
 		InactiveBackendTimeout: *inactiveBackendTimeout,
 		WSWire:                 *wsWire,
+		MeterProvider:          sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricExporter)),
 	})
 	server.Start(ctx)
 }
