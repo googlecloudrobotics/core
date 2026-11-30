@@ -62,13 +62,16 @@
 */ -}}
 {{- $central := .Values.vmagentCentral | default dict -}}
 {{- /* The path prefix is fixed: the ingress and HTTPRoutes depend on it. */ -}}
-{{- $centralEnabled := or (not (hasKey $central "enabled")) $central.enabled -}}
-{{- $centralPort := toString ($central.port | default 8429) -}}
-{{- $centralPathPrefix := "/victoriametrics/cloud/vmagent-central" -}}
+{{- $centralEnabled := include "victoriametrics-cloudmetrics.centralEnabled" . -}}
+{{- $centralPort := include "victoriametrics-cloudmetrics.centralPort" . -}}
+{{- $centralPathPrefix := include "victoriametrics-cloudmetrics.centralPathPrefix" . -}}
 {{- if not (kindIs "invalid" $central.replicaCount) }}
   {{- if ne (int $central.replicaCount) 1 }}
     {{- fail "victoriametrics-cloudmetrics: vmagent-central runs exactly one replica (stream aggregation needs every sample of a series on one instance); unset vmagentCentral.replicaCount" }}
   {{- end }}
+{{- end }}
+{{- if $central.shardCount }}
+  {{- fail "victoriametrics-cloudmetrics: vmagent-central runs exactly one replica (stream aggregation needs every sample of a series on one instance); unset vmagentCentral.shardCount" }}
 {{- end }}
 {{- $vminsertWriteURL := printf "http://vminsert-vmc.%s.svc.cluster.local:%s/insert/0/prometheus/api/v1/write" .Release.Namespace (toString $vminsertPort) -}}
 
@@ -787,9 +790,17 @@
 {{- end }}
 {{- $parts := splitList "\n---\n# Source: " (printf "\n%s" $data) -}}
 {{- $newData := "" -}}
+{{- $vmcAgentTag := "" -}}
+{{- $centralImageTagOverride := dig "image" "tag" "" $central -}}
 {{- range $part := $parts -}}
   {{- if (trim $part) }}
     {{- if not (and (not $nodeExporterEnabled) (contains "app.kubernetes.io/name: prometheus-node-exporter" $part)) }}
+      {{- if and $centralEnabled (not $centralImageTagOverride) (not $vmcAgentTag) (contains "kind: VMAgent" $part) }}
+        {{- $doc := fromYaml (printf "# Source: %s" $part) -}}
+        {{- if and (eq (toString $doc.kind) "VMAgent") (eq (toString (dig "metadata" "name" "" $doc)) "vmc") }}
+          {{- $vmcAgentTag = toString (dig "spec" "image" "tag" "" $doc) -}}
+        {{- end }}
+      {{- end }}
       {{- $newData = printf "%s\n---\n# Source: %s" $newData $part -}}
     {{- end }}
   {{- end }}
@@ -822,14 +833,31 @@
 {{- $tokenFiles := list "" -}}
 {{- $hasTokenFile := false -}}
 {{- $hasTokenSecret := false -}}
+{{- $allowedRWKeys := list "url" "tenant" "headers" "bearerTokenFile" "inlineUrlRelabelConfig" "streamAggrConfig" "sendTimeout" "tlsConfig" "basicAuth" "bearerTokenSecret" "oauth2" -}}
 {{- range $i, $e := ($central.externalRemoteWrites | default list) }}
+  {{- if not (kindIs "map" $e) }}
+    {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.externalRemoteWrites[%d] must be a map" $i) }}
+  {{- end }}
+  {{- range $k, $_ := $e }}
+    {{- if not (has $k $allowedRWKeys) }}
+      {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.externalRemoteWrites[%d] has unsupported key %q; allowed keys: %s" $i $k (join ", " $allowedRWKeys)) }}
+    {{- end }}
+  {{- end }}
   {{- if not $e.url }}
     {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.externalRemoteWrites[%d] needs a url" $i) }}
   {{- end }}
   {{- $rw := dict "url" $e.url -}}
   {{- $headers := list -}}
-  {{- if $e.tenant }}
-    {{- $headers = append $headers (printf "X-Scope-OrgID: %s" $e.tenant) -}}
+  {{- if not (kindIs "invalid" $e.tenant) }}
+    {{- $tenant := "" -}}
+    {{- if kindIs "float64" $e.tenant }}
+      {{- $tenant = printf "%.0f" $e.tenant -}}
+    {{- else }}
+      {{- $tenant = toString $e.tenant -}}
+    {{- end }}
+    {{- if $tenant }}
+      {{- $headers = append $headers (printf "X-Scope-OrgID: %s" $tenant) -}}
+    {{- end }}
   {{- end }}
   {{- range ($e.headers | default list) }}
     {{- $headers = append $headers . -}}
@@ -842,10 +870,16 @@
       {{- $_ := set $rw $key . -}}
     {{- end }}
   {{- end }}
-  {{- if $e.bearerTokenFile }}
-    {{- if or $e.bearerTokenSecret $e.basicAuth $e.oauth2 }}
-      {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.externalRemoteWrites[%d]: set only one of bearerTokenFile, bearerTokenSecret, basicAuth or oauth2" $i) }}
+  {{- $authCount := 0 -}}
+  {{- range $ak := list "bearerTokenFile" "bearerTokenSecret" "basicAuth" "oauth2" }}
+    {{- if index $e $ak }}
+      {{- $authCount = add $authCount 1 -}}
     {{- end }}
+  {{- end }}
+  {{- if gt $authCount 1 }}
+    {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.externalRemoteWrites[%d]: set only one of bearerTokenFile, bearerTokenSecret, basicAuth or oauth2" $i) }}
+  {{- end }}
+  {{- if $e.bearerTokenFile }}
     {{- $hasTokenFile = true -}}
   {{- end }}
   {{- if $e.bearerTokenSecret }}
@@ -857,12 +891,12 @@
 
 {{- /* Fixed flags win over user extraArgs: the routes depend on the path prefix. */ -}}
 {{- $centralArgs := deepCopy ($central.extraArgs | default dict) -}}
+{{- if hasKey $centralArgs "remoteWrite.bearerTokenFile" }}
+  {{- fail "victoriametrics-cloudmetrics: do not set vmagentCentral.extraArgs.remoteWrite.bearerTokenFile; use externalRemoteWrites[].bearerTokenFile" }}
+{{- end }}
 {{- if $hasTokenFile }}
   {{- if $hasTokenSecret }}
     {{- fail "victoriametrics-cloudmetrics: vmagentCentral.externalRemoteWrites cannot mix bearerTokenFile and bearerTokenSecret (both map to the per-URL -remoteWrite.bearerTokenFile flag)" }}
-  {{- end }}
-  {{- if hasKey $centralArgs "remoteWrite.bearerTokenFile" }}
-    {{- fail "victoriametrics-cloudmetrics: do not set vmagentCentral.extraArgs.remoteWrite.bearerTokenFile; use externalRemoteWrites[].bearerTokenFile" }}
   {{- end }}
   {{- /* -remoteWrite.bearerTokenFile is a per-URL list: one entry per destination. */ -}}
   {{- $_ := set $centralArgs "remoteWrite.bearerTokenFile" (join "," $tokenFiles) -}}
@@ -871,17 +905,12 @@
 
 {{- /*
   Image: vmagentCentral.image, with the tag defaulting to the vmagent-vmc version
-  (read from the pre-rendered VMAgent "vmc").
+  (read from the pre-rendered VMAgent "vmc" above).
 */ -}}
 {{- $centralImage := deepCopy ($central.image | default dict) -}}
 {{- if not $centralImage.tag }}
-  {{- range $part := splitList "\n---\n" $data }}
-    {{- if and (not $centralImage.tag) (contains "kind: VMAgent" $part) }}
-      {{- $doc := fromYaml $part -}}
-      {{- if and (eq (toString $doc.kind) "VMAgent") (eq (toString (dig "metadata" "name" "" $doc)) "vmc") }}
-        {{- $_ := set $centralImage "tag" (toString (dig "spec" "image" "tag" "" $doc)) -}}
-      {{- end }}
-    {{- end }}
+  {{- if $vmcAgentTag }}
+    {{- $_ := set $centralImage "tag" $vmcAgentTag -}}
   {{- end }}
 {{- end }}
 {{- if not $centralImage.tag }}
@@ -889,7 +918,7 @@
 {{- end }}
 
 {{- $centralSpec := dict "replicaCount" 1 "ingestOnlyMode" true "selectAllByDefault" false "port" $centralPort "remoteWrite" $centralRW "extraArgs" $centralArgs "image" $centralImage "serviceAccountName" "vmagent-central" -}}
-{{- range $key := list "resources" "nodeSelector" "tolerations" "containers" "volumes" "volumeMounts" }}
+{{- range $key := list "resources" "nodeSelector" "tolerations" "inlineRelabelConfig" "initContainers" "containers" "volumes" "volumeMounts" }}
   {{- with index $central $key }}
     {{- $_ := set $centralSpec $key . -}}
   {{- end }}
@@ -918,12 +947,13 @@
 
 {{- /*
   Global stream aggregation applies to every destination, including vminsert-vmc.
-  Keep the raw input samples unless keepInput is set explicitly, so that the
-  vmcluster never silently loses the series matched by an aggregation rule.
+  Keep the raw input samples unless keepInput is set explicitly or dropInput is
+  true, so that the vmcluster never silently loses the series matched by an
+  aggregation rule.
 */ -}}
 {{- with $central.streamAggrConfig }}
   {{- $streamAggr := deepCopy . -}}
-  {{- if not (hasKey $streamAggr "keepInput") }}
+  {{- if and (not (hasKey $streamAggr "keepInput")) (not $streamAggr.dropInput) }}
     {{- $_ := set $streamAggr "keepInput" true -}}
   {{- end }}
   {{- $_ := set $centralSpec "streamAggrConfig" $streamAggr -}}

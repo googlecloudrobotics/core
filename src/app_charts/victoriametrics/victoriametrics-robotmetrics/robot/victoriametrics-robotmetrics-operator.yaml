@@ -15,8 +15,10 @@
   victoriametrics-cloudmetrics app), which owns stream aggregation and the
   fan-out to the vmcluster and any external remote-write endpoints.
 */ -}}
-{{- if and $vmagentSpec.replicaCount (gt (int $vmagentSpec.replicaCount) 1) }}
-  {{- fail "victoriametrics-robotmetrics: the robot runs exactly one vmagent; vmagent.spec.replicaCount > 1 would make every replica scrape every target (duplicated series)." }}
+{{- if not (kindIs "invalid" $vmagentSpec.replicaCount) }}
+  {{- if ne (int $vmagentSpec.replicaCount) 1 }}
+    {{- fail "victoriametrics-robotmetrics: the robot runs exactly one vmagent; unset vmagent.spec.replicaCount (values != 1 are not supported)." }}
+  {{- end }}
 {{- end }}
 {{- if $vmagentSpec.shardCount }}
   {{- fail "victoriametrics-robotmetrics: the robot runs exactly one vmagent; vmagent.spec.shardCount is not supported." }}

@@ -2,7 +2,7 @@
 
 ## Overview
 
-VictoriaMetrics in this repository is split into two distinct observability domains to isolate high-cardinality, potentially unstable network edge telemetry from internal cloud infrastructure telemetry.
+VictoriaMetrics in this repository collects both edge robot telemetry and internal cloud infrastructure telemetry into a single per-project backend.
 
 Each project runs a **single vmcluster** (`vmc`). Each robot runs exactly **one** vmagent (`vmagent-vmr`). Every writer (robot vmagents, the cloud scraper `vmagent-vmc` and in-cluster Prometheus) sends to one **central aggregation vmagent** (`vmagent-central`, always one replica) that runs next to the vmcluster. It applies stream aggregation and writes to `vminsert-vmc` and to any number of Prometheus remote-write compatible endpoints (for example a Grafana Mimir instance).
 

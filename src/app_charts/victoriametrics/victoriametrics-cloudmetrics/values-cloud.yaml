@@ -134,13 +134,18 @@ vmagentCentral:
   statefulStorage:
     volumeClaimTemplate:
       spec:
+        storageClassName: victoriametrics-cloudmetrics-cloud-ssd
         accessModes:
           - ReadWriteOnce
         resources:
           requests:
             storage: "20Gi"
+  # Global relabeling (-remoteWrite.relabelConfig), applied before writing to
+  # every destination (including vminsert-vmc).
+  inlineRelabelConfig: []
   # Global stream aggregation, applied before writing to every destination
-  # (including vminsert-vmc). keepInput defaults to true so raw samples are kept.
+  # (including vminsert-vmc). keepInput defaults to true unless set explicitly
+  # or dropInput is true.
   streamAggrConfig: {}
   resources:
     requests:
@@ -148,7 +153,8 @@ vmagentCentral:
       memory: "512Mi"
     limits:
       cpu: "1000m"
-      memory: "1Gi"
+      memory: "2Gi"
+  initContainers: []
   containers: []
   volumes: []
   volumeMounts: []

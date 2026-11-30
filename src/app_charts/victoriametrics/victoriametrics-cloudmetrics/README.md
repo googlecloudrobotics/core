@@ -13,17 +13,18 @@
   It applies stream aggregation and writes to `vminsert-vmc` and to every entry in `vmagentCentral.externalRemoteWrites`.
 * **The single vmcluster** (`vminsert-vmc`, `vmstorage-vmc`, `vmselect-vmc`) and **`vmalert-vmc`**, which evaluates all cloud and robot rules.
 
-See the [architecture diagram](../README.md#architecture-diagram) for the data flow.
+See the [architecture diagram](../README.md#unified-architecture-diagram) for the data flow.
 
 ---
 
 ### Central aggregation vmagent (`vmagentCentral` in `values-cloud.yaml`)
 
 * `enabled` (default `true`). When `false`, `vmagent-central` is not deployed: `vmagent-vmc` and the robot write route send to `vminsert-vmc` directly.
+* `inlineRelabelConfig`: global relabeling (`-remoteWrite.relabelConfig`), applied before writing to **every** destination, including `vminsert-vmc`.
 * `streamAggrConfig`: global stream aggregation, applied before writing to **every** destination, including `vminsert-vmc`.
 
 > [!WARNING]
-> By default vmagent drops the input samples that match an aggregation rule and only writes the aggregates. For the global `streamAggrConfig` this chart sets `keepInput: true` unless you set `keepInput` yourself, so the vmcluster keeps the raw series. Setting `keepInput: false` removes the matched raw series from **every** destination, `vmc` included. To send only aggregates to one endpoint, use `externalRemoteWrites[].streamAggrConfig` instead.
+> By default vmagent drops the input samples that match an aggregation rule and only writes the aggregates. For the global `streamAggrConfig` this chart sets `keepInput: true` unless you set `keepInput` yourself or set `dropInput: true`, so the vmcluster keeps the raw series. Setting `keepInput: false` (or `dropInput: true`) removes the matched raw series from **every** destination, `vmc` included. To send only aggregates to one endpoint, use `externalRemoteWrites[].streamAggrConfig` instead.
 
 * `externalRemoteWrites`: any number of Prometheus remote-write compatible endpoints, written after `vminsert-vmc`. Each entry takes:
   * `url`;
@@ -32,7 +33,7 @@ See the [architecture diagram](../README.md#architecture-diagram) for the data f
   * `bearerTokenFile`, rendered into the per-URL `-remoteWrite.bearerTokenFile` list so the token only goes to that endpoint;
   * `inlineUrlRelabelConfig` and `streamAggrConfig`, which apply to that endpoint only (matched input samples are dropped for that endpoint unless `keepInput: true`);
   * `bearerTokenSecret`, `basicAuth`, `oauth2`, `tlsConfig` and `sendTimeout`, passed through.
-* `containers`, `volumes`, `volumeMounts`: e.g. a sidecar that keeps a token file fresh.
+* `initContainers`, `containers`, `volumes`, `volumeMounts`: e.g. an init container and sidecar that seed and keep a token file fresh.
 * `serviceAccount.annotations`: applied to the `vmagent-central` ServiceAccount, which the chart creates and the VMAgent uses (e.g. for Workload Identity).
 * `image`: defaults to the `vmagent-vmc` image tag; set `image.tag` to pin another version.
 * `externalLabels`: labels set on every series `vmagent-central` forwards, overriding the value sent by the writer. Rendered as `-remoteWrite.label` (`spec.remoteWriteSettings.label`), because `spec.externalLabels` only applies to scraped series and `vmagent-central` does not scrape.
@@ -57,8 +58,10 @@ See the [architecture diagram](../README.md#architecture-diagram) for the data f
 
 Earlier versions deployed a separate robot vmcluster (`vmr`) from `victoriametrics-robotmetrics`. When upgrading an existing project:
 
-* Roll out `victoriametrics-robotmetrics` **before** `victoriametrics-cloudmetrics`. Both versions define routes for the same host and paths (`/victoriametrics-robotmetrics-write`, `/victoriametrics/robots`); ingress-nginx rejects or merges duplicate Ingresses and the Gateway prefers the older HTTPRoute. Robots buffer on disk in the meantime.
+* Roll out `token-vendor` (and `base`) **before** `victoriametrics-cloudmetrics`, so `ReferenceGrant/allow-extauth-token-vendor` allows the new `victoriametrics-cloudmetrics-write-auth` `SecurityPolicy` in `app-victoriametrics-cloudmetrics`.
+* Roll out `victoriametrics-robotmetrics` **before** `victoriametrics-cloudmetrics`. Both versions define Gateway `HTTPRoute`s for `/victoriametrics-robotmetrics-write` and `/victoriametrics/robots` (and an `Ingress` for `/victoriametrics/robots`), so the Gateway prefers the older route until the old chart is removed. Robots buffer on disk in the meantime.
 * Point in-cluster Prometheus `remoteWrite` at `vmagent-central` (URL above) instead of `vminsert-vmr`.
+* Update Grafana datasources and any API clients sending `POST` queries to `/victoriametrics/robots/select/...` to use `/victoriametrics/cloud/select/...` directly, because HTTP `302` redirects convert `POST` to `GET` and drop request bodies.
 * Data stored in `vmr` is not migrated.
 * Robot rules are evaluated by `vmalert-vmc`; while both apps are deployed, alerts may fire twice.
 
@@ -120,7 +123,7 @@ flowchart TD
 These natively authored YAMLs reside in the `cloud/` directory and are bundled into the App Chart package. They do NOT contain pseudo-variables. Instead, they use standard Go text/template tags (e.g., `{{ .Values.domain }}`). The `chart-assignment-controller` evaluates them natively alongside `operator.yaml` using the data injected from `values-cloud.yaml`.
 * `cloud/victoriametrics-cloudmetrics-ingress.yaml`: Ingress definition exposing the `vmselect` UI/API behind OAuth2 proxy authentication.
 * `cloud/victoriametrics-cloudmetrics-read-http-route.yaml`: Gateway API `HTTPRoute` for modern secured access to `vmselect`.
-* `cloud/victoriametrics-cloudmetrics-write-http-route.yaml`: the token-vendor protected robot write route `/victoriametrics-robotmetrics-write`, forwarding to `vmagent-central` (or `vminsert-vmc` when it is disabled).
+* `cloud/victoriametrics-cloudmetrics-write-http-route.yaml`: Gateway API `HTTPRoute` and `SecurityPolicy` for the token-vendor protected robot write route `/victoriametrics-robotmetrics-write`, forwarding to `vmagent-central` (or `vminsert-vmc` when it is disabled).
 * `cloud/base-alerts.yaml`: Prometheus alerting rules specific to cloud infrastructure.
 ### Accessing the Cloudmetrics UI
 

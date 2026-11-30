@@ -1,9 +1,6 @@
-{{- /* Backend: vmagent-central when enabled (default), otherwise vminsert-vmc. */ -}}
-{{- $central := .Values.vmagentCentral | default dict -}}
-{{- $target := dict "service" "vminsert-vmc" "port" (dig "spec" "vminsert" "port" 8480 (.Values.vmcluster | default dict)) "pathPrefix" "/insert/0/prometheus/" -}}
-{{- if or (not (hasKey $central "enabled")) $central.enabled -}}
-  {{- $target = dict "service" "vmagent-central" "port" ($central.port | default 8429) "pathPrefix" "/victoriametrics/cloud/vmagent-central/" -}}
-{{- end -}}
+{{- $targetService := include "victoriametrics-cloudmetrics.writeTargetService" . -}}
+{{- $targetPort := include "victoriametrics-cloudmetrics.writeTargetPort" . -}}
+{{- $targetPathPrefix := include "victoriametrics-cloudmetrics.writeTargetPathPrefix" . -}}
 # Robot vmagent (vmagent-vmr) remote-write path. Forwards to vmagent-central, or
 # to vminsert-vmc when vmagentCentral.enabled is false. The public path is kept
 # for compatibility with existing robot configurations.
@@ -31,10 +28,10 @@ spec:
       urlRewrite:
         path:
           type: ReplacePrefixMatch
-          replacePrefixMatch: {{ $target.pathPrefix }}
+          replacePrefixMatch: {{ $targetPathPrefix }}
     backendRefs:
-    - name: {{ $target.service }}
-      port: {{ $target.port }}
+    - name: {{ $targetService }}
+      port: {{ $targetPort }}
   - matches:
     - path:
         type: PathPrefix
@@ -44,10 +41,10 @@ spec:
       urlRewrite:
         path:
           type: ReplacePrefixMatch
-          replacePrefixMatch: {{ $target.pathPrefix }}
+          replacePrefixMatch: {{ $targetPathPrefix }}
     backendRefs:
-    - name: {{ $target.service }}
-      port: {{ $target.port }}
+    - name: {{ $targetService }}
+      port: {{ $targetPort }}
   - matches:
     - path:
         type: Exact
@@ -57,10 +54,10 @@ spec:
       urlRewrite:
         path:
           type: ReplaceFullPath
-          replaceFullPath: {{ $target.pathPrefix }}
+          replaceFullPath: {{ $targetPathPrefix }}
     backendRefs:
-    - name: {{ $target.service }}
-      port: {{ $target.port }}
+    - name: {{ $targetService }}
+      port: {{ $targetPort }}
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: SecurityPolicy

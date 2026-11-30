@@ -17,11 +17,9 @@
     {{- end }}
   {{- end }}
 {{- end }}
-{{- /* vmagent-central settings; keep in sync with victoriametrics-cloudmetrics-operator.yaml. */ -}}
-{{- $central := .Values.vmagentCentral | default dict -}}
-{{- $centralEnabled := or (not (hasKey $central "enabled")) $central.enabled -}}
-{{- $centralPort := toString ($central.port | default 8429) -}}
-{{- $centralPathPrefix := "/victoriametrics/cloud/vmagent-central" -}}
+{{- $centralEnabled := include "victoriametrics-cloudmetrics.centralEnabled" . -}}
+{{- $centralPort := include "victoriametrics-cloudmetrics.centralPort" . -}}
+{{- $centralPathPrefix := include "victoriametrics-cloudmetrics.centralPathPrefix" . -}}
 {{- if .Values.vmalert }}
   {{- if .Values.vmalert.spec }}
     {{- if .Values.vmalert.spec.port }}

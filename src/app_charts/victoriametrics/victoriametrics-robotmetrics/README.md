@@ -30,7 +30,7 @@ Robot metrics are queried in the cloudmetrics vmcluster, filtered by the `robot`
 
 The chart refuses to render:
 
-* `vmagent.spec.replicaCount > 1` (every replica would scrape every target) or `vmagent.spec.shardCount`;
+* `vmagent.spec.replicaCount != 1` (each robot runs exactly one vmagent) or `vmagent.spec.shardCount`;
 * stream aggregation on the robot (`vmagent.spec.streamAggrConfig`, `streamAggr*` extraArgs, or `streamAggrConfig` on any `vmagent.spec.remoteWrite[]` / `vmagent.additionalRemoteWrites[]` entry). Aggregation runs on `vmagent-central` in the cloud.
 
 ## Build

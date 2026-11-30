@@ -13,11 +13,9 @@
     {{- $vmagentPort = .Values.vmagent.spec.port | default 8429 -}}
   {{- end -}}
 {{- end -}}
-{{- /* vmagent-central settings; keep in sync with victoriametrics-cloudmetrics-operator.yaml. */ -}}
-{{- $central := .Values.vmagentCentral | default dict -}}
-{{- $centralEnabled := or (not (hasKey $central "enabled")) $central.enabled -}}
-{{- $centralPort := toString ($central.port | default 8429) -}}
-{{- $centralPathPrefix := "/victoriametrics/cloud/vmagent-central" -}}
+{{- $centralEnabled := include "victoriametrics-cloudmetrics.centralEnabled" . -}}
+{{- $centralPort := include "victoriametrics-cloudmetrics.centralPort" . -}}
+{{- $centralPathPrefix := include "victoriametrics-cloudmetrics.centralPathPrefix" . -}}
 {{- if .Values.vmalert -}}
   {{- if .Values.vmalert.spec -}}
     {{- $vmalertPort = .Values.vmalert.spec.port | default 8080 -}}
@@ -40,9 +38,9 @@ metadata:
       # Legacy robotmetrics URLs (robot metrics now live in this vmcluster).
       # Keep in sync with the redirects in victoriametrics-cloudmetrics-read-http-route.yaml.
       {{- if $centralEnabled }}
-      rewrite ^/victoriametrics/robots/vmagent(.*)$ {{ $centralPathPrefix }}$1 redirect;
+      rewrite ^/victoriametrics/robots/vmagent(/.*)?$ {{ $centralPathPrefix }}$1 redirect;
       {{- end }}
-      rewrite ^/victoriametrics/robots/(select|vmalert)(.*)$ /victoriametrics/cloud/$1$2 redirect;
+      rewrite ^/victoriametrics/robots/(select|vmalert)(/.*)?$ /victoriametrics/cloud/$1$2 redirect;
       rewrite ^/victoriametrics/robots(/.*)?$ /victoriametrics/cloud/select/0/prometheus/vmui/ redirect;
 spec:
   ingressClassName: nginx

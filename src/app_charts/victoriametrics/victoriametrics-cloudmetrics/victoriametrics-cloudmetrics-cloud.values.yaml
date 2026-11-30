@@ -1,5 +1,5 @@
-# Configuration for the second victoria-metrics-cluster chart that stores
-# cloud-cluster metrics.
+# Configuration for the victoria-metrics-k8s-stack chart for the project's
+# single vmcluster (storing both cloud and robot metrics).
 
 fullnameOverride: "vmc"
 
