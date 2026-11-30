@@ -375,7 +375,7 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 	// nested.
 	// Note: We are overwriting the previous one with the current one which is not a
 	// problem since we have already read the previous one.
-	telemetry.HTTPPropagator.Inject(ctx, propagation.HeaderCarrier(r.Header))
+	telemetry.RelayPropagator.Inject(ctx, propagation.HeaderCarrier(r.Header))
 	// We can actually defer span.end() since this function will wait until a response from
 	// a server is being received.
 	defer span.End()
@@ -589,7 +589,7 @@ func (s *Server) Handler() http.Handler {
 	h.Handle("/metrics", promhttp.Handler())
 
 	opts := []otelhttp.Option{
-		otelhttp.WithPropagators(telemetry.HTTPPropagator),
+		otelhttp.WithPropagators(telemetry.RelayPropagator),
 		otelhttp.WithFilter(telemetry.IgnoreHealthAndMetrics),
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			return r.URL.Path

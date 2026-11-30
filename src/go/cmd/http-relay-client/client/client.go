@@ -254,7 +254,7 @@ func (c *Client) Start(ctx context.Context) {
 		},
 		Transport: otelhttp.NewTransport(
 			transport,
-			otelhttp.WithPropagators(telemetry.HTTPPropagator),
+			otelhttp.WithPropagators(telemetry.RelayPropagator),
 			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 				return r.URL.Path
 			}),
@@ -620,7 +620,7 @@ func (c *Client) handleRequest(ctx context.Context, remote *http.Client, local *
 		return
 	}
 	// Measure edge processing time.
-	extractedCtx := telemetry.HTTPPropagator.Extract(ctx, propagation.HeaderCarrier(req.Header))
+	extractedCtx := telemetry.RelayPropagator.Extract(ctx, propagation.HeaderCarrier(req.Header))
 	ctx, span := tracer.Start(extractedCtx, "Recv."+req.URL.Path)
 	defer span.End()
 
