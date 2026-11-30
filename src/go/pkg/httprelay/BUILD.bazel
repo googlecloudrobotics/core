@@ -2,7 +2,10 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "go_default_library",
-    srcs = ["yamux.go"],
+    srcs = [
+        "proxy.go",
+        "yamux.go",
+    ],
     importpath = "github.com/googlecloudrobotics/core/src/go/pkg/httprelay",
     visibility = ["//visibility:public"],
     deps = [
@@ -12,7 +15,10 @@ go_library(
 
 go_test(
     name = "go_default_test",
-    srcs = ["yamux_test.go"],
+    srcs = [
+        "proxy_test.go",
+        "yamux_test.go",
+    ],
     embed = [":go_default_library"],
     deps = [
         "@com_github_coder_websocket//:websocket",

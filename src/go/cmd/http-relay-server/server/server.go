@@ -86,7 +86,6 @@ type Config struct {
 }
 
 type Server struct {
-	id   string
 	conf Config
 	b    *broker
 	ws   *wsRelay
@@ -105,12 +104,10 @@ func NewServer(conf Config) *Server {
 	if conf.InactiveBackendTimeout == 0 {
 		conf.InactiveBackendTimeout = DefaultInactiveBackendTimeout
 	}
-	id := createId()
 	s := &Server{
-		id:   id,
 		conf: conf,
 		b:    newBroker(),
-		ws:   newWSRelay(id),
+		ws:   newWSRelay(),
 	}
 	return s
 }
@@ -504,13 +501,13 @@ func (s *Server) serverRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.conf.WSWire {
-		w.Header().Set(httprelay.ServerIDHeader, s.id)
-		if wsServerID := r.Header.Get(httprelay.ServerIDHeader); wsServerID != "" && wsServerID != s.id {
-			// The relay client's WebSocket tunnel is still connected to another
-			// server replica (e.g. after a shard move). Return 408 immediately
-			// so it learns our ID and moves its tunnel without waiting for a
-			// full poll timeout.
-			http.Error(w, "Server instance changed", http.StatusRequestTimeout)
+		w.Header().Set(httprelay.ServerIDHeader, s.ws.id)
+		if id := r.Header.Get(httprelay.ServerIDHeader); id != "" && id != s.ws.id {
+			// The relay client's tunnel is connected to another instance, e.g.
+			// because a load balancer moved the relay client here. Answer at
+			// once, so that it does not take a full poll until the relay
+			// client sees that and opens the tunnel again.
+			http.Error(w, "WebSocket tunnel is connected to another relay server instance", http.StatusRequestTimeout)
 			return
 		}
 	}
@@ -610,9 +607,9 @@ func (s *Server) Handler() http.Handler {
 	h.HandleFunc("/server/requeststream", s.serverRequestStream)
 	h.HandleFunc("/server/response", s.serverResponse)
 	if s.conf.WSWire {
-		h.HandleFunc(wsPath, s.ws.handleConnect)
+		h.HandleFunc(httprelay.WSPath, s.ws.handleConnect)
 	} else {
-		h.HandleFunc(wsPath, func(w http.ResponseWriter, _ *http.Request) {
+		h.HandleFunc(httprelay.WSPath, func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "WebSocket relay disabled", http.StatusNotFound)
 		})
 	}

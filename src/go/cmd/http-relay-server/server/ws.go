@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,10 +33,6 @@ import (
 )
 
 const (
-	// wsPath is served under /server so existing ingresses route relay-client
-	// WebSocket upgrades to http-relay-server without config changes.
-	wsPath = "/server/ws"
-
 	// streamCloseTimeout is how long a stream that this side closed may wait
 	// for the relay client to close its side before it is reset. This side
 	// only closes a stream when it is done with it, so a short timeout frees
@@ -45,13 +42,6 @@ const (
 
 	proxyReadBufferSize = 64 * 1024
 )
-
-var preservedForwardHeaders = []string{
-	"Forwarded",
-	"X-Forwarded-For",
-	"X-Forwarded-Host",
-	"X-Forwarded-Proto",
-}
 
 // grpcStatusHeaders carry the status of a gRPC Trailers-Only response.
 var grpcStatusHeaders = []string{
@@ -72,16 +62,17 @@ type proxyTarget struct {
 // each in a yamux.Client session, and opens yamux streams on demand to proxy
 // user-client HTTP requests via httputil.ReverseProxy.
 type wsRelay struct {
-	serverID string
-	proxy    *httputil.ReverseProxy
+	// id names this relay-server instance, see httprelay.ServerIDHeader.
+	id    string
+	proxy *httputil.ReverseProxy
 
 	mu       sync.Mutex
 	sessions map[string]*yamux.Session
 }
 
-func newWSRelay(serverID string) *wsRelay {
+func newWSRelay() *wsRelay {
 	w := &wsRelay{
-		serverID: serverID,
+		id:       createId(),
 		sessions: make(map[string]*yamux.Session),
 	}
 	transport := &http.Transport{
@@ -95,26 +86,22 @@ func newWSRelay(serverID string) *wsRelay {
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			target, _ := pr.In.Context().Value(targetKey{}).(proxyTarget)
-			for _, h := range preservedForwardHeaders {
-				if v, ok := pr.In.Header[h]; ok {
-					pr.Out.Header[h] = v
-				}
-			}
+			httprelay.PreserveRequest(pr)
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = target.server
 			pr.Out.URL.Path = target.path
 			pr.Out.URL.RawPath = ""
-			pr.Out.Host = pr.In.Host
 		},
 		ModifyResponse: moveGRPCStatusToTrailers,
 		ErrorHandler: func(rw http.ResponseWriter, r *http.Request, err error) {
+			target, _ := r.Context().Value(targetKey{}).(proxyTarget)
 			if !errors.Is(err, context.Canceled) {
-				target, _ := r.Context().Value(targetKey{}).(proxyTarget)
 				slog.Error("WebSocket relay proxy error", slog.String("ServerName", target.server), ilog.Err(err))
 			}
 			// Always answer: the user client can still be connected when the
 			// request is cancelled, e.g. because this server is shutting down.
-			http.Error(rw, err.Error(), http.StatusBadGateway)
+			msg := fmt.Sprintf("request failed on the WebSocket tunnel to the client %q: %v", target.server, err)
+			http.Error(rw, msg, http.StatusBadGateway)
 		},
 	}
 	return w
@@ -127,6 +114,11 @@ func newWSRelay(serverID string) *wsRelay {
 // stream without sending trailers" instead of the real status.
 func moveGRPCStatusToTrailers(res *http.Response) error {
 	if res.Header.Get("Grpc-Status") == "" {
+		return nil
+	}
+	// gRPC-Web clients read the status from the headers, as a browser does not
+	// give them the trailers.
+	if strings.HasPrefix(res.Header.Get("Content-Type"), "application/grpc-web") {
 		return nil
 	}
 	if res.Trailer == nil {
@@ -150,9 +142,7 @@ func (w *wsRelay) handleConnect(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if w.serverID != "" {
-		rw.Header().Set(httprelay.ServerIDHeader, w.serverID)
-	}
+	rw.Header().Set(httprelay.ServerIDHeader, w.id)
 	ws, err := websocket.Accept(rw, r, nil)
 	if err != nil {
 		slog.Error("Failed to accept relay WebSocket", slog.String("ServerName", server), ilog.Err(err))
@@ -181,10 +171,11 @@ func (w *wsRelay) handleConnect(rw http.ResponseWriter, r *http.Request) {
 func (w *wsRelay) registerSession(server string, sess *yamux.Session) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	// A relay client closes its session before it reconnects, so a previous
-	// live session belongs to another relay client process with the same name
-	// (e.g. during a rolling restart). It is not closed here: it keeps serving
-	// its open streams while new requests go to the newest session.
+	// A previous session that is still alive is not closed here: it keeps
+	// serving its open streams while new requests go to the newest session.
+	// It belongs to another relay client process with the same name (e.g.
+	// during a rolling restart), or to this relay client, which left it open
+	// for its requests when it was moved to another instance and back.
 	w.sessions[server] = sess
 }
 
@@ -215,17 +206,10 @@ func (w *wsRelay) dialStream(ctx context.Context, _, _ string) (net.Conn, error)
 
 	stream, err := target.sess.Open()
 	if err != nil {
-		if errors.Is(err, yamux.ErrRemoteGoAway) {
-			// The relay client is draining this session (e.g. after moving to
-			// another shard); stop routing new requests to it without closing
-			// its active streams.
-			w.unregisterSession(target.server, target.sess)
-		} else {
-			// yamux can fail to open a stream and keep the session alive, e.g.
-			// after a write timeout. Close it so that the relay client
-			// reconnects instead of keeping a tunnel that is no longer used.
-			go target.sess.Close()
-		}
+		// yamux can fail to open a stream and keep the session alive, e.g.
+		// after a write timeout. Close it so that the relay client reconnects
+		// instead of keeping a tunnel that is no longer used.
+		go target.sess.Close()
 		return nil, fmt.Errorf("opening stream to relay client %q: %w", target.server, err)
 	}
 	return stream, nil
