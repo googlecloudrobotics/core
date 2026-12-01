@@ -1,6 +1,7 @@
 load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 load("@rules_img//img:image.bzl", "image_manifest")
 load("@rules_img//img:layer.bzl", "image_layer")
+load("//bazel:container_push.bzl", "container_push")
 
 go_library(
     name = "go_default_library",
@@ -34,6 +35,12 @@ image_layer(
 image_manifest(
     name = "relay-compat-plugin-image",
     layers = [":relay-compat-plugin-image-layer"],
+    visibility = ["//visibility:public"],
+)
+
+container_push(
+    name = "relay-compat-plugin.push",
+    image = ":relay-compat-plugin-image",
     visibility = ["//visibility:public"],
 )
 

@@ -85,6 +85,7 @@ function prepare_source_install {
       //src/app_charts/platform-apps:platform-apps-cloud \
       //src/app_charts:push \
       //src/bootstrap/cloud:setup-robot.digest \
+      //src/go/cmd/relay-compat-plugin:relay-compat-plugin.push \
       //src/go/cmd/setup-robot:setup-robot.push
 
   mkdir -p ${DIR}/bazel-bin/src/go/cmd/synk/synk_/
@@ -107,6 +108,12 @@ function prepare_source_install {
   ${DIR}/bazel-bin/src/go/cmd/setup-robot/setup-robot.push.exe \
     --registry="${CLOUD_ROBOTICS_CONTAINER_REGISTRY%%/*}" \
     --repository="${CLOUD_ROBOTICS_CONTAINER_REGISTRY#*/}/setup-robot" \
+    --tag="latest"
+
+  cd ${DIR}/bazel-bin/src/go/cmd/relay-compat-plugin/relay-compat-plugin.push.exe.runfiles/${RUNFILES_ROOT}
+  ${DIR}/bazel-bin/src/go/cmd/relay-compat-plugin/relay-compat-plugin.push.exe \
+    --registry="${CLOUD_ROBOTICS_CONTAINER_REGISTRY%%/*}" \
+    --repository="${CLOUD_ROBOTICS_CONTAINER_REGISTRY#*/}/relay-compat-plugin" \
     --tag="latest"
 
   # The tag variable must be called 'TAG', see cloud-robotics/bazel/container_push.bzl

@@ -36,6 +36,7 @@ function release_binary {
   bazel_ci build \
       //src/bootstrap/cloud:crc-binary \
       //src/app_charts:push \
+      //src/go/cmd/relay-compat-plugin:relay-compat-plugin.push \
       //src/go/cmd/setup-robot:setup-robot.push
 
   # The push scripts depends on binaries in the runfiles.
@@ -47,6 +48,12 @@ function release_binary {
     ${oldPwd}/bazel-bin/src/go/cmd/setup-robot/setup-robot.push.exe \
       --registry="${CLOUD_ROBOTICS_CONTAINER_REGISTRY%%/*}" \
       --repository="${CLOUD_ROBOTICS_CONTAINER_REGISTRY#*/}/setup-robot" \
+      --tag="${t}"
+
+    cd ${oldPwd}/bazel-bin/src/go/cmd/relay-compat-plugin/relay-compat-plugin.push.exe.runfiles/${RUNFILES_ROOT}
+    ${oldPwd}/bazel-bin/src/go/cmd/relay-compat-plugin/relay-compat-plugin.push.exe \
+      --registry="${CLOUD_ROBOTICS_CONTAINER_REGISTRY%%/*}" \
+      --repository="${CLOUD_ROBOTICS_CONTAINER_REGISTRY#*/}/relay-compat-plugin" \
       --tag="${t}"
 
     cd ${oldPwd}/bazel-bin/src/app_charts/push.runfiles/${RUNFILES_ROOT}
