@@ -30,12 +30,12 @@ import (
 )
 
 var (
-	ErrMultipleClients   = errors.New("multiple clients trying to handle request ID")
-	ErrRelayTimeout      = errors.New("timeout waiting for relay client to accept request")
-	ErrNoRequest         = errors.New("no request received within timeout")
-	ErrServerRestarting  = errors.New("server is restarting")
-	ErrInvalidRequestID  = errors.New("duplicate or invalid request ID")
-	ErrClosedInactivity  = errors.New("closed due to inactivity")
+	ErrMultipleClients  = errors.New("multiple clients trying to handle request ID")
+	ErrRelayTimeout     = errors.New("timeout waiting for relay client to accept request")
+	ErrNoRequest        = errors.New("no request received within timeout")
+	ErrServerRestarting = errors.New("server is restarting")
+	ErrInvalidRequestID = errors.New("duplicate or invalid request ID")
+	ErrClosedInactivity = errors.New("closed due to inactivity")
 )
 
 var (
@@ -43,6 +43,13 @@ var (
 		prometheus.CounterOpts{
 			Name: "broker_requests",
 			Help: "Number of requests to the broker",
+		},
+		[]string{"method", "backend"},
+	)
+	brokerRequestsMissingServerParam = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "broker_requests_missing_server_param",
+			Help: "Number of relay client requests missing the server query parameter",
 		},
 		[]string{"method", "backend"},
 	)
@@ -84,6 +91,7 @@ var (
 
 func init() {
 	prometheus.MustRegister(brokerRequests)
+	prometheus.MustRegister(brokerRequestsMissingServerParam)
 	prometheus.MustRegister(brokerResponses)
 	prometheus.MustRegister(brokerResponseDurations)
 	prometheus.MustRegister(brokerBackendResponseDurations)
@@ -410,6 +418,9 @@ func (r *broker) ReapInactiveBackends(threshold time.Time) {
 		brokerRequests.DeleteLabelValues("server_request", server)
 		brokerRequests.DeleteLabelValues("server_response", server)
 
+		brokerRequestsMissingServerParam.DeleteLabelValues("server_requeststream", server)
+		brokerRequestsMissingServerParam.DeleteLabelValues("server_response", server)
+
 		brokerResponses.DeleteLabelValues("client", "missing_message", server)
 		brokerResponses.DeleteLabelValues("client", "missing_header", server)
 		brokerResponses.DeleteLabelValues("client", "ok", server)
@@ -423,4 +434,3 @@ func (r *broker) ReapInactiveBackends(threshold time.Time) {
 		brokerOverheadDurations.DeleteLabelValues("server_response", server)
 	}
 }
-

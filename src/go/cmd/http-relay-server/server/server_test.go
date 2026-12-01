@@ -838,3 +838,47 @@ func TestResponseFilterChunking(t *testing.T) {
 		t.Error("Expected chunks channel to be closed")
 	}
 }
+
+func TestMissingServerParamMetric(t *testing.T) {
+	server := NewServer(Config{})
+	handler := server.Handler()
+	t.Cleanup(func() {
+		brokerRequestsMissingServerParam.DeleteLabelValues("server_response", "old-bot")
+		brokerRequestsMissingServerParam.DeleteLabelValues("server_requeststream", "old-bot")
+		brokerRequestsMissingServerParam.DeleteLabelValues("server_response", "new-bot")
+		brokerRequestsMissingServerParam.DeleteLabelValues("server_requeststream", "new-bot")
+	})
+
+	postResp := func(target, id string) {
+		body, err := proto.Marshal(&pb.HttpResponse{Id: proto.String(id)})
+		if err != nil {
+			t.Fatalf("proto.Marshal: %v", err)
+		}
+		req := httptest.NewRequest("POST", target, bytes.NewReader(body))
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+	}
+
+	// Old client requests (missing ?server=): should increment the metric.
+	postResp("/server/response", "old-bot:req1")
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/server/requeststream?id=old-bot:req1", nil))
+
+	// New client requests (with ?server=): should not increment the metric.
+	postResp("/server/response?server=new-bot", "new-bot:req2")
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/server/requeststream?id=new-bot:req2&server=new-bot", nil))
+
+	metricsRec := httptest.NewRecorder()
+	handler.ServeHTTP(metricsRec, httptest.NewRequest("GET", "/metrics", nil))
+	metricsBody := metricsRec.Body.String()
+
+	for _, want := range []string{
+		`broker_requests_missing_server_param{backend="old-bot",method="server_response"} 1`,
+		`broker_requests_missing_server_param{backend="old-bot",method="server_requeststream"} 1`,
+	} {
+		if !strings.Contains(metricsBody, want) {
+			t.Errorf("Expected metric %q in /metrics output", want)
+		}
+	}
+	if strings.Contains(metricsBody, `broker_requests_missing_server_param{backend="new-bot"`) {
+		t.Errorf("Did not expect new-bot in broker_requests_missing_server_param metrics")
+	}
+}
