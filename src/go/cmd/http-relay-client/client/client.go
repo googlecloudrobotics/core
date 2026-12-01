@@ -157,19 +157,18 @@ func DefaultClientConfig() ClientConfig {
 type Client struct {
 	config ClientConfig
 	wg     sync.WaitGroup
+	tracer trace.Tracer
 }
 
 func NewClient(config ClientConfig) *Client {
-	c := &Client{}
-	c.config = config
-	return c
-}
-
-func (c *Client) tracer() trace.Tracer {
-	if c.config.TracerProvider != nil {
-		return c.config.TracerProvider.Tracer(tracerName)
+	tracer := otel.Tracer(tracerName)
+	if config.TracerProvider != nil {
+		tracer = config.TracerProvider.Tracer(tracerName)
 	}
-	return otel.Tracer(tracerName)
+	return &Client{
+		config: config,
+		tracer: tracer,
+	}
 }
 
 func (c *Client) Start(ctx context.Context) {
@@ -401,7 +400,7 @@ func (c *Client) makeBackendRequest(ctx context.Context, local *http.Client, req
 		return nil, nil, err
 	}
 
-	_, backendResp := c.tracer().Start(ctx, "Creating response (proto marshaling)")
+	_, backendResp := c.tracer.Start(ctx, "Creating response (proto marshaling)")
 	defer backendResp.End()
 
 	if debugLogs {
@@ -637,7 +636,7 @@ func (c *Client) handleRequest(ctx context.Context, remote *http.Client, local *
 	}
 	// Measure edge processing time.
 	extractedCtx := telemetry.RelayPropagator.Extract(ctx, propagation.HeaderCarrier(req.Header))
-	ctx, span := c.tracer().Start(extractedCtx, "Recv."+req.URL.Path, trace.WithSpanKind(trace.SpanKindServer))
+	ctx, span := c.tracer.Start(extractedCtx, "Recv."+req.URL.Path, trace.WithSpanKind(trace.SpanKindServer))
 	defer span.End()
 
 	backendCtx, cancelBackend := context.WithCancel(ctx)
@@ -675,7 +674,7 @@ func (c *Client) handleRequest(ctx context.Context, remote *http.Client, local *
 		defer hresp.Body.Close()
 	}
 
-	_, respChSpan := c.tracer().Start(ctx, "Building (chunked) response channel")
+	_, respChSpan := c.tracer.Start(ctx, "Building (chunked) response channel")
 
 	bodyChannel := make(chan []byte)
 	responseChannel := make(chan *pb.HttpResponse)
@@ -695,7 +694,7 @@ func (c *Client) handleRequest(ctx context.Context, remote *http.Client, local *
 		Clock:               backoff.SystemClock,
 	}
 
-	_, forwardSpan := c.tracer().Start(ctx, "Forwarding response to relay")
+	_, forwardSpan := c.tracer.Start(ctx, "Forwarding response to relay")
 	var chunks, keepalives, totalBytes int64
 	defer func() {
 		forwardSpan.SetAttributes(
