@@ -151,6 +151,6 @@ spec:
   loadBalancer:
     type: ConsistentHash
     consistentHash:
-      type: QueryParams
-      queryParams:
-        - name: server
+      type: Headers
+      headers:
+        - name: X-Server-Name

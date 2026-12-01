@@ -484,9 +484,13 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 
 // relay-client pulls a request
 func (s *Server) serverRequest(w http.ResponseWriter, r *http.Request) {
-	server := r.URL.Query().Get("server")
+	server := r.Header.Get("X-Server-Name")
 	if server == "" {
-		http.Error(w, "Missing server query parameter", http.StatusBadRequest)
+		// Fall back to the server query parameter for backwards compatibility with older clients.
+		server = r.URL.Query().Get("server")
+	}
+	if server == "" {
+		http.Error(w, "Missing X-Server-Name header or server query parameter", http.StatusBadRequest)
 		return
 	}
 	slog.Info("Relay client connected", slog.String("ServerName", server))

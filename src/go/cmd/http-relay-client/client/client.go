@@ -286,6 +286,7 @@ func (c *Client) getRequest(ctx context.Context, remote *http.Client, relayURL s
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("X-Server-Name", c.config.ServerName)
 
 	resp, err := remote.Do(req)
 	if err != nil {
@@ -419,13 +420,19 @@ func (c *Client) postResponse(remote *http.Client, br *pb.HttpResponse) error {
 	}
 
 	responseUrl := url.URL{
-		Scheme:   c.config.RelayScheme,
-		Host:     c.config.RelayAddress,
-		Path:     c.config.RelayPrefix + "/server/response",
-		RawQuery: url.Values{"server": {c.config.ServerName}}.Encode(),
+		Scheme: c.config.RelayScheme,
+		Host:   c.config.RelayAddress,
+		Path:   c.config.RelayPrefix + "/server/response",
 	}
 
-	resp, err := remote.Post(responseUrl.String(), "application/vnd.google.protobuf;proto=cloudrobotics.http_relay.v1alpha1.HttpResponse", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, responseUrl.String(), bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("couldn't create response request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/vnd.google.protobuf;proto=cloudrobotics.http_relay.v1alpha1.HttpResponse")
+	req.Header.Set("X-Server-Name", c.config.ServerName)
+
+	resp, err := remote.Do(req)
 	if err != nil {
 		return fmt.Errorf("couldn't post response to relay server: %v", err)
 	}
@@ -566,12 +573,20 @@ func (c *Client) streamToBackend(remote *http.Client, id string, backendWriter i
 		Scheme:   c.config.RelayScheme,
 		Host:     c.config.RelayAddress,
 		Path:     c.config.RelayPrefix + "/server/requeststream",
-		RawQuery: url.Values{"id": {id}, "server": {c.config.ServerName}}.Encode(),
+		RawQuery: url.Values{"id": {id}}.Encode(),
 	}).String()
 	for {
 		// Get data from the "request stream", then copy it to the backend.
 		// We use a Post with empty body to avoid caching.
-		resp, err := remote.Post(streamURL, "text/plain", http.NoBody)
+		req, err := http.NewRequest(http.MethodPost, streamURL, http.NoBody)
+		if err != nil {
+			slog.Error("Failed to create request stream request",
+				slog.String("ID", id), ilog.Err(err))
+			return
+		}
+		req.Header.Set("Content-Type", "text/plain")
+		req.Header.Set("X-Server-Name", c.config.ServerName)
+		resp, err := remote.Do(req)
 		if err != nil {
 			// TODO(rodrigoq): detect transient failure and retry w/ backoff?
 			// e.g. "server status Request Timeout: No request received within timeout"
@@ -809,13 +824,10 @@ func (c *Client) localProxyWorker(ctx context.Context, remote, local *http.Clien
 }
 
 func (c *Client) buildRelayURL() string {
-	query := url.Values{}
-	query.Add("server", c.config.ServerName)
 	relayURL := url.URL{
-		Scheme:   c.config.RelayScheme,
-		Host:     c.config.RelayAddress,
-		Path:     c.config.RelayPrefix + "/server/request",
-		RawQuery: query.Encode(),
+		Scheme: c.config.RelayScheme,
+		Host:   c.config.RelayAddress,
+		Path:   c.config.RelayPrefix + "/server/request",
 	}
 	return relayURL.String()
 }
