@@ -411,12 +411,21 @@ func (s *Synk) applyAll(
 				tierPrefetched = prefetched
 			}
 
-			for _, r := range tier {
-				// Don't retry resources that were applied successfully
-				// in the first iteration.
-				if i > 0 && !results.failed(r) {
-					continue
+			toApply := tier
+			if i > 0 {
+				// Don't retry resources that were applied successfully in a
+				// previous iteration. Snapshot the retry set before spawning
+				// workers so results isn't read concurrently with workers
+				// calling results.set.
+				toApply = make([]*unstructured.Unstructured, 0, len(tier))
+				for _, r := range tier {
+					if results.failed(r) {
+						toApply = append(toApply, r)
+					}
 				}
+			}
+
+			for _, r := range toApply {
 				activeWorkers <- struct{}{}
 				wg.Go(func() {
 					defer func() { <-activeWorkers }()
