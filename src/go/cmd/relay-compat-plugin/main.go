@@ -37,7 +37,16 @@ func extractServer(id string) (string, bool) {
 func (ctx *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) types.Action {
 	if path, err := proxywasm.GetHttpRequestHeader(":path"); err == nil {
 		if u, err := url.Parse(path); err == nil {
-			if id := u.Query().Get("id"); id != "" {
+			q := u.Query()
+			if server := q.Get("server"); server != "" {
+				if err := proxywasm.ReplaceHttpRequestHeader("x-server-name", server); err != nil {
+					proxywasm.LogErrorf("failed to set x-server-name header: %v", err)
+					return sendError(http.StatusInternalServerError, "failed to set request header")
+				}
+				ctx.serverSet = true
+				return types.ActionContinue
+			}
+			if id := q.Get("id"); id != "" {
 				server, ok := extractServer(id)
 				if !ok {
 					proxywasm.LogErrorf("fail to extract server from id query")

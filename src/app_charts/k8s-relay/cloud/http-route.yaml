@@ -43,6 +43,12 @@ spec:
     - path:
         type: PathPrefix
         value: /apis/core.kubernetes-relay/server
+      {{- if .Values.enableRelayScalingCompat }}
+      headers:
+        - type: RegularExpression
+          name: X-Server-Name
+          value: '.+'
+      {{- end }}
     filters:
     - type: URLRewrite
       urlRewrite:
@@ -52,42 +58,6 @@ spec:
     backendRefs:
     - name: kubernetes-relay-server
       port: 80
-  {{- if .Values.enableRelayScalingCompat }}
-  - matches:
-    - path:
-        type: PathPrefix
-        value: /apis/core.kubernetes-relay/server/response
-      headers:
-        - type: RegularExpression
-          name: X-Server-Name
-          value: '.+'
-    filters:
-    - type: URLRewrite
-      urlRewrite:
-        path:
-          type: ReplacePrefixMatch
-          replacePrefixMatch: /server/response
-    backendRefs:
-    - name: kubernetes-relay-server
-      port: 80
-  - matches:
-    - path:
-        type: PathPrefix
-        value: /apis/core.kubernetes-relay/server/requeststream
-      headers:
-        - type: RegularExpression
-          name: X-Server-Name
-          value: '.+'
-    filters:
-    - type: URLRewrite
-      urlRewrite:
-        path:
-          type: ReplacePrefixMatch
-          replacePrefixMatch: /server/requeststream
-    backendRefs:
-    - name: kubernetes-relay-server
-      port: 80
-  {{- end }}
 {{- if .Values.enableRelayScalingCompat }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
@@ -105,26 +75,13 @@ spec:
   - matches:
     - path:
         type: PathPrefix
-        value: /apis/core.kubernetes-relay/server/response
+        value: /apis/core.kubernetes-relay/server
     filters:
     - type: URLRewrite
       urlRewrite:
         path:
           type: ReplacePrefixMatch
-          replacePrefixMatch: /server/response
-    backendRefs:
-    - name: kubernetes-relay-server
-      port: 80
-  - matches:
-    - path:
-        type: PathPrefix
-        value: /apis/core.kubernetes-relay/server/requeststream
-    filters:
-    - type: URLRewrite
-      urlRewrite:
-        path:
-          type: ReplacePrefixMatch
-          replacePrefixMatch: /server/requeststream
+          replacePrefixMatch: /server
     backendRefs:
     - name: kubernetes-relay-server
       port: 80
@@ -306,7 +263,10 @@ spec:
   #           local query = path:match("%?([^#]*)")
   #           if query then
   #             for k, v in query:gmatch("([^&=]+)=([^&]*)") do
-  #               if k == "id" and v ~= "" then
+  #               if k == "server" and v ~= "" then
+  #                 request_handle:headers():replace("x-server-name", url_decode(v))
+  #                 return
+  #               elseif k == "id" and v ~= "" then
   #                 local server = extract_server(url_decode(v))
   #                 if not server then
   #                   request_handle:respond({[":status"] = "400"}, "invalid id query parameter")

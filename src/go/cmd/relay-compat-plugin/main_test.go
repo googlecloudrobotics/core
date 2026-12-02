@@ -52,6 +52,12 @@ func TestInjectServerHeaderFromQuery(t *testing.T) {
 		wantServer  string
 	}{
 		{
+			name:        "server query param",
+			path:        "/apis/core.kubernetes-relay/server/request?server=relay-server-0",
+			endOfStream: true,
+			wantServer:  "relay-server-0",
+		},
+		{
 			name:        "encoded colon without body",
 			path:        "/apis/core.kubernetes-relay/server/requeststream?id=relay-server-1%3Areq-42",
 			endOfStream: true,
