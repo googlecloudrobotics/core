@@ -27,6 +27,7 @@ go_binary(
 
 image_layer(
     name = "relay-compat-plugin-image-layer",
+    compress = "gzip", # required for envoy gateway
     srcs = {
         "/plugin.wasm": ":relay-compat-plugin",
     },
