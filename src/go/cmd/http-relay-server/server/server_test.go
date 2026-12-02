@@ -1061,3 +1061,90 @@ func TestGRPCErrorSetsSpanStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestServerNameSpanAttribute(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		headerName string
+		headerVal  string
+		wantServer string
+	}{
+		{
+			name:       "http client path",
+			path:       "/client/robot-http/api/v1/nodes",
+			wantServer: "robot-http",
+		},
+		{
+			name:       "grpc X-Server-Name header",
+			path:       "/pkg.Svc/Method",
+			headerName: "X-Server-Name",
+			headerVal:  "robot-grpc",
+			wantServer: "robot-grpc",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			exporter := tracetest.NewInMemoryExporter()
+			tp := sdktrace.NewTracerProvider(
+				sdktrace.WithSyncer(exporter),
+				sdktrace.WithSampler(sdktrace.AlwaysSample()),
+			)
+			t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+			s := NewServer(Config{TracerProvider: tp})
+			s.b.req[tc.wantServer] = &backendState{reqChan: make(chan *pb.HttpRequest), lastActivity: time.Now()}
+
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader("payload"))
+			if tc.headerName != "" {
+				req.Header.Set(tc.headerName, tc.headerVal)
+			}
+			rec := httptest.NewRecorder()
+
+			var wg sync.WaitGroup
+			wg.Go(func() { s.Handler().ServeHTTP(rec, req) })
+
+			relayReq, err := s.b.GetRequest(t.Context(), tc.wantServer, "/")
+			if err != nil {
+				t.Fatalf("GetRequest() failed: %v", err)
+			}
+			_ = s.b.SendResponse(&pb.HttpResponse{
+				Id:         relayReq.Id,
+				StatusCode: proto.Int32(http.StatusOK),
+				Body:       []byte("ok"),
+				Eof:        proto.Bool(true),
+			})
+			wg.Wait()
+
+			if err := tp.ForceFlush(t.Context()); err != nil {
+				t.Fatalf("ForceFlush() failed: %v", err)
+			}
+
+			wantSpans := map[string]bool{
+				tc.path: false,
+				"Received user client request " + tc.path: false,
+			}
+			for _, sp := range exporter.GetSpans() {
+				if _, tracked := wantSpans[sp.Name]; !tracked {
+					continue
+				}
+				wantSpans[sp.Name] = true
+				var gotServer string
+				for _, a := range sp.Attributes {
+					if a.Key == attribute.Key("relay.server_name") {
+						gotServer = a.Value.AsString()
+					}
+				}
+				if gotServer != tc.wantServer {
+					t.Errorf("span %q relay.server_name = %q, want %q", sp.Name, gotServer, tc.wantServer)
+				}
+			}
+			for name, seen := range wantSpans {
+				if !seen {
+					t.Errorf("expected span %q to be recorded", name)
+				}
+			}
+		})
+	}
+}
