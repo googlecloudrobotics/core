@@ -39,19 +39,17 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 )
 
 var (
 	ErrRequestPathTooShort     = errors.New("request path too short")
 	ErrMissingServerNameHeader = errors.New("missing required header")
-
-	tracer = otel.Tracer("github.com/googlecloudrobotics/core/src/go/cmd/http-relay-server/server")
 )
 
 const (
+	tracerName   = "github.com/googlecloudrobotics/core/src/go/cmd/http-relay-server/server"
 	clientPrefix = "/client/"
 	// Time to wait for requests to complete before calling panic(). This should
 	// be less that the kubelet's timeout (30s by default) so that we can print
@@ -79,11 +77,14 @@ type Config struct {
 	InactiveRequestTimeout time.Duration
 	// InactiveBackendTimeout is the timeout for inactive backends.
 	InactiveBackendTimeout time.Duration
+	// TracerProvider optionally overrides the global OpenTelemetry TracerProvider.
+	TracerProvider trace.TracerProvider
 }
 
 type Server struct {
-	conf Config
-	b    *broker
+	conf   Config
+	b      *broker
+	tracer trace.Tracer
 }
 
 func NewServer(conf Config) *Server {
@@ -99,9 +100,14 @@ func NewServer(conf Config) *Server {
 	if conf.InactiveBackendTimeout == 0 {
 		conf.InactiveBackendTimeout = DefaultInactiveBackendTimeout
 	}
+	tracer := otel.Tracer(tracerName)
+	if conf.TracerProvider != nil {
+		tracer = conf.TracerProvider.Tracer(tracerName)
+	}
 	s := &Server{
-		conf: conf,
-		b:    newBroker(),
+		conf:   conf,
+		b:      newBroker(),
+		tracer: tracer,
 	}
 	return s
 }
@@ -299,7 +305,7 @@ func (s *Server) bidirectionalStream(backendCtx backendContext, w http.ResponseW
 }
 
 func (s *Server) readRequestBody(ctx context.Context, r *http.Request) ([]byte, error) {
-	_, span := tracer.Start(ctx, "Read request body")
+	_, span := s.tracer.Start(ctx, "Read request body")
 	defer span.End()
 	return io.ReadAll(r.Body)
 }
@@ -326,7 +332,7 @@ func (s *Server) createBackendRequest(backendCtx backendContext, r *http.Request
 }
 
 func (s *Server) relayRequest(ctx context.Context, backendCtx backendContext, request *pb.HttpRequest) (<-chan *pb.HttpResponse, error) {
-	_, span := tracer.Start(ctx, "Schedule request for pickup")
+	_, span := s.tracer.Start(ctx, "Schedule request for pickup")
 	defer span.End()
 
 	backendRespChan, err := s.b.RelayRequest(backendCtx.ServerName, request)
@@ -337,7 +343,7 @@ func (s *Server) relayRequest(ctx context.Context, backendCtx backendContext, re
 }
 
 func (s *Server) waitForFirstResponseAndHandleSwitching(ctx context.Context, backendCtx backendContext, w http.ResponseWriter, backendRespChan <-chan *pb.HttpResponse) ([]*pb.HttpHeader, <-chan *responseChunk, bool) {
-	_, span := tracer.Start(ctx, "Waiting for first response")
+	_, span := s.tracer.Start(ctx, "Waiting for first response")
 	defer span.End()
 
 	header, status, responseChunksChan := s.responseFilter(backendCtx, backendRespChan)
@@ -363,7 +369,7 @@ func (s *Server) waitForFirstResponseAndHandleSwitching(ctx context.Context, bac
 // This function is used to handle requests by the user-client.
 // This is e.g. a browser request.
 func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
-	ctx, span := tracer.Start(r.Context(), "Received user client request "+r.URL.Path)
+	ctx, span := s.tracer.Start(r.Context(), "Received user client request "+r.URL.Path)
 	// Embedding the span in the request ensures that the server side spans are correctly
 	// nested.
 	// Note: We are overwriting the previous one with the current one which is not a
@@ -413,7 +419,7 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, forwardingResponseSpan := tracer.Start(ctx, "Forwarding backend response to user-client")
+	_, forwardingResponseSpan := s.tracer.Start(ctx, "Forwarding backend response to user-client")
 	defer forwardingResponseSpan.End()
 
 	// gRPC status trailers (e.g. Grpc-Status, Grpc-Message) must be
@@ -581,15 +587,17 @@ func (s *Server) Handler() http.Handler {
 	h.HandleFunc("/server/response", s.serverResponse)
 	h.Handle("/metrics", promhttp.Handler())
 
-	h2s := &http2.Server{}
-	h2h := h2c.NewHandler(h, h2s)
-	return otelhttp.NewHandler(h2h, "",
+	opts := []otelhttp.Option{
 		otelhttp.WithPropagators(telemetry.HTTPPropagator),
 		otelhttp.WithFilter(telemetry.IgnoreHealthAndMetrics),
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			return r.URL.Path
 		}),
-	)
+	}
+	if s.conf.TracerProvider != nil {
+		opts = append(opts, otelhttp.WithTracerProvider(s.conf.TracerProvider))
+	}
+	return otelhttp.NewHandler(h, "", opts...)
 }
 
 // StartReaper periodically reaps inactive requests and backends until ctx is cancelled.
@@ -609,8 +617,12 @@ func (s *Server) StartReaper(ctx context.Context) {
 }
 
 func (s *Server) StartOnListener(ctx context.Context, ln net.Listener) {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
 	h1s := &http.Server{
-		Handler: s.Handler(),
+		Protocols: protocols,
+		Handler:   s.Handler(),
 		BaseContext: func(l net.Listener) context.Context {
 			return ctx
 		},
