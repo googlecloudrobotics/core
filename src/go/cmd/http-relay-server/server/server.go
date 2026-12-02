@@ -391,6 +391,9 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	serverNameAttr := attribute.String("relay.server_name", backendCtx.ServerName)
+	span.SetAttributes(serverNameAttr)
+	trace.SpanFromContext(r.Context()).SetAttributes(serverNameAttr)
 
 	body, err := s.readRequestBody(ctx, r)
 	if err != nil {
