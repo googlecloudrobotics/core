@@ -35,34 +35,42 @@ func extractServer(id string) (string, bool) {
 }
 
 func (ctx *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) types.Action {
-	if path, err := proxywasm.GetHttpRequestHeader(":path"); err == nil {
-		if u, err := url.Parse(path); err == nil {
-			q := u.Query()
-			if server := q.Get("server"); server != "" {
-				if err := proxywasm.ReplaceHttpRequestHeader("x-server-name", server); err != nil {
-					proxywasm.LogErrorf("failed to set x-server-name header: %v", err)
-					return sendError(http.StatusInternalServerError, "failed to set request header")
-				}
-				ctx.serverSet = true
-				return types.ActionContinue
-			}
-			if id := q.Get("id"); id != "" {
-				server, ok := extractServer(id)
-				if !ok {
-					proxywasm.LogErrorf("fail to extract server from id query")
-					return sendError(http.StatusBadRequest, "invalid id query parameter")
-				}
-				if err := proxywasm.ReplaceHttpRequestHeader("x-server-name", server); err != nil {
-					proxywasm.LogErrorf("failed to set x-server-name header: %v", err)
-					return sendError(http.StatusInternalServerError, "failed to set request header")
-				}
-				ctx.serverSet = true
-				return types.ActionContinue
-			}
+	path, err := proxywasm.GetHttpRequestHeader(":path")
+	if err != nil {
+		proxywasm.LogErrorf("failed to get :path header: %v", err)
+		return sendError(http.StatusBadRequest, "missing :path header")
+	}
+	u, err := url.Parse(path)
+	if err != nil {
+		proxywasm.LogWarnf("failed to parse :path %q: %v", path, err)
+		return sendError(http.StatusBadRequest, "invalid request path")
+	}
+
+	q := u.Query()
+	if server := q.Get("server"); server != "" {
+		if err := proxywasm.ReplaceHttpRequestHeader("x-server-name", server); err != nil {
+			proxywasm.LogErrorf("failed to set x-server-name header: %v", err)
+			return sendError(http.StatusInternalServerError, "failed to set request header")
 		}
+		ctx.serverSet = true
+		return types.ActionContinue
+	}
+	if id := q.Get("id"); id != "" {
+		server, ok := extractServer(id)
+		if !ok {
+			proxywasm.LogErrorf("fail to extract server from id query")
+			return sendError(http.StatusBadRequest, "invalid id query parameter")
+		}
+		if err := proxywasm.ReplaceHttpRequestHeader("x-server-name", server); err != nil {
+			proxywasm.LogErrorf("failed to set x-server-name header: %v", err)
+			return sendError(http.StatusInternalServerError, "failed to set request header")
+		}
+		ctx.serverSet = true
+		return types.ActionContinue
 	}
 
 	if endOfStream {
+		proxywasm.LogErrorf("missing request body for path %q", path)
 		return sendError(http.StatusBadRequest, "missing request body")
 	}
 	return types.ActionPause

@@ -188,7 +188,10 @@ func TestInjectServerHeaderChunkedBody(t *testing.T) {
 	id := host.InitializeHttpContext()
 	defer host.CompleteHttpContext(id)
 
-	if action := host.CallOnRequestHeaders(id, [][2]string{{":method", "POST"}}, false); action != types.ActionPause {
+	if action := host.CallOnRequestHeaders(id, [][2]string{
+		{":method", "POST"},
+		{":path", "/apis/core.kubernetes-relay/server/response"},
+	}, false); action != types.ActionPause {
 		t.Fatalf("OnHttpRequestHeaders() = %v, want %v", action, types.ActionPause)
 	}
 
@@ -219,7 +222,10 @@ func TestMissingBodyInHeaders(t *testing.T) {
 	id := host.InitializeHttpContext()
 	defer host.CompleteHttpContext(id)
 
-	action := host.CallOnRequestHeaders(id, [][2]string{{":method", "POST"}}, true)
+	action := host.CallOnRequestHeaders(id, [][2]string{
+		{":method", "POST"},
+		{":path", "/apis/core.kubernetes-relay/server/response"},
+	}, true)
 	if action != types.ActionPause {
 		t.Fatalf("OnHttpRequestHeaders() = %v, want %v", action, types.ActionPause)
 	}
