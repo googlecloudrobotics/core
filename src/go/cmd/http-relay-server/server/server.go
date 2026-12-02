@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,6 +39,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
@@ -389,6 +391,9 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	serverNameAttr := attribute.String("relay.server_name", backendCtx.ServerName)
+	span.SetAttributes(serverNameAttr)
+	trace.SpanFromContext(r.Context()).SetAttributes(serverNameAttr)
 
 	body, err := s.readRequestBody(ctx, r)
 	if err != nil {
@@ -485,6 +490,25 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Record gRPC status on the relay spans because gRPC errors still travel
+	// over HTTP 200 OK (which otelhttp leaves as codes.Unset).
+	if grpcStatusStr := w.Header().Get(http.TrailerPrefix + "Grpc-Status"); grpcStatusStr != "" {
+		if code, err := strconv.Atoi(grpcStatusStr); err == nil {
+			attr := attribute.Int("rpc.grpc.status_code", code)
+			serverSpan := trace.SpanFromContext(r.Context())
+			span.SetAttributes(attr)
+			serverSpan.SetAttributes(attr)
+			if code != 0 {
+				msg := w.Header().Get(http.TrailerPrefix + "Grpc-Message")
+				if unescaped, err := url.PathUnescape(msg); err == nil {
+					msg = unescaped
+				}
+				span.SetStatus(codes.Error, msg)
+				serverSpan.SetStatus(codes.Error, msg)
+			}
+		}
+	}
+
 	slog.Info("Wrote response chunk to request", slog.String("ID", backendCtx.Id), slog.Int("Bytes", numBytes))
 }
 
@@ -578,6 +602,21 @@ func (s *Server) Start(ctx context.Context) {
 	s.StartOnListener(ctx, ln)
 }
 
+// shouldTraceRequest filters out health/metrics probes and internal relay
+// control-plane endpoints (such as idle 30s /server/request long-polls) so
+// they do not emit noisy unlinked root traces.
+func shouldTraceRequest(r *http.Request) bool {
+	if !telemetry.IgnoreHealthAndMetrics(r) {
+		return false
+	}
+	switch r.URL.Path {
+	case "/server/request", "/server/requeststream", "/server/response":
+		return false
+	default:
+		return true
+	}
+}
+
 func (s *Server) Handler() http.Handler {
 	h := http.NewServeMux()
 	h.HandleFunc("/healthz", s.health)
@@ -589,7 +628,7 @@ func (s *Server) Handler() http.Handler {
 
 	opts := []otelhttp.Option{
 		otelhttp.WithPropagators(telemetry.RelayPropagator),
-		otelhttp.WithFilter(telemetry.IgnoreHealthAndMetrics),
+		otelhttp.WithFilter(shouldTraceRequest),
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			return r.URL.Path
 		}),

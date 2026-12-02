@@ -33,6 +33,8 @@ import (
 	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
 
 	hijacktest "github.com/getlantern/httptest"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -967,5 +969,182 @@ func TestH2CPerStreamTracing(t *testing.T) {
 		if !seenTrace[tid] {
 			t.Errorf("missing server span for trace ID %s (recorded spans: %d)", tid, len(spans))
 		}
+	}
+}
+
+func TestShouldTraceRequest(t *testing.T) {
+	tests := []struct {
+		path string
+		want bool
+	}{
+		{"/healthz", false},
+		{"/readyz", false},
+		{"/metrics", false},
+		{"/server/request", false},
+		{"/server/requeststream", false},
+		{"/server/response", false},
+		{"/client/robot/api/v1/pods", true},
+		{"/pkg.Service/Method", true},
+	}
+	for _, tc := range tests {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		if got := shouldTraceRequest(req); got != tc.want {
+			t.Errorf("shouldTraceRequest(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestGRPCErrorSetsSpanStatus(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSyncer(exporter),
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+	)
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	s := NewServer(Config{TracerProvider: tp})
+	s.b.req["robot"] = &backendState{reqChan: make(chan *pb.HttpRequest), lastActivity: time.Now()}
+
+	req := httptest.NewRequest(http.MethodPost, "/pkg.Svc/Fail", strings.NewReader("payload"))
+	req.Header.Set("X-Server-Name", "robot")
+	req.Header.Set("Content-Type", "application/grpc")
+	rec := httptest.NewRecorder()
+
+	var wg sync.WaitGroup
+	wg.Go(func() { s.Handler().ServeHTTP(rec, req) })
+
+	relayReq, err := s.b.GetRequest(t.Context(), "robot", "/")
+	if err != nil {
+		t.Fatalf("GetRequest() failed: %v", err)
+	}
+	_ = s.b.SendResponse(&pb.HttpResponse{
+		Id:         relayReq.Id,
+		StatusCode: proto.Int32(http.StatusOK),
+		Header: []*pb.HttpHeader{
+			{Name: proto.String("Content-Type"), Value: proto.String("application/grpc")},
+			{Name: proto.String("Grpc-Status"), Value: proto.String("12")},
+			{Name: proto.String("Grpc-Message"), Value: proto.String("method%20unimplemented")},
+		},
+		Eof: proto.Bool(true),
+	})
+	wg.Wait()
+
+	if err := tp.ForceFlush(t.Context()); err != nil {
+		t.Fatalf("ForceFlush() failed: %v", err)
+	}
+
+	wantSpans := map[string]bool{
+		"/pkg.Svc/Fail": false,
+		"Received user client request /pkg.Svc/Fail": false,
+	}
+	for _, sp := range exporter.GetSpans() {
+		if _, tracked := wantSpans[sp.Name]; !tracked {
+			continue
+		}
+		wantSpans[sp.Name] = true
+		if sp.Status.Code != codes.Error || sp.Status.Description != "method unimplemented" {
+			t.Errorf("span %q status = (%v, %q), want (Error, %q)", sp.Name, sp.Status.Code, sp.Status.Description, "method unimplemented")
+		}
+		var gotCode int64 = -1
+		for _, a := range sp.Attributes {
+			if a.Key == attribute.Key("rpc.grpc.status_code") {
+				gotCode = a.Value.AsInt64()
+			}
+		}
+		if gotCode != 12 {
+			t.Errorf("span %q rpc.grpc.status_code = %d, want 12", sp.Name, gotCode)
+		}
+	}
+	for name, seen := range wantSpans {
+		if !seen {
+			t.Errorf("expected span %q to be recorded", name)
+		}
+	}
+}
+
+func TestServerNameSpanAttribute(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		headerName string
+		headerVal  string
+		wantServer string
+	}{
+		{
+			name:       "http client path",
+			path:       "/client/robot-http/api/v1/nodes",
+			wantServer: "robot-http",
+		},
+		{
+			name:       "grpc X-Server-Name header",
+			path:       "/pkg.Svc/Method",
+			headerName: "X-Server-Name",
+			headerVal:  "robot-grpc",
+			wantServer: "robot-grpc",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			exporter := tracetest.NewInMemoryExporter()
+			tp := sdktrace.NewTracerProvider(
+				sdktrace.WithSyncer(exporter),
+				sdktrace.WithSampler(sdktrace.AlwaysSample()),
+			)
+			t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+			s := NewServer(Config{TracerProvider: tp})
+			s.b.req[tc.wantServer] = &backendState{reqChan: make(chan *pb.HttpRequest), lastActivity: time.Now()}
+
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader("payload"))
+			if tc.headerName != "" {
+				req.Header.Set(tc.headerName, tc.headerVal)
+			}
+			rec := httptest.NewRecorder()
+
+			var wg sync.WaitGroup
+			wg.Go(func() { s.Handler().ServeHTTP(rec, req) })
+
+			relayReq, err := s.b.GetRequest(t.Context(), tc.wantServer, "/")
+			if err != nil {
+				t.Fatalf("GetRequest() failed: %v", err)
+			}
+			_ = s.b.SendResponse(&pb.HttpResponse{
+				Id:         relayReq.Id,
+				StatusCode: proto.Int32(http.StatusOK),
+				Body:       []byte("ok"),
+				Eof:        proto.Bool(true),
+			})
+			wg.Wait()
+
+			if err := tp.ForceFlush(t.Context()); err != nil {
+				t.Fatalf("ForceFlush() failed: %v", err)
+			}
+
+			wantSpans := map[string]bool{
+				tc.path: false,
+				"Received user client request " + tc.path: false,
+			}
+			for _, sp := range exporter.GetSpans() {
+				if _, tracked := wantSpans[sp.Name]; !tracked {
+					continue
+				}
+				wantSpans[sp.Name] = true
+				var gotServer string
+				for _, a := range sp.Attributes {
+					if a.Key == attribute.Key("relay.server_name") {
+						gotServer = a.Value.AsString()
+					}
+				}
+				if gotServer != tc.wantServer {
+					t.Errorf("span %q relay.server_name = %q, want %q", sp.Name, gotServer, tc.wantServer)
+				}
+			}
+			for name, seen := range wantSpans {
+				if !seen {
+					t.Errorf("expected span %q to be recorded", name)
+				}
+			}
+		})
 	}
 }
