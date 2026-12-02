@@ -16,6 +16,9 @@
 {{- $centralEnabled := include "victoriametrics-cloudmetrics.centralEnabled" . -}}
 {{- $centralPort := include "victoriametrics-cloudmetrics.centralPort" . -}}
 {{- $centralPathPrefix := include "victoriametrics-cloudmetrics.centralPathPrefix" . -}}
+{{- $routerEnabled := include "victoriametrics-cloudmetrics.routerEnabled" . -}}
+{{- $routerPort := include "victoriametrics-cloudmetrics.routerPort" . -}}
+{{- $routerPathPrefix := include "victoriametrics-cloudmetrics.routerPathPrefix" . -}}
 {{- if .Values.vmalert -}}
   {{- if .Values.vmalert.spec -}}
     {{- $vmalertPort = .Values.vmalert.spec.port | default 8080 -}}
@@ -72,6 +75,16 @@ spec:
             name: vmagent-vmc
             port:
               number: {{ $vmagentPort }}
+      {{- if $routerEnabled }}
+      # Cloud routing vmagent status / sharding UI
+      - path: {{ $routerPathPrefix }}
+        pathType: Prefix
+        backend:
+          service:
+            name: vmagent-router
+            port:
+              number: {{ $routerPort }}
+      {{- end }}
       {{- if $centralEnabled }}
       # Central aggregation vmagent status / stream aggregation UI
       - path: {{ $centralPathPrefix }}

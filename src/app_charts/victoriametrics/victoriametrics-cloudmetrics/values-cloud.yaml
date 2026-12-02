@@ -26,6 +26,10 @@ vmcluster:
       replicaCount: 2
       nodeSelector: {}
       tolerations: []
+      extraArgs:
+        # Deduplicate replicated samples written by HA central aggregator pairs
+        # (and vmstorage replicationFactor=2).
+        dedup.minScrapeInterval: "1ms"
       resources:
         requests:
           cpu: "1000m"
@@ -56,6 +60,9 @@ vmcluster:
       port: 8481
       nodeSelector: {}
       tolerations: []
+      extraArgs:
+        # Deduplicate replicated samples at query time (matches vmstorage).
+        dedup.minScrapeInterval: "1ms"
       resources:
         requests:
           cpu: "500m"
@@ -70,6 +77,8 @@ vmagent:
     externalLabels: {}
     nodeSelector: {}
     tolerations: []
+    hpa: {}
+    podDisruptionBudget: {}
     serviceScrapeSelector: {}
     serviceScrapeNamespaceSelector: {}
     podScrapeSelector: {}
@@ -101,36 +110,148 @@ vmalert:
     tolerations: []
 
 # Where vmagent-vmc remote-writes scraped cloud metrics. Empty (default) means
-# vmagent-central when it is enabled, otherwise vminsert-vmc. To bypass
-# vmagent-central, set it to the vminsert-vmc write URL:
+# vmagent-router when enabled, else vmagent-central when enabled, otherwise
+# vminsert-vmc. To bypass central routing/aggregation, set it to vminsert-vmc:
 #   http://vminsert-vmc.<namespace>.svc.cluster.local:8480/insert/0/prometheus/api/v1/write
 victoriametrics_cloudmetrics_remote_write_url: ""
 
-# Central aggregation vmagent (vmagent-central). Receives all writes (robot
-# vmagents, vmagent-vmc, in-cluster Prometheus), applies stream aggregation and
-# writes to vminsert-vmc and to every externalRemoteWrites entry.
+# Stateless cloud routing vmagent tier (vmagent-router). Receives all writes
+# (robot vmagents via /victoriametrics-robotmetrics-write, vmagent-vmc, and
+# in-cluster Prometheus) and deterministically shards series across the central
+# aggregator pods (vmagent-central-a-<i> & vmagent-central-b-<i>), following
+# https://docs.victoriametrics.com/victoriametrics/stream-aggregation/#scaling-aggregation-horizontally
 # In-cluster write URL:
-#   http://vmagent-central.<namespace>.svc.cluster.local:8429/victoriametrics/cloud/vmagent-central/api/v1/write
-# It always runs exactly one replica: stream aggregation needs every sample of a
-# series on the same instance, so do not scale it horizontally.
-vmagentCentral:
-  # When false, vmagent-central is not deployed; vmagent-vmc and the robot write
-  # route send to vminsert-vmc directly.
+#   http://vmagent-router.<namespace>.svc.cluster.local:8429/victoriametrics/cloud/vmagent-router/api/v1/write
+vmagentRouter:
+  # When true (default), deploys the stateless vmagent-router tier in front of
+  # sharded vmagent-central aggregators. When false, reverts to a single
+  # non-sharded vmagent-central replica (requires vmagentCentral.haReplicas: 1,
+  # shards: 1).
   enabled: true
   port: 8429
   # image.tag defaults to the vmagent-vmc version.
   image: {}
+  # Labels used to deterministically shard time series across aggregator shards
+  # (maps to -remoteWrite.shardByURL.labels when haReplicas=1, or hashmod
+  # sourceLabels for disjoint HA pairs when haReplicas=2 and shards>1).
+  # Every label listed here MUST be retained (not dropped by `by`/`without`) by
+  # all streamAggrConfig rules on vmagent-central so all samples belonging to
+  # the same post-aggregation group land on the same shard.
+  # Mutually exclusive with shardByIgnoreLabels.
+  shardByLabels:
+    - __name__
+    - job
+    - namespace
+    - robot
+    - backend
+  # Alternative to shardByLabels for haReplicas=1: maps to
+  # -remoteWrite.shardByURL.ignoreLabels (must be a superset of all `without`
+  # labels across streamAggrConfig rules). Mutually exclusive with shardByLabels.
+  shardByIgnoreLabels: []
+  # Force VictoriaMetrics native zstd remote-write protocol between
+  # vmagent-router and vmagent-central pods.
+  forceVMProto: true
+  # Relabeling applied on vmagent-router BEFORE sharding (for example,
+  # normalizing ephemeral label suffixes while preserving worker identity for
+  # downstream counter delta tracking).
+  inlineRelabelConfig: []
+  nodeSelector: {}
+  tolerations: []
+  extraArgs:
+    # Ephemeral per-pod buffer on stateless router pods (bounded to keep worst-
+    # case node ephemeral storage small across aggregator shard destinations).
+    remoteWrite.maxDiskUsagePerURL: "200MB"
+  resources:
+    requests:
+      cpu: "200m"
+      memory: "512Mi"
+    limits:
+      cpu: "1000m"
+      memory: "2Gi"
+  # Fast zero-downtime rollout when vmagentCentral.shards is updated declaratively,
+  # minimizing the transient split-ring window during aggregator resizing.
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: "100%"
+  # Used only when autoscaling.enabled is false.
+  replicaCount: 2
+  # Stateless horizontal pod autoscaling for Deployment/vmagent-router.
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleUp:
+        stabilizationWindowSeconds: 0
+      scaleDown:
+        stabilizationWindowSeconds: 300
+  podDisruptionBudget:
+    minAvailable: 1
+
+# Central stream-aggregation vmagent tier.
+# With vmagentRouter.enabled=true (default), deploys headless StatefulSet(s):
+#   vmagent-central-a-<i> (and vmagent-central-b-<i> when haReplicas=2)
+# so vmagent-router sends deterministically to individual pods without a
+# round-robin load balancer in between.
+# Because stream aggregation holds per-window state in memory and vmagent
+# -remoteWrite.url destinations are static, scale central aggregators vertically
+# via VPA (vmagentCentral.vpa) and scale horizontally declaratively via `shards`.
+# With vmagentRouter.enabled=false, deploys a single VMAgent/central replica.
+vmagentCentral:
+  # When false, neither vmagent-router nor vmagent-central is deployed;
+  # vmagent-vmc and the robot write route send to vminsert-vmc directly.
+  enabled: true
+  port: 8429
+  # image.tag defaults to the vmagent-vmc version.
+  image: {}
+  # HA replicas per shard (1 or 2). With haReplicas=2 (default), every shard
+  # runs as a disjoint active-active pair (vmagent-central-a-<i> and
+  # vmagent-central-b-<i>), eliminating SPOFs, allowing zero-downtime VPA
+  # resizing under PDB, and enabling both VictoriaMetrics
+  # (-dedup.minScrapeInterval) and Mimir HA tracker per-shard deduplication.
+  # With haReplicas=1 and shards>1, vmagent-router uses native consistent-hash
+  # sharding (-remoteWrite.shardByURL + -remoteWrite.shardByURL.{labels,ignoreLabels}).
+  haReplicas: 2
+  # Declarative horizontal shard count. Total aggregator pods = shards x haReplicas.
+  # Increase this in values to scale stream aggregation horizontally; Helm updates
+  # the StatefulSet replica count and vmagent-router's per-pod remoteWrite URLs
+  # together without any custom controller.
+  shards: 1
+  # Optional VerticalPodAutoscaler (autoscaling.k8s.io/v1) targeting the central
+  # aggregator StatefulSet(s). Scales CPU & memory of the `vmagent` container
+  # vertically with zero hash-ring churn and zero router restarts (sidecars are
+  # explicitly set to mode: "Off"). Disabled by default in the generic chart so
+  # clusters without the VPA CRD can still install; enable on GKE clusters.
+  vpa:
+    enabled: false
+    updateMode: "Auto"
+    controlledResources:
+      - cpu
+      - memory
+    controlledValues: "RequestsAndLimits"
+    minAllowed:
+      cpu: "200m"
+      memory: "512Mi"
+    maxAllowed:
+      cpu: "4000m"
+      memory: "16Gi"
   # Labels set on every series vmagent-central forwards (-remoteWrite.label),
   # overriding the value the writer sent, if any.
   externalLabels: {}
   nodeSelector: {}
   tolerations: []
+  extraEnvs: []
   extraArgs:
     # Disk budget of each per-destination queue. The persistent volume below must
     # hold maxDiskUsagePerURL x (1 + len(externalRemoteWrites)).
     remoteWrite.maxDiskUsagePerURL: "5GB"
   # Persistent remote-write queue, so buffered data survives pod restarts.
   statefulMode: true
+  # Give vmagent time to flush stream aggregation windows and drain queues on shutdown.
+  terminationGracePeriodSeconds: 60
+  # Optional StatefulSet PVC retention policy passthrough (e.g. {whenScaled: Delete, whenDeleted: Retain}).
+  persistentVolumeClaimRetentionPolicy: {}
   statefulStorage:
     volumeClaimTemplate:
       spec:
@@ -144,8 +265,9 @@ vmagentCentral:
   # every destination (including vminsert-vmc).
   inlineRelabelConfig: []
   # Global stream aggregation, applied before writing to every destination
-  # (including vminsert-vmc). keepInput defaults to true unless set explicitly
-  # or dropInput is true.
+  # (including vminsert-vmc). Defaults keepInput=true (unless set explicitly or
+  # dropInput=true) and ignoreOldSamples=true (unless set explicitly) to protect
+  # against IPC reconnection-storm WAL replay spikes.
   streamAggrConfig: {}
   resources:
     requests:
@@ -154,6 +276,8 @@ vmagentCentral:
     limits:
       cpu: "1000m"
       memory: "2Gi"
+  podDisruptionBudget:
+    maxUnavailable: 1
   initContainers: []
   containers: []
   volumes: []
@@ -182,4 +306,3 @@ authProxy:
   - x-forwarded-host
   - apikey-token
   - x-server-name
-

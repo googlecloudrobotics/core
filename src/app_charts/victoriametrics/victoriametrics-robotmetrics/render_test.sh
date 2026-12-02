@@ -69,12 +69,31 @@ assert_contains() {
   fi
 }
 
-# 1. Default robot render + inlineRelabelConfig + remoteWrite.
+assert_not_contains() {
+  local file="$1"
+  local pattern="$2"
+  local desc="$3"
+  if grep -qF -- "${pattern}" "${file}"; then
+    fail "${desc}: unexpected '${pattern}'"
+  fi
+}
+
+# 1. Default robot render + inlineRelabelConfig + remoteWrite + native VMAgent HPA.
 cat > "${TMPDIR_TEST}/robot-ok.yaml" <<'EOF'
 robot:
   name: robot-alpha
 vmagent:
   spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+      metrics:
+        - type: Resource
+          resource:
+            name: cpu
+            target:
+              type: Utilization
+              averageUtilization: 75
     remoteWrite:
       - url: https://www.endpoints.test-proj.cloud.goog/victoriametrics-robotmetrics-write/api/v1/write
     inlineRelabelConfig:
@@ -86,33 +105,56 @@ out="$(render_ok robot-ok "${TMPDIR_TEST}/robot-ok.yaml")"
 assert_contains "${out}" "robot: robot-alpha" "robot externalLabels"
 assert_contains "${out}" "cluster: robot-alpha" "cluster externalLabels"
 assert_contains "${out}" "regex: debug_.*" "inlineRelabelConfig"
+assert_contains "${out}" "averageUtilization: 75" "native VMAgent HPA"
+assert_contains "${out}" "shardCount: 1" "robot vmagent initializes shardCount for HPA /scale subresource"
+assert_contains "${out}" "cpu: 100m" "robot vmagent default CPU request for HPA"
 assert_contains "${out}" "https://www.endpoints.test-proj.cloud.goog/victoriametrics-robotmetrics-write/api/v1/write" "remoteWrite"
 echo "PASS: robot-ok"
 
-# 2. Negative guardrails: replicaCount 0 and 2, shardCount, streamAggr variants.
+# 2. Explicit static shardCount + replicaCount on stateless robot scraper.
+cat > "${TMPDIR_TEST}/robot-sharded.yaml" <<'EOF'
+robot:
+  name: robot-beta
+vmagent:
+  spec:
+    shardCount: 2
+    replicaCount: 1
+    remoteWrite:
+      - url: https://www.endpoints.test-proj.cloud.goog/victoriametrics-robotmetrics-write/api/v1/write
+EOF
+out="$(render_ok robot-sharded "${TMPDIR_TEST}/robot-sharded.yaml")"
+assert_contains "${out}" "shardCount: 2" "explicit shardCount"
+assert_contains "${out}" "replicaCount: 1" "explicit replicaCount"
+assert_not_contains "${out}" "hpa:" "no hpa when unset"
+echo "PASS: robot-sharded"
+
+# 3. Negative guardrails: invalid counts, HPA+shardCount conflict, streamAggr variants.
 cat > "${TMPDIR_TEST}/bad-replicas-0.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:
   spec:
     replicaCount: 0
 EOF
-render_fail bad-replicas-0 "${TMPDIR_TEST}/bad-replicas-0.yaml" "unset vmagent.spec.replicaCount"
+render_fail bad-replicas-0 "${TMPDIR_TEST}/bad-replicas-0.yaml" "replicaCount must be >= 1"
 
-cat > "${TMPDIR_TEST}/bad-replicas-2.yaml" <<'EOF'
+cat > "${TMPDIR_TEST}/bad-shards-0.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:
   spec:
-    replicaCount: 2
+    shardCount: 0
 EOF
-render_fail bad-replicas-2 "${TMPDIR_TEST}/bad-replicas-2.yaml" "unset vmagent.spec.replicaCount"
+render_fail bad-shards-0 "${TMPDIR_TEST}/bad-shards-0.yaml" "shardCount must be >= 1"
 
-cat > "${TMPDIR_TEST}/bad-shards.yaml" <<'EOF'
+cat > "${TMPDIR_TEST}/bad-hpa-and-shards.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:
   spec:
     shardCount: 2
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
 EOF
-render_fail bad-shards "${TMPDIR_TEST}/bad-shards.yaml" "vmagent.spec.shardCount is not supported"
+render_fail bad-hpa-and-shards "${TMPDIR_TEST}/bad-hpa-and-shards.yaml" "do not set both vmagent.spec.hpa and vmagent.spec.shardCount"
 
 cat > "${TMPDIR_TEST}/bad-stream-spec.yaml" <<'EOF'
 robot: {name: r1}
