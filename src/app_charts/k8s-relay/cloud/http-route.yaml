@@ -52,6 +52,83 @@ spec:
     backendRefs:
     - name: kubernetes-relay-server
       port: 80
+  {{- if .Values.enableRelayScalingCompat }}
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /apis/core.kubernetes-relay/server/response
+      headers:
+        - type: RegularExpression
+          name: X-Server-Name
+          value: '.+'
+    filters:
+    - type: URLRewrite
+      urlRewrite:
+        path:
+          type: ReplacePrefixMatch
+          replacePrefixMatch: /server/response
+    backendRefs:
+    - name: kubernetes-relay-server
+      port: 80
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /apis/core.kubernetes-relay/server/requeststream
+      headers:
+        - type: RegularExpression
+          name: X-Server-Name
+          value: '.+'
+    filters:
+    - type: URLRewrite
+      urlRewrite:
+        path:
+          type: ReplacePrefixMatch
+          replacePrefixMatch: /server/requeststream
+    backendRefs:
+    - name: kubernetes-relay-server
+      port: 80
+  {{- end }}
+{{- if .Values.enableRelayScalingCompat }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: kubernetes-relay-server-compat
+spec:
+  hostnames:
+  - {{ .Values.domain }}
+  parentRefs:
+  - name: crc-gateway
+    namespace: default
+    sectionName: https
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /apis/core.kubernetes-relay/server/response
+    filters:
+    - type: URLRewrite
+      urlRewrite:
+        path:
+          type: ReplacePrefixMatch
+          replacePrefixMatch: /server/response
+    backendRefs:
+    - name: kubernetes-relay-server
+      port: 80
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /apis/core.kubernetes-relay/server/requeststream
+    filters:
+    - type: URLRewrite
+      urlRewrite:
+        path:
+          type: ReplacePrefixMatch
+          replacePrefixMatch: /server/requeststream
+    backendRefs:
+    - name: kubernetes-relay-server
+      port: 80
+{{- end }}
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: SecurityPolicy
@@ -84,6 +161,11 @@ spec:
   - group: gateway.networking.k8s.io
     kind: HTTPRoute
     name: kubernetes-relay-server
+  {{- if .Values.enableRelayScalingCompat }}
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: kubernetes-relay-server-compat
+  {{- end }}
   extAuth:
     contextExtensions:
     - name: robot
@@ -137,6 +219,27 @@ spec:
       type: Headers
       headers:
         - name: X-Server-Name
+{{- if .Values.enableRelayScalingCompat }}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: kubernetes-relay-server-compat-extension-policy
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: kubernetes-relay-server-compat
+  mergeType: StrategicMerge
+  wasm:
+    - name: relay-compat
+      rootID: relay-compat
+      failOpen: false
+      code:
+        type: Image
+        image:
+          url: {{ .Values.registry }}{{ .Values.images.relay_compat_plugin }}
+{{- end }}
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: BackendTrafficPolicy
@@ -148,6 +251,11 @@ spec:
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
       name: kubernetes-relay-server
+    {{- if .Values.enableRelayScalingCompat }}
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: kubernetes-relay-server-compat
+    {{- end }}
   loadBalancer:
     type: ConsistentHash
     consistentHash:

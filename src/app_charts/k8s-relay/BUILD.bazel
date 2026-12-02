@@ -4,7 +4,10 @@ load("//bazel:app_chart.bzl", "app_chart")
 app_chart(
     name = "k8s-relay-cloud",
     extra_values = ["values-cloud.yaml"],
-    images = {"http-relay-server": "//src/go/cmd/http-relay-server:http-relay-server-image"},
+    images = {
+        "http-relay-server": "//src/go/cmd/http-relay-server:http-relay-server-image",
+        "relay-compat-plugin": "//src/go/cmd/relay-compat-plugin:relay-compat-plugin-image",
+    },
 )
 
 app_chart(

@@ -1,8 +1,8 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/proxy-wasm/proxy-wasm-go-sdk/proxywasm"
@@ -12,13 +12,9 @@ import (
 	http_relay "github.com/googlecloudrobotics/core/src/proto/http-relay"
 )
 
-type config struct {
-	MaxBodySize int `json:"maxBodySize"`
-}
-
 type httpContext struct {
 	types.DefaultHttpContext
-	maxBodySize int
+	serverSet bool
 }
 
 func sendError(status uint32, msg string) types.Action {
@@ -33,7 +29,30 @@ func sendError(status uint32, msg string) types.Action {
 	return types.ActionPause
 }
 
+func extractServer(id string) (string, bool) {
+	server, _, ok := strings.Cut(id, ":")
+	return server, ok && server != ""
+}
+
 func (ctx *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) types.Action {
+	if path, err := proxywasm.GetHttpRequestHeader(":path"); err == nil {
+		if u, err := url.Parse(path); err == nil {
+			if id := u.Query().Get("id"); id != "" {
+				server, ok := extractServer(id)
+				if !ok {
+					proxywasm.LogErrorf("fail to extract server from id query")
+					return sendError(http.StatusBadRequest, "invalid id query parameter")
+				}
+				if err := proxywasm.ReplaceHttpRequestHeader("x-server-name", server); err != nil {
+					proxywasm.LogErrorf("failed to set x-server-name header: %v", err)
+					return sendError(http.StatusInternalServerError, "failed to set request header")
+				}
+				ctx.serverSet = true
+				return types.ActionContinue
+			}
+		}
+	}
+
 	if endOfStream {
 		return sendError(http.StatusBadRequest, "missing request body")
 	}
@@ -41,17 +60,17 @@ func (ctx *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) t
 }
 
 func (ctx *httpContext) OnHttpRequestBody(bodySize int, endOfStream bool) types.Action {
+	if ctx.serverSet {
+		return types.ActionContinue
+	}
 	if !endOfStream {
 		return types.ActionPause
 	}
 	if bodySize == 0 {
 		return sendError(http.StatusBadRequest, "empty request body")
 	}
-	if bodySize > ctx.maxBodySize {
-		return sendError(http.StatusBadRequest, "body size exceed maximum allowed")
-	}
 
-	rawBody, err := proxywasm.GetHttpRequestBody(0, ctx.maxBodySize)
+	rawBody, err := proxywasm.GetHttpRequestBody(0, bodySize)
 	if err != nil {
 		proxywasm.LogErrorf("error reading body: %v", err)
 		return sendError(500, "failed to read request body")
@@ -62,8 +81,8 @@ func (ctx *httpContext) OnHttpRequestBody(bodySize int, endOfStream bool) types.
 		return sendError(400, "invalid request body")
 	}
 
-	server, _, ok := strings.Cut(resp.GetId(), ":")
-	if !ok || server == "" {
+	server, ok := extractServer(resp.GetId())
+	if !ok {
 		proxywasm.LogErrorf("fail to extract server from id")
 		return sendError(http.StatusBadRequest, "invalid request body")
 	}
@@ -76,32 +95,10 @@ func (ctx *httpContext) OnHttpRequestBody(bodySize int, endOfStream bool) types.
 	return types.ActionContinue
 }
 
-type pluginContext struct {
-	types.DefaultPluginContext
-	config config
-}
-
-func (ctx *pluginContext) OnPluginStart(pluginConfigurationSize int) types.OnPluginStartStatus {
-	rawConfig, err := proxywasm.GetPluginConfiguration()
-	if err != nil {
-		proxywasm.LogCriticalf("error reading plugin configuration: %v", err)
-		return types.OnPluginStartStatusFailed
-	}
-	if err := json.Unmarshal(rawConfig, &ctx.config); err != nil {
-		proxywasm.LogCriticalf("error unmarshaling plugin configuration: %v", err)
-		return types.OnPluginStartStatusFailed
-	}
-	return types.OnPluginStartStatusOK
-}
-
-func (ctx *pluginContext) NewHttpContext(contextID uint32) types.HttpContext {
-	return &httpContext{maxBodySize: ctx.config.MaxBodySize}
-}
-
 func main() {}
 
 func init() {
-	proxywasm.SetPluginContext(func(contextId uint32) types.PluginContext {
-		return &pluginContext{}
+	proxywasm.SetHttpContext(func(contextID uint32) types.HttpContext {
+		return &httpContext{}
 	})
 }

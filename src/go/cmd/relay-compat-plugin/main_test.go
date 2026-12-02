@@ -11,19 +11,13 @@ import (
 	http_relay "github.com/googlecloudrobotics/core/src/proto/http-relay"
 )
 
-func newTestHost(t *testing.T, pluginConfig []byte) (proxytest.HostEmulator, func()) {
+func startTestHost(t *testing.T) (proxytest.HostEmulator, func()) {
 	t.Helper()
 	opt := proxytest.NewEmulatorOption().
-		WithPluginContext(func(contextID uint32) types.PluginContext {
-			return &pluginContext{}
-		}).
-		WithPluginConfiguration(pluginConfig)
-	return proxytest.NewHostEmulator(opt)
-}
-
-func startTestHost(t *testing.T, pluginConfig string) (proxytest.HostEmulator, func()) {
-	t.Helper()
-	host, reset := newTestHost(t, []byte(pluginConfig))
+		WithHttpContext(func(contextID uint32) types.HttpContext {
+			return &httpContext{}
+		})
+	host, reset := proxytest.NewHostEmulator(opt)
 	if status := host.StartPlugin(); status != types.OnPluginStartStatusOK {
 		reset()
 		t.Fatalf("StartPlugin() = %v, want %v", status, types.OnPluginStartStatusOK)
@@ -50,43 +44,107 @@ func getHeaderValues(headers [][2]string, key string) []string {
 	return vals
 }
 
-func TestOnPluginStart(t *testing.T) {
+func TestInjectServerHeaderFromQuery(t *testing.T) {
 	tests := []struct {
-		name   string
-		config []byte
-		want   types.OnPluginStartStatus
+		name        string
+		path        string
+		endOfStream bool
+		wantServer  string
 	}{
 		{
-			name:   "valid config",
-			config: []byte(`{"maxBodySize": 1024}`),
-			want:   types.OnPluginStartStatusOK,
+			name:        "encoded colon without body",
+			path:        "/apis/core.kubernetes-relay/server/requeststream?id=relay-server-1%3Areq-42",
+			endOfStream: true,
+			wantServer:  "relay-server-1",
 		},
 		{
-			name:   "invalid json",
-			config: []byte(`{invalid`),
-			want:   types.OnPluginStartStatusFailed,
-		},
-		{
-			name:   "empty config",
-			config: nil,
-			want:   types.OnPluginStartStatusFailed,
+			name:        "plain colon with body",
+			path:        "/apis/core.kubernetes-relay/server/response?id=relay-server-2:req-99",
+			endOfStream: false,
+			wantServer:  "relay-server-2",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			host, reset := newTestHost(t, tc.config)
+			host, reset := startTestHost(t)
 			defer reset()
 
-			if got := host.StartPlugin(); got != tc.want {
-				t.Errorf("StartPlugin() = %v, want %v", got, tc.want)
+			id := host.InitializeHttpContext()
+			defer host.CompleteHttpContext(id)
+
+			action := host.CallOnRequestHeaders(id, [][2]string{
+				{":method", "POST"},
+				{":path", tc.path},
+			}, tc.endOfStream)
+			if action != types.ActionContinue {
+				t.Fatalf("OnHttpRequestHeaders() = %v, want %v", action, types.ActionContinue)
+			}
+
+			if !tc.endOfStream {
+				// Body should be passed through without parsing when server was extracted from query.
+				action = host.CallOnRequestBody(id, []byte("not-a-proto"), true)
+				if action != types.ActionContinue {
+					t.Fatalf("OnHttpRequestBody() = %v, want %v", action, types.ActionContinue)
+				}
+			}
+
+			if resp := host.GetSentLocalResponse(id); resp != nil {
+				t.Fatalf("unexpected local response: status=%d body=%q", resp.StatusCode, string(resp.Data))
+			}
+
+			got := getHeaderValues(host.GetCurrentRequestHeaders(id), "x-server-name")
+			if len(got) != 1 || got[0] != tc.wantServer {
+				t.Errorf("x-server-name header = %v, want [%s]", got, tc.wantServer)
 			}
 		})
 	}
 }
 
-func TestInjectServerHeader(t *testing.T) {
-	host, reset := startTestHost(t, `{"maxBodySize": 1024}`)
+func TestInvalidQueryId(t *testing.T) {
+	tests := []struct {
+		name string
+		path string
+	}{
+		{
+			name: "id without colon",
+			path: "/apis/core.kubernetes-relay/server/requeststream?id=no-colon",
+		},
+		{
+			name: "id with empty server",
+			path: "/apis/core.kubernetes-relay/server/requeststream?id=%3Areq-1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			host, reset := startTestHost(t)
+			defer reset()
+
+			id := host.InitializeHttpContext()
+			defer host.CompleteHttpContext(id)
+
+			action := host.CallOnRequestHeaders(id, [][2]string{
+				{":method", "POST"},
+				{":path", tc.path},
+			}, true)
+			if action != types.ActionPause {
+				t.Fatalf("OnHttpRequestHeaders() = %v, want %v", action, types.ActionPause)
+			}
+
+			resp := host.GetSentLocalResponse(id)
+			if resp == nil {
+				t.Fatal("expected local response, got nil")
+			}
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Errorf("status = %d, want %d (body=%q)", resp.StatusCode, http.StatusBadRequest, string(resp.Data))
+			}
+		})
+	}
+}
+
+func TestInjectServerHeaderFromBody(t *testing.T) {
+	host, reset := startTestHost(t)
 	defer reset()
 
 	id := host.InitializeHttpContext()
@@ -94,6 +152,7 @@ func TestInjectServerHeader(t *testing.T) {
 
 	action := host.CallOnRequestHeaders(id, [][2]string{
 		{":method", "POST"},
+		{":path", "/apis/core.kubernetes-relay/server/response"},
 		{"x-server-name", "spoofed-server"},
 	}, false)
 	if action != types.ActionPause {
@@ -117,7 +176,7 @@ func TestInjectServerHeader(t *testing.T) {
 }
 
 func TestInjectServerHeaderChunkedBody(t *testing.T) {
-	host, reset := startTestHost(t, `{"maxBodySize": 1024}`)
+	host, reset := startTestHost(t)
 	defer reset()
 
 	id := host.InitializeHttpContext()
@@ -148,7 +207,7 @@ func TestInjectServerHeaderChunkedBody(t *testing.T) {
 }
 
 func TestMissingBodyInHeaders(t *testing.T) {
-	host, reset := startTestHost(t, `{"maxBodySize": 1024}`)
+	host, reset := startTestHost(t)
 	defer reset()
 
 	id := host.InitializeHttpContext()
@@ -170,52 +229,40 @@ func TestMissingBodyInHeaders(t *testing.T) {
 
 func TestRequestBodyErrors(t *testing.T) {
 	tests := []struct {
-		name        string
-		maxBodySize string
-		body        []byte
-		wantStatus  uint32
+		name       string
+		body       []byte
+		wantStatus uint32
 	}{
 		{
-			name:        "empty body",
-			maxBodySize: `{"maxBodySize": 1024}`,
-			body:        nil,
-			wantStatus:  http.StatusBadRequest,
+			name:       "empty body",
+			body:       nil,
+			wantStatus: http.StatusBadRequest,
 		},
 		{
-			name:        "body exceeds maxBodySize",
-			maxBodySize: `{"maxBodySize": 4}`,
-			body:        marshalResponse(t, &http_relay.HttpResponse{Id: proto.String("server:req-1")}),
-			wantStatus:  http.StatusBadRequest,
+			name:       "invalid protobuf",
+			body:       []byte{0xff, 0xff, 0xff},
+			wantStatus: http.StatusBadRequest,
 		},
 		{
-			name:        "invalid protobuf",
-			maxBodySize: `{"maxBodySize": 1024}`,
-			body:        []byte{0xff, 0xff, 0xff},
-			wantStatus:  http.StatusBadRequest,
+			name:       "missing id field",
+			body:       marshalResponse(t, &http_relay.HttpResponse{StatusCode: proto.Int32(200)}),
+			wantStatus: http.StatusBadRequest,
 		},
 		{
-			name:        "missing id field",
-			maxBodySize: `{"maxBodySize": 1024}`,
-			body:        marshalResponse(t, &http_relay.HttpResponse{StatusCode: proto.Int32(200)}),
-			wantStatus:  http.StatusBadRequest,
+			name:       "id without colon",
+			body:       marshalResponse(t, &http_relay.HttpResponse{Id: proto.String("no-colon")}),
+			wantStatus: http.StatusBadRequest,
 		},
 		{
-			name:        "id without colon",
-			maxBodySize: `{"maxBodySize": 1024}`,
-			body:        marshalResponse(t, &http_relay.HttpResponse{Id: proto.String("no-colon")}),
-			wantStatus:  http.StatusBadRequest,
-		},
-		{
-			name:        "id with empty server",
-			maxBodySize: `{"maxBodySize": 1024}`,
-			body:        marshalResponse(t, &http_relay.HttpResponse{Id: proto.String(":req-1")}),
-			wantStatus:  http.StatusBadRequest,
+			name:       "id with empty server",
+			body:       marshalResponse(t, &http_relay.HttpResponse{Id: proto.String(":req-1")}),
+			wantStatus: http.StatusBadRequest,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			host, reset := startTestHost(t, tc.maxBodySize)
+			host, reset := startTestHost(t)
 			defer reset()
 
 			id := host.InitializeHttpContext()
