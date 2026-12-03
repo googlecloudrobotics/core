@@ -80,8 +80,8 @@ func TestLocalProxy(t *testing.T) {
 					if req.Method != "GET" || req.URL.Path != "/server/request" {
 						t.Errorf("Relay Req 1: expected GET /server/request, got %s %s", req.Method, req.URL.Path)
 					}
-					if req.URL.Query().Has("server") {
-						t.Errorf("Relay Req 1: unexpected server query parameter %q", req.URL.RawQuery)
+					if got := req.URL.Query().Get("server"); got != "foo" {
+						t.Errorf("Relay Req 1: expected query server=foo, got %q", req.URL.RawQuery)
 					}
 					if got := req.Header.Get("X-Server-Name"); got != "foo" {
 						t.Errorf("Relay Req 1: expected header X-Server-Name=foo, got %q", got)
