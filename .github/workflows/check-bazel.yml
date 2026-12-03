@@ -50,8 +50,13 @@ jobs:
           echo >&2 "This means it can't run the presubmit, which requires access to GCR."
           echo >&2 "If you are a project member, please push your branch to github.com/googlecloudrobotics/core instead."
           exit 1
-      - name: Run .github/ci/race_test.sh
-        run: ./.github/ci/race_test.sh
+      - name: Run Go tests with race detector
+        run: |
+          bazelisk --bazelrc=.github/ci/.bazelrc test \
+            --config=race \
+            --test_arg=-test.shuffle=on \
+            --test_output=errors \
+            //src/go/...
       - name: Get bazel server logs
         if: success() || failure()
         run: cat ~/.cache/bazel/_bazel_*/*/java.log || true
