@@ -20,9 +20,6 @@
 {{- $centralEnabled := include "victoriametrics-cloudmetrics.centralEnabled" . -}}
 {{- $centralPort := include "victoriametrics-cloudmetrics.centralPort" . -}}
 {{- $centralPathPrefix := include "victoriametrics-cloudmetrics.centralPathPrefix" . -}}
-{{- $routerEnabled := include "victoriametrics-cloudmetrics.routerEnabled" . -}}
-{{- $routerPort := include "victoriametrics-cloudmetrics.routerPort" . -}}
-{{- $routerPathPrefix := include "victoriametrics-cloudmetrics.routerPathPrefix" . -}}
 {{- if .Values.vmalert }}
   {{- if .Values.vmalert.spec }}
     {{- if .Values.vmalert.spec.port }}
@@ -66,15 +63,6 @@ spec:
     backendRefs:
     - name: vmselect-vmc
       port: {{ $vmselectPort }}
-  {{- if $routerEnabled }}
-  - matches:
-    - path:
-        type: PathPrefix
-        value: {{ $routerPathPrefix }}
-    backendRefs:
-    - name: vmagent-router
-      port: {{ $routerPort }}
-  {{- end }}
   {{- if $centralEnabled }}
   - matches:
     - path:

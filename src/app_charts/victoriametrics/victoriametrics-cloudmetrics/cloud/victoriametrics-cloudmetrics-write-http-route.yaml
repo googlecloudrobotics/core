@@ -1,10 +1,10 @@
 {{- $targetService := include "victoriametrics-cloudmetrics.writeTargetService" . -}}
 {{- $targetPort := include "victoriametrics-cloudmetrics.writeTargetPort" . -}}
 {{- $targetPathPrefix := include "victoriametrics-cloudmetrics.writeTargetPathPrefix" . -}}
-# Robot vmagent (vmagent-vmr) remote-write path. Forwards to vmagent-router when
-# enabled, else to vmagent-central, or to vminsert-vmc when vmagentCentral.enabled
-# is false. The public path is kept for compatibility with existing robot
-# configurations (zero fleet-config coupling).
+# Robot vmagent (vmagent-vmr) remote-write path. Forwards to vmagent-central
+# (stateless fan-out to vminsert-vmc and externalRemoteWrites), or directly to
+# vminsert-vmc when vmagentCentral.enabled is false. The public path is kept
+# for compatibility with existing robot configurations (zero fleet-config coupling).
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:

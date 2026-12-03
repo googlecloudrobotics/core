@@ -2,21 +2,18 @@
 
 ## Overview
 
-VictoriaMetrics in this repository collects both edge robot telemetry and internal cloud infrastructure telemetry into a single per-project backend using VictoriaMetrics' recommended two-layer `vmagent` sharding topology for horizontal stream aggregation (`https://docs.victoriametrics.com/victoriametrics/stream-aggregation/#scaling-aggregation-horizontally`):
+VictoriaMetrics in this repository collects both edge robot telemetry and internal cloud infrastructure telemetry into a single per-project backend using a **single-tier scrape-time aggregation + stateless central fan-out** topology powered entirely by native VictoriaMetrics Operator autoscaling primitives:
 
-1. **Stateless, autoscalable scrapers**:
-   * **`victoriametrics-robotmetrics`** (edge, per robot): deploys `vmagent-vmr`, which scrapes local robot targets and pushes zstd-compressed payloads over TLS to the project's single stable cloud write endpoint (`/victoriametrics-robotmetrics-write`). Supports horizontal autoscaling via native `VMAgent` `spec.hpa` (`spec.shardCount`) with zero stream aggregation state on the IPC.
-   * **`vmagent-vmc`** (cloud, in `victoriametrics-cloudmetrics`): scrapes cloud services, `kube-state-metrics`, node exporters, and the Kubernetes control plane, autoscaling via native `VMAgent` `spec.hpa` (`spec.shardCount`).
-2. **Stateless, HPA-autoscaled cloud router (`vmagent-router`)**:
-   * Receives all writes (robot vmagents, `vmagent-vmc`, and legacy in-cluster Prometheus) behind one stable endpoint so resizing the aggregator fleet never requires reconfiguring robots.
-   * Rendered directly as a `VMAgent` (no custom controller deployment). Deterministically shards time series to per-pod headless StatefulSet DNS — never via a round-robin load balancer:
-     * With `haReplicas: 1` and `shards > 1`: uses VictoriaMetrics' native consistent-hashing flags (`-remoteWrite.shardByURL=true` + `-remoteWrite.shardByURL.labels` or `-remoteWrite.shardByURL.ignoreLabels`).
-     * With `haReplicas: 2` and `shards == 1`: uses native fan-out replication to `vmagent-central-a-0` and `vmagent-central-b-0`.
-     * With `haReplicas: 2` and `shards > 1`: routes shard `i` via `hashmod` to disjoint HA pairs (`vmagent-central-a-<i>` and `vmagent-central-b-<i>`) so both `vmcluster` (`-dedup.minScrapeInterval=1ms`) and Grafana Mimir's `ha_tracker` deduplicate cleanly.
-3. **Stateful central aggregator fleet (`vmagent-central-a` & `vmagent-central-b`)**:
-   * Runs in `statefulMode: true` with per-pod headless Services (`vmagent-central-{a,b}-headless`) and persistent remote-write queues.
-   * Scales **vertically** via optional `VerticalPodAutoscaler` (`vmagentCentral.vpa`, resizing only the `vmagent` container with zero hash-ring churn and zero downtime under `PodDisruptionBudget` when `haReplicas: 2`), and scales **horizontally** declaratively via `vmagentCentral.shards`.
-   * Applies stream aggregation with `ignoreOldSamples: true` by default (preventing IPC reconnection-storm WAL replay phantom spikes) and fans out to the single `vmcluster` (`vminsert-vmc`, deduplicated via `-dedup.minScrapeInterval=1ms`) and any `externalRemoteWrites` (such as central Grafana Mimir with per-shard HA tracker deduplication).
+1. **Autoscalable scrapers with `-promscrape.cluster.shardByLabels`**:
+   * **`victoriametrics-robotmetrics`** (edge, per robot): deploys `vmagent-vmr`, which scrapes local robot targets and pushes zstd-compressed payloads over TLS to the project's single stable cloud write endpoint (`/victoriametrics-robotmetrics-write`). Scales horizontally via native `VMAgent` `spec.hpa` (`spec.shardCount`), using `-promscrape.cluster.shardByLabels` (available since VictoriaMetrics `v1.146.0`) whenever local stream aggregation is enabled so all pods of each scraped service hash to the same shard.
+   * **`vmagent-vmc`** (cloud, in `victoriametrics-cloudmetrics`): scrapes cloud services, `kube-state-metrics`, node exporters, and the Kubernetes control plane. Scales horizontally via native `VMAgent` `spec.hpa` (`spec.shardCount`) and runs scrape-time relabeling (`inlineRelabelConfig`) and stream aggregation (`streamAggrConfig`, with `-promscrape.cluster.shardByLabels` keeping all pods of each aggregated service on one shard and `ignoreFirstIntervals: 1` suppressing partial cold-start windows during shard resizes).
+2. **Stateless, horizontally autoscaled central fan-out (`vmagent-central`)**:
+   * Runs in `ingestOnlyMode: true`, `statefulMode: false`, with **no stream aggregation state**.
+   * Receives all writes (robot vmagents via `/victoriametrics-robotmetrics-write`, `vmagent-vmc`, and legacy in-cluster Prometheus) behind one stable `Service/vmagent-central`.
+   * Scales horizontally via native `VMAgent` `spec.hpa` (`2..10` shards by default) + native `spec.podDisruptionBudget`, stamps `project_id` (`-remoteWrite.label`), and fans out to local `vminsert-vmc` (zstd VMProto) and every `externalRemoteWrites` destination (e.g., central Grafana Mimir over IAP via `prometheus-iap-auth` + Workload Identity).
+3. **Single `vmcluster` & `vmalert`**:
+   * `vminsert-vmc` and `vmselect-vmc` scale horizontally via native `VMCluster` `hpa` + `podDisruptionBudget`.
+   * `vmstorage-vmc` (`dedup.minScrapeInterval: 1ms` for `replicationFactor: 2`) and `vmalert-vmc` scale vertically via native `vpa` + `podDisruptionBudget` (backed by `operator.vpa_support: true` on the cloud `victoriametrics-operator`).
 
 ---
 
@@ -25,42 +22,41 @@ VictoriaMetrics in this repository collects both edge robot telemetry and intern
 ```mermaid
 flowchart TD
     subgraph Edge[Edge - per robot: victoriametrics-robotmetrics]
-        RA["vmagent-vmr (stateless, VMAgent HPA -> shardCount)"] -->|Scrapes| RT[Robot local services]
+        RA["vmagent-vmr (VMAgent HPA 1..4 -> shardCount, shardByLabels)"] -->|Scrapes| RT[Robot local services]
     end
 
     subgraph CloudMetrics[Cloud - per project: victoriametrics-cloudmetrics]
         ING[Write HTTPRoute /victoriametrics-robotmetrics-write - token-vendor auth]
-        CA["vmagent-vmc (cloud scraper, VMAgent HPA -> shardCount)"]
-        RTR["vmagent-router (stateless Deployment, HPA 2..10)"]
-        CENA["vmagent-central-a-0..S-1 (StatefulSet + headless DNS, VPA)"]
-        CENB["vmagent-central-b-0..S-1 (StatefulSet + headless DNS, VPA)"]
-        VMI[vminsert-vmc]
-        VMS["vmstorage-vmc (dedup.minScrapeInterval=1ms)"]
-        VMQ["vmselect-vmc (dedup.minScrapeInterval=1ms)"]
-        VMA[vmalert-vmc]
+        CA["vmagent-vmc (cloud scraper, VMAgent HPA 1..4 -> shardCount + shardByLabels + streamAggr)"]
+        CEN["vmagent-central (stateless fan-out, VMAgent HPA 2..10 + PDB)"]
+        VMI["vminsert-vmc (native VMCluster HPA)"]
+        VMS["vmstorage-vmc (dedup=1ms, native VMCluster VPA)"]
+        VMQ["vmselect-vmc (dedup=1ms, native VMCluster HPA)"]
+        VMA["vmalert-vmc (native VMAlert VPA)"]
 
-        ING --> RTR
-        CA -->|zstd remoteWrite| RTR
-        RTR -->|"deterministic shard i -> headless pod DNS (zstd VMProto)"| CENA
-        RTR -->|"deterministic shard i -> headless pod DNS (zstd VMProto)"| CENB
-        CENA -->|remoteWrite| VMI
-        CENB -->|remoteWrite| VMI
+        ING --> CEN
+        CA -->|zstd VMProto remoteWrite| CEN
+        CEN -->|zstd VMProto remoteWrite| VMI
         VMI --> VMS
         VMQ --> VMS
         VMA --> VMQ
     end
 
-    PROM[In-cluster Prometheus - legacy relay] -.->|remoteWrite| RTR
+    PROM[In-cluster Prometheus - legacy relay] -.->|remoteWrite| CEN
     RA -->|TLS zstd remoteWrite| ING
-    CENA -.->|"externalRemoteWrites (e.g. Mimir, per-shard HA labels)"| EXT["External remote-write (e.g. Grafana Mimir)"]
-    CENB -.->|"externalRemoteWrites (e.g. Mimir, per-shard HA labels)"| EXT
+    CEN -.->|"externalRemoteWrites (e.g. Grafana Mimir over IAP)"| EXT["External remote-write (e.g. Grafana Mimir)"]
 ```
 
-## Extra Objects & Autoscaling
+## Native Operator Autoscaling & Extra Objects
 
-Both charts support native `VMAgent` `spec.hpa` / `spec.shardCount` for scraper autoscaling, built-in HPA for stateless `vmagent-router`, optional VPA + declarative `shards` for stateful `vmagent-central`, and injecting arbitrary Kubernetes manifests via `extraObjects` in `AppRollout`.
+Every VictoriaMetrics component uses native VictoriaMetrics Operator autoscaling fields (zero custom controllers or standalone HPA/VPA/PDB wrappers):
+* `VMAgent` `spec.hpa` (`/scale` -> `spec.shardCount`) & `spec.podDisruptionBudget` for `vmagent-vmr`, `vmagent-vmc`, and stateless fan-out `vmagent-central`.
+* `VMCluster` native `spec.{vminsert,vmselect}.hpa`, `spec.vmstorage.vpa`, and `podDisruptionBudget` (with cloud `victoriametrics-operator` enabling `operator.vpa_support: true`).
+* `VMAlert` native `spec.vpa` and `spec.podDisruptionBudget`.
+* Arbitrary extra manifests can also be injected via `extraObjects` in `AppRollout`.
 
 ## Documentation
 
+* [Operator README](victoriametrics-operator/README.md)
 * [Robot Metrics README](victoriametrics-robotmetrics/README.md)
 * [Cloud Metrics README](victoriametrics-cloudmetrics/README.md)

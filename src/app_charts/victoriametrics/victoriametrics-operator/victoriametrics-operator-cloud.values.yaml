@@ -9,6 +9,11 @@ victoria-metrics-operator:
   # Watch all namespaces so the operator can see CRs cluster-wide and create
   # ClusterRole permissions for VMAgent instances at runtime.
   watchNamespaces: []
+  operator:
+    # Enable native CRD spec.vpa reconciliation (grants VPA RBAC + sets
+    # VM_VPA_API_ENABLED=true). Cloud GKE clusters enable vertical_pod_autoscaling
+    # in Terraform; robot clusters leave this disabled because VPA CRDs may be absent.
+    vpa_support: true
   crds:
     cleanup:
       enabled: false

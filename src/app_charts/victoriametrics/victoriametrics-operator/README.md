@@ -28,6 +28,11 @@ benefits:
 3. The `cloudmetrics` and `robotmetrics` charts only contain custom resources,
    so they can be deployed, updated, or deleted independently without restarting
    the operator.
+4. The cloud operator enables `operator.vpa_support: true` (granting VPA RBAC
+   and setting `VM_VPA_API_ENABLED=true`) so cloud CRs (`VMCluster`, `VMAlert`)
+   can use native operator `spec.vpa` alongside native `spec.hpa` and
+   `spec.podDisruptionBudget`. The robot operator keeps `vpa_support: false`
+   because edge robot clusters do not install GKE VPA CRDs.
 
 ## Rollout Requirements (`insrc`)
 
