@@ -45,6 +45,12 @@ build:remote_cache --config=linux_x86_64
 # Don't run integration tests and tests that need docker by default
 test --test_tag_filters="-external,-requires-docker"
 
+# Run Go builds/tests with the race detector enabled (requires cgo / LLVM toolchain).
+# --build_tests_only avoids building and compressing race-instrumented OCI images
+# and non-test binaries when running `bazel test --config=race //...`.
+build:race --@io_bazel_rules_go//go/config:race
+test:race --build_tests_only
+
 # Workspace status command for stamping
 build --workspace_status_command=scripts/workspace-status.sh
 
