@@ -548,6 +548,10 @@ func (s *Server) serverRequestStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Missing id query parameter", http.StatusBadRequest)
 		return
 	}
+	if r.URL.Query().Get("server") == "" {
+		backendName := strings.SplitN(id, ":", 2)[0]
+		brokerRequestsMissingServerParam.WithLabelValues("server_requeststream", backendName).Inc()
+	}
 	data, ok := s.b.GetRequestStream(id)
 	if !ok {
 		// Using the 410 Gone error tells the relay client that this request
@@ -576,6 +580,10 @@ func (s *Server) serverResponse(w http.ResponseWriter, r *http.Request) {
 	if err := proto.Unmarshal(body, br); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	if r.URL.Query().Get("server") == "" {
+		backendName := strings.SplitN(br.GetId(), ":", 2)[0]
+		brokerRequestsMissingServerParam.WithLabelValues("server_response", backendName).Inc()
 	}
 
 	// Send the response to the actual user-client using our broker.
