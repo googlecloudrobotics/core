@@ -17,10 +17,12 @@ package telemetry
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"go.opentelemetry.io/contrib/detectors/gcp"
 	b3prop "go.opentelemetry.io/contrib/propagators/b3"
@@ -32,6 +34,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.41.0"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/oauth"
 )
@@ -41,19 +44,131 @@ const gcpProjectKey = attribute.Key("gcp.project_id")
 
 var (
 	// HTTPPropagator is a composite propagator for HTTP services supporting
-	// traceparent (OTel) and B3 (OpenCensus HTTP).
+	// W3C traceparent (OTel) and B3 (OpenCensus HTTP). TraceContext is listed
+	// last so traceparent takes precedence over legacy B3 headers on Extract.
 	HTTPPropagator = propagation.NewCompositeTextMapPropagator(
-		propagation.TraceContext{},
 		b3prop.New(b3prop.WithInjectEncoding(b3prop.B3MultipleHeader)),
+		propagation.TraceContext{},
 	)
 
-	// GRPCPropagator is a composite propagator for gRPC services supporting
-	// traceparent (OTel) and grpc-trace-bin (OpenCensus gRPC).
+	// GRPCPropagator is a composite propagator for gRPC services using
+	// otelgrpc (operating on decoded metadata.MD) supporting W3C traceparent
+	// (OTel) and grpc-trace-bin (OpenCensus gRPC). TraceContext is listed last
+	// so traceparent takes precedence over grpc-trace-bin on Extract.
 	GRPCPropagator = propagation.NewCompositeTextMapPropagator(
-		propagation.TraceContext{},
 		ocprop.Binary{},
+		propagation.TraceContext{},
 	)
+
+	// RelayPropagator is a propagator for HTTP/2 proxies (such as http-relay)
+	// that forward both plain HTTP and raw gRPC-over-HTTP/2 traffic using
+	// net/http headers directly below gRPC framing.
+	//
+	// On Extract, it supports B3, base64-encoded wire grpc-trace-bin, and W3C
+	// traceparent, giving highest priority to traceparent, then grpc-trace-bin,
+	// then B3.
+	//
+	// On Inject, it is a no-op when ctx has no valid SpanContext (avoiding
+	// stray X-B3-Sampled: 0 headers when tracing is disabled). Otherwise it
+	// injects W3C traceparent and multi-header B3 (clearing stale single-header
+	// b3 / X-B3-ParentSpanId), and injects base64-encoded grpc-trace-bin only
+	// when the request is gRPC or already carries grpc-trace-bin.
+	RelayPropagator propagation.TextMapPropagator = relayPropagator{
+		b3:           b3prop.New(b3prop.WithInjectEncoding(b3prop.B3MultipleHeader)),
+		grpcBin:      ocprop.Binary{},
+		traceContext: propagation.TraceContext{},
+	}
 )
+
+// IsGRPCContentType reports whether contentType identifies a gRPC-over-HTTP/2
+// request per the gRPC protocol specification ("application/grpc", optionally
+// followed by "+<subtype>" or ";<params>").
+func IsGRPCContentType(contentType string) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if ct == "application/grpc" {
+		return true
+	}
+	if strings.HasPrefix(ct, "application/grpc") {
+		next := ct[len("application/grpc")]
+		return next == '+' || next == ';'
+	}
+	return false
+}
+
+// grpcBinCarrier adapts an HTTP/2 wire TextMapCarrier so ocprop.Binary (which
+// reads/writes raw binary bytes as in grpc-go metadata.MD) transparently
+// base64-decodes on Get and base64-encodes (unpadded) on Set for "*-bin" keys,
+// matching the gRPC-over-HTTP/2 wire specification.
+type grpcBinCarrier struct {
+	propagation.TextMapCarrier
+}
+
+func (c grpcBinCarrier) Get(key string) string {
+	v := c.TextMapCarrier.Get(key)
+	if v == "" || !strings.HasSuffix(strings.ToLower(key), "-bin") {
+		return v
+	}
+	var (
+		raw []byte
+		err error
+	)
+	if len(v)%4 == 0 {
+		raw, err = base64.StdEncoding.DecodeString(v)
+	} else {
+		raw, err = base64.RawStdEncoding.DecodeString(v)
+	}
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func (c grpcBinCarrier) Set(key, val string) {
+	if strings.HasSuffix(strings.ToLower(key), "-bin") {
+		val = base64.RawStdEncoding.EncodeToString([]byte(val))
+	}
+	c.TextMapCarrier.Set(key, val)
+}
+
+type relayPropagator struct {
+	b3           propagation.TextMapPropagator
+	grpcBin      ocprop.Binary
+	traceContext propagation.TraceContext
+}
+
+func (p relayPropagator) Extract(ctx context.Context, carrier propagation.TextMapCarrier) context.Context {
+	// Last valid extraction wins: traceparent > grpc-trace-bin > B3.
+	ctx = p.b3.Extract(ctx, carrier)
+	ctx = p.grpcBin.Extract(ctx, grpcBinCarrier{carrier})
+	ctx = p.traceContext.Extract(ctx, carrier)
+	return ctx
+}
+
+func (p relayPropagator) Inject(ctx context.Context, carrier propagation.TextMapCarrier) {
+	if !trace.SpanContextFromContext(ctx).IsValid() {
+		return
+	}
+	if hc, ok := carrier.(propagation.HeaderCarrier); ok {
+		// Remove stale single-header B3 and parent span ID headers that
+		// B3MultipleHeader injection does not overwrite; otherwise B3
+		// extraction prefers the stale single "b3" header over X-B3-*.
+		http.Header(hc).Del("b3")
+		http.Header(hc).Del("X-B3-ParentSpanId")
+	}
+	p.b3.Inject(ctx, carrier)
+	if IsGRPCContentType(carrier.Get("content-type")) || carrier.Get("grpc-trace-bin") != "" {
+		p.grpcBin.Inject(ctx, grpcBinCarrier{carrier})
+	}
+	p.traceContext.Inject(ctx, carrier)
+}
+
+func (p relayPropagator) Fields() []string {
+	var fields []string
+	fields = append(fields, p.b3.Fields()...)
+	fields = append(fields, p.grpcBin.Fields()...)
+	fields = append(fields, p.traceContext.Fields()...)
+	return fields
+}
 
 // IgnoreHealthAndMetrics filters out health/readiness check and metrics scraping paths
 // so they do not pollute distributed trace backends.

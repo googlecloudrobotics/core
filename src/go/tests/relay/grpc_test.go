@@ -10,9 +10,22 @@ import (
 	"time"
 
 	"github.com/googlecloudrobotics/core/src/go/cmd/http-relay-client/client"
+	"github.com/googlecloudrobotics/core/src/go/cmd/http-relay-server/server"
+	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
 	rt "github.com/googlecloudrobotics/core/src/go/tests/relay"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	ocprop "go.opentelemetry.io/contrib/propagators/opencensus"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
+	grpccodes "google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -21,9 +34,13 @@ const (
 
 type testServer struct {
 	rt.UnimplementedTestServiceServer
+	unaryErr error
 }
 
 func (s *testServer) Unary(ctx context.Context, req *rt.StringMessage) (*rt.StringMessage, error) {
+	if s.unaryErr != nil {
+		return nil, s.unaryErr
+	}
 	return &rt.StringMessage{Value: "Echo: " + req.Value}, nil
 }
 
@@ -281,4 +298,523 @@ func TestBiDiStreamingOverRelay(t *testing.T) {
 		}
 	})
 	wg.Wait()
+}
+
+const (
+	unaryMethodPath        = "/googlecloudrobotics.http_relay.tests.relay.TestService/Unary"
+	serverStreamMethodPath = "/googlecloudrobotics.http_relay.tests.relay.TestService/ServerStream"
+)
+
+func newTestTracerProvider(t *testing.T, sampler sdktrace.Sampler) (*sdktrace.TracerProvider, *tracetest.InMemoryExporter) {
+	t.Helper()
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSyncer(exp),
+		sdktrace.WithSampler(sampler),
+	)
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	return tp, exp
+}
+
+func waitForSpan(t *testing.T, tp *sdktrace.TracerProvider, exp *tracetest.InMemoryExporter, match func(tracetest.SpanStub) bool, desc string) tracetest.SpanStub {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_ = tp.ForceFlush(t.Context())
+		for _, sp := range exp.GetSpans() {
+			if match(sp) {
+				return sp
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for span (%s); recorded: %v", desc, spanNames(exp.GetSpans()))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func spanNames(spans tracetest.SpanStubs) []string {
+	out := make([]string, 0, len(spans))
+	for _, s := range spans {
+		out = append(out, fmt.Sprintf("%s[trace=%s span=%s parent=%s]",
+			s.Name, s.SpanContext.TraceID(), s.SpanContext.SpanID(), s.Parent.SpanID()))
+	}
+	return out
+}
+
+func setupTracedGRPCRelay(
+	t *testing.T,
+	relayServerTP trace.TracerProvider,
+	relayClientTP trace.TracerProvider,
+	backendTP trace.TracerProvider,
+	backendProp propagation.TextMapPropagator,
+	srv *testServer,
+) *rt.RelayEnv {
+	t.Helper()
+
+	cfg := client.DefaultClientConfig()
+	cfg.RelayScheme = "http"
+	cfg.BackendScheme = "http"
+	cfg.DisableAuthForRemote = true
+	cfg.ForceHttp2 = true
+	cfg.NumPendingRequests = 5
+	cfg.TracerProvider = relayClientTP
+
+	srvCfg := server.Config{
+		BlockSize:      10 * 1024,
+		TracerProvider: relayServerTP,
+	}
+
+	env, lis, cleanup := rt.SetupRelayWithServerConfig(t, srvCfg, cfg)
+	t.Cleanup(cleanup)
+
+	grpcServer := grpc.NewServer(
+		grpc.StatsHandler(otelgrpc.NewServerHandler(
+			otelgrpc.WithTracerProvider(backendTP),
+			otelgrpc.WithPropagators(backendProp),
+		)),
+	)
+	rt.RegisterTestServiceServer(grpcServer, srv)
+	go grpcServer.Serve(lis)
+	t.Cleanup(grpcServer.Stop)
+
+	rt.WaitForClient(t, env.RelayPort, "server_name")
+	return env
+}
+
+// TestGRPCTracingPropagationModes verifies end-to-end 4-hop span nesting
+// across user gRPC client -> http-relay-server -> http-relay-client -> backend
+// gRPC server for W3C traceparent, OpenCensus grpc-trace-bin (base64 on the
+// HTTP/2 wire), and dual propagation.
+func TestGRPCTracingPropagationModes(t *testing.T) {
+	tests := []struct {
+		name string
+		prop propagation.TextMapPropagator
+	}{
+		{name: "W3C traceparent only", prop: propagation.TraceContext{}},
+		{name: "OpenCensus grpc-trace-bin only", prop: ocprop.Binary{}},
+		{name: "Dual GRPCPropagator", prop: telemetry.GRPCPropagator},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clientTP, clientExp := newTestTracerProvider(t, sdktrace.AlwaysSample())
+			relayServerTP, relayServerExp := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+			relayClientTP, relayClientExp := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+			backendTP, backendExp := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+
+			env := setupTracedGRPCRelay(t, relayServerTP, relayClientTP, backendTP, tc.prop, &testServer{})
+
+			conn, err := grpc.Dial(
+				fmt.Sprintf("127.0.0.1:%d", env.RelayPort),
+				grpc.WithInsecure(),
+				grpc.WithStatsHandler(otelgrpc.NewClientHandler(
+					otelgrpc.WithTracerProvider(clientTP),
+					otelgrpc.WithPropagators(tc.prop),
+				)),
+			)
+			if err != nil {
+				t.Fatalf("grpc.Dial() failed: %v", err)
+			}
+			defer conn.Close()
+
+			grpcClient := rt.NewTestServiceClient(conn)
+			ctx := metadata.AppendToOutgoingContext(t.Context(), "x-server-name", "server_name")
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+
+			if _, err := grpcClient.Unary(ctx, &rt.StringMessage{Value: "ping"}); err != nil {
+				t.Fatalf("Unary() failed: %v", err)
+			}
+
+			callerSpan := waitForSpan(t, clientTP, clientExp, func(sp tracetest.SpanStub) bool {
+				return sp.SpanKind == trace.SpanKindClient
+			}, "client gRPC span")
+			traceID := callerSpan.SpanContext.TraceID()
+
+			rsOtelSpan := waitForSpan(t, relayServerTP, relayServerExp, func(sp tracetest.SpanStub) bool {
+				return sp.Name == unaryMethodPath && sp.SpanKind == trace.SpanKindServer
+			}, "http-relay-server otelhttp span")
+			rsUserSpan := waitForSpan(t, relayServerTP, relayServerExp, func(sp tracetest.SpanStub) bool {
+				return sp.Name == "Received user client request "+unaryMethodPath
+			}, "http-relay-server userClientRequest span")
+
+			rcRecvSpan := waitForSpan(t, relayClientTP, relayClientExp, func(sp tracetest.SpanStub) bool {
+				return sp.Name == "Recv."+unaryMethodPath
+			}, "http-relay-client Recv span")
+			rcClientSpan := waitForSpan(t, relayClientTP, relayClientExp, func(sp tracetest.SpanStub) bool {
+				return sp.Name == unaryMethodPath && sp.SpanKind == trace.SpanKindClient
+			}, "http-relay-client otelhttp client span")
+
+			backendSpan := waitForSpan(t, backendTP, backendExp, func(sp tracetest.SpanStub) bool {
+				return sp.SpanKind == trace.SpanKindServer
+			}, "backend gRPC server span")
+
+			// Verify full 4-hop TraceID and ParentSpanID chain.
+			if rsOtelSpan.SpanContext.TraceID() != traceID || rsOtelSpan.Parent.SpanID() != callerSpan.SpanContext.SpanID() {
+				t.Errorf("relay-server otelhttp span (%s, parent=%s), want trace=%s parent=%s",
+					rsOtelSpan.SpanContext.TraceID(), rsOtelSpan.Parent.SpanID(), traceID, callerSpan.SpanContext.SpanID())
+			}
+			if rsUserSpan.SpanContext.TraceID() != traceID || rsUserSpan.Parent.SpanID() != rsOtelSpan.SpanContext.SpanID() {
+				t.Errorf("relay-server user span (%s, parent=%s), want trace=%s parent=%s",
+					rsUserSpan.SpanContext.TraceID(), rsUserSpan.Parent.SpanID(), traceID, rsOtelSpan.SpanContext.SpanID())
+			}
+			if rcRecvSpan.SpanContext.TraceID() != traceID || rcRecvSpan.Parent.SpanID() != rsUserSpan.SpanContext.SpanID() {
+				t.Errorf("relay-client Recv span (%s, parent=%s), want trace=%s parent=%s",
+					rcRecvSpan.SpanContext.TraceID(), rcRecvSpan.Parent.SpanID(), traceID, rsUserSpan.SpanContext.SpanID())
+			}
+			if rcClientSpan.SpanContext.TraceID() != traceID || rcClientSpan.Parent.SpanID() != rcRecvSpan.SpanContext.SpanID() {
+				t.Errorf("relay-client otelhttp span (%s, parent=%s), want trace=%s parent=%s",
+					rcClientSpan.SpanContext.TraceID(), rcClientSpan.Parent.SpanID(), traceID, rcRecvSpan.SpanContext.SpanID())
+			}
+			// Crucial for dual propagation: backend must parent under http-relay-client's
+			// client span, not the original caller's stale grpc-trace-bin SpanID.
+			if backendSpan.SpanContext.TraceID() != traceID || backendSpan.Parent.SpanID() != rcClientSpan.SpanContext.SpanID() {
+				t.Errorf("backend gRPC span (%s, parent=%s), want trace=%s parent=%s (relay-client span)",
+					backendSpan.SpanContext.TraceID(), backendSpan.Parent.SpanID(), traceID, rcClientSpan.SpanContext.SpanID())
+			}
+		})
+	}
+}
+
+// TestGRPCTracingMultiplexedConnectionIsolation verifies that multiple gRPC
+// RPCs over a single HTTP/2 connection keep independent trace IDs and sampling
+// decisions, and that neither HTTP/2 PRI * preface spans nor /server/* polling
+// spans are recorded.
+func TestGRPCTracingMultiplexedConnectionIsolation(t *testing.T) {
+	clientTP, clientExp := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+	relayServerTP, relayServerExp := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+	relayClientTP, relayClientExp := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+	backendTP, backendExp := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+
+	env := setupTracedGRPCRelay(t, relayServerTP, relayClientTP, backendTP, telemetry.GRPCPropagator, &testServer{})
+
+	conn, err := grpc.Dial(
+		fmt.Sprintf("127.0.0.1:%d", env.RelayPort),
+		grpc.WithInsecure(),
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler(
+			otelgrpc.WithTracerProvider(clientTP),
+			otelgrpc.WithPropagators(telemetry.GRPCPropagator),
+		)),
+	)
+	if err != nil {
+		t.Fatalf("grpc.Dial() failed: %v", err)
+	}
+	defer conn.Close()
+
+	grpcClient := rt.NewTestServiceClient(conn)
+
+	mustRemoteCtx := func(tidHex, sidHex string, sampled bool) context.Context {
+		t.Helper()
+		tid, err := trace.TraceIDFromHex(tidHex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid, err := trace.SpanIDFromHex(sidHex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var flags trace.TraceFlags
+		if sampled {
+			flags = trace.FlagsSampled
+		}
+		sc := trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID:    tid,
+			SpanID:     sid,
+			TraceFlags: flags,
+			Remote:     true,
+		})
+		ctx := trace.ContextWithRemoteSpanContext(t.Context(), sc)
+		return metadata.AppendToOutgoingContext(ctx, "x-server-name", "server_name")
+	}
+
+	const (
+		t1 = "11111111111111111111111111111111"
+		t2 = "22222222222222222222222222222222"
+		t3 = "33333333333333333333333333333333"
+	)
+
+	calls := []struct {
+		tid     string
+		sid     string
+		sampled bool
+	}{
+		{t1, "aaaaaaaaaaaaaaaa", true},
+		{t2, "bbbbbbbbbbbbbbbb", true},
+		{t3, "cccccccccccccccc", false},
+	}
+	for _, call := range calls {
+		ctx, cancel := context.WithTimeout(mustRemoteCtx(call.tid, call.sid, call.sampled), 10*time.Second)
+		if _, err := grpcClient.Unary(ctx, &rt.StringMessage{Value: call.tid}); err != nil {
+			cancel()
+			t.Fatalf("Unary(%s) failed: %v", call.tid, err)
+		}
+		cancel()
+	}
+
+	// Wait for both sampled traces to flush through all hops.
+	for _, tid := range []string{t1, t2} {
+		waitForSpan(t, clientTP, clientExp, func(sp tracetest.SpanStub) bool {
+			return sp.SpanContext.TraceID().String() == tid
+		}, "client span "+tid)
+		waitForSpan(t, relayServerTP, relayServerExp, func(sp tracetest.SpanStub) bool {
+			return sp.Name == unaryMethodPath && sp.SpanContext.TraceID().String() == tid
+		}, "relay-server span "+tid)
+		waitForSpan(t, relayClientTP, relayClientExp, func(sp tracetest.SpanStub) bool {
+			return sp.Name == "Recv."+unaryMethodPath && sp.SpanContext.TraceID().String() == tid
+		}, "relay-client span "+tid)
+		waitForSpan(t, backendTP, backendExp, func(sp tracetest.SpanStub) bool {
+			return sp.SpanContext.TraceID().String() == tid
+		}, "backend span "+tid)
+	}
+
+	// Verify no "*" preface span, no /server/* control spans, and no unsampled t3 spans.
+	for hop, exp := range map[string]*tracetest.InMemoryExporter{
+		"relay-server": relayServerExp,
+		"relay-client": relayClientExp,
+		"backend":      backendExp,
+	} {
+		for _, sp := range exp.GetSpans() {
+			if sp.Name == "*" || sp.Name == "/server/request" || sp.Name == "/server/response" || sp.Name == "/server/requeststream" {
+				t.Errorf("%s recorded unexpected span %q", hop, sp.Name)
+			}
+			if sp.SpanContext.TraceID().String() == t3 {
+				t.Errorf("%s unexpectedly recorded unsampled trace %s (span %q)", hop, t3, sp.Name)
+			}
+		}
+	}
+}
+
+// TestGRPCTracingRelayServerDisabledSkew verifies that when http-relay-server
+// has tracing disabled (noop TracerProvider), incoming W3C traceparent,
+// OpenCensus grpc-trace-bin, and B3 sampled headers still reach
+// http-relay-client and the backend gRPC server intact.
+func TestGRPCTracingRelayServerDisabledSkew(t *testing.T) {
+	const (
+		traceIDHex = "4bf92f3577b34da6a3ce929d0e0e4736"
+		spanIDHex  = "00f067aa0ba902b7"
+	)
+
+	tests := []struct {
+		name        string
+		backendProp propagation.TextMapPropagator
+		clientOpts  func(clientTP trace.TracerProvider) []grpc.DialOption
+		extraMD     func(t *testing.T) []string
+		wantTraceID string
+	}{
+		{
+			name:        "W3C traceparent",
+			backendProp: propagation.TraceContext{},
+			extraMD: func(t *testing.T) []string {
+				return []string{"traceparent", fmt.Sprintf("00-%s-%s-01", traceIDHex, spanIDHex)}
+			},
+			wantTraceID: traceIDHex,
+		},
+		{
+			name:        "OpenCensus grpc-trace-bin",
+			backendProp: ocprop.Binary{},
+			clientOpts: func(clientTP trace.TracerProvider) []grpc.DialOption {
+				return []grpc.DialOption{
+					grpc.WithStatsHandler(otelgrpc.NewClientHandler(
+						otelgrpc.WithTracerProvider(clientTP),
+						otelgrpc.WithPropagators(ocprop.Binary{}),
+					)),
+				}
+			},
+		},
+		{
+			name:        "B3 sampled headers",
+			backendProp: telemetry.GRPCPropagator,
+			extraMD: func(t *testing.T) []string {
+				return []string{
+					"x-b3-traceid", traceIDHex,
+					"x-b3-spanid", spanIDHex,
+					"x-b3-sampled", "1",
+				}
+			},
+			wantTraceID: traceIDHex,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clientTP, clientExp := newTestTracerProvider(t, sdktrace.AlwaysSample())
+			relayClientTP, relayClientExp := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+			backendTP, backendExp := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+
+			env := setupTracedGRPCRelay(t, noop.NewTracerProvider(), relayClientTP, backendTP, tc.backendProp, &testServer{})
+
+			dialOpts := []grpc.DialOption{grpc.WithInsecure()}
+			if tc.clientOpts != nil {
+				dialOpts = append(dialOpts, tc.clientOpts(clientTP)...)
+			}
+			conn, err := grpc.Dial(fmt.Sprintf("127.0.0.1:%d", env.RelayPort), dialOpts...)
+			if err != nil {
+				t.Fatalf("grpc.Dial() failed: %v", err)
+			}
+			defer conn.Close()
+
+			kv := []string{"x-server-name", "server_name"}
+			if tc.extraMD != nil {
+				kv = append(kv, tc.extraMD(t)...)
+			}
+			ctx, cancel := context.WithTimeout(metadata.AppendToOutgoingContext(t.Context(), kv...), 10*time.Second)
+			defer cancel()
+
+			if _, err := rt.NewTestServiceClient(conn).Unary(ctx, &rt.StringMessage{Value: "skew"}); err != nil {
+				t.Fatalf("Unary() failed: %v", err)
+			}
+
+			wantTraceID := tc.wantTraceID
+			if wantTraceID == "" {
+				callerSpan := waitForSpan(t, clientTP, clientExp, func(sp tracetest.SpanStub) bool {
+					return sp.SpanKind == trace.SpanKindClient
+				}, "client span")
+				wantTraceID = callerSpan.SpanContext.TraceID().String()
+			}
+
+			rcRecvSpan := waitForSpan(t, relayClientTP, relayClientExp, func(sp tracetest.SpanStub) bool {
+				return sp.Name == "Recv."+unaryMethodPath
+			}, "relay-client Recv span")
+			rcClientSpan := waitForSpan(t, relayClientTP, relayClientExp, func(sp tracetest.SpanStub) bool {
+				return sp.Name == unaryMethodPath && sp.SpanKind == trace.SpanKindClient
+			}, "relay-client otelhttp client span")
+			backendSpan := waitForSpan(t, backendTP, backendExp, func(sp tracetest.SpanStub) bool {
+				return sp.SpanKind == trace.SpanKindServer
+			}, "backend gRPC server span")
+
+			if rcRecvSpan.SpanContext.TraceID().String() != wantTraceID {
+				t.Errorf("relay-client Recv traceID = %s, want %s", rcRecvSpan.SpanContext.TraceID(), wantTraceID)
+			}
+			if backendSpan.SpanContext.TraceID().String() != wantTraceID || backendSpan.Parent.SpanID() != rcClientSpan.SpanContext.SpanID() {
+				t.Errorf("backend span = (trace=%s, parent=%s), want (trace=%s, parent=%s)",
+					backendSpan.SpanContext.TraceID(), backendSpan.Parent.SpanID(), wantTraceID, rcClientSpan.SpanContext.SpanID())
+			}
+		})
+	}
+}
+
+// TestGRPCTracingServerStreamingAndErrorStatus verifies trace propagation and
+// span lifecycle on server-streaming RPCs, and verifies non-zero gRPC error
+// statuses are recorded on http-relay-server spans.
+func TestGRPCTracingServerStreamingAndErrorStatus(t *testing.T) {
+	t.Run("server streaming", func(t *testing.T) {
+		clientTP, clientExp := newTestTracerProvider(t, sdktrace.AlwaysSample())
+		relayServerTP, relayServerExp := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+		relayClientTP, relayClientExp := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+		backendTP, backendExp := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+
+		env := setupTracedGRPCRelay(t, relayServerTP, relayClientTP, backendTP, telemetry.GRPCPropagator, &testServer{})
+
+		conn, err := grpc.Dial(
+			fmt.Sprintf("127.0.0.1:%d", env.RelayPort),
+			grpc.WithInsecure(),
+			grpc.WithStatsHandler(otelgrpc.NewClientHandler(
+				otelgrpc.WithTracerProvider(clientTP),
+				otelgrpc.WithPropagators(telemetry.GRPCPropagator),
+			)),
+		)
+		if err != nil {
+			t.Fatalf("grpc.Dial() failed: %v", err)
+		}
+		defer conn.Close()
+
+		ctx, cancel := context.WithTimeout(metadata.AppendToOutgoingContext(t.Context(), "x-server-name", "server_name"), 10*time.Second)
+		defer cancel()
+
+		stream, err := rt.NewTestServiceClient(conn).ServerStream(ctx, &rt.StringMessage{Value: "stream"})
+		if err != nil {
+			t.Fatalf("ServerStream() failed: %v", err)
+		}
+		for range numServerStreamedMessages {
+			if _, err := stream.Recv(); err != nil {
+				t.Fatalf("stream.Recv() failed: %v", err)
+			}
+		}
+		if _, err := stream.Recv(); err != io.EOF {
+			t.Fatalf("expected io.EOF, got %v", err)
+		}
+
+		callerSpan := waitForSpan(t, clientTP, clientExp, func(sp tracetest.SpanStub) bool {
+			return sp.SpanKind == trace.SpanKindClient
+		}, "client ServerStream span")
+		traceID := callerSpan.SpanContext.TraceID()
+
+		rcRecvSpan := waitForSpan(t, relayClientTP, relayClientExp, func(sp tracetest.SpanStub) bool {
+			return sp.Name == "Recv."+serverStreamMethodPath
+		}, "relay-client Recv span")
+		rcFwdSpan := waitForSpan(t, relayClientTP, relayClientExp, func(sp tracetest.SpanStub) bool {
+			return sp.Name == "Forwarding response to relay"
+		}, "relay-client Forwarding span")
+		rcClientSpan := waitForSpan(t, relayClientTP, relayClientExp, func(sp tracetest.SpanStub) bool {
+			return sp.Name == serverStreamMethodPath && sp.SpanKind == trace.SpanKindClient
+		}, "relay-client otelhttp client span")
+		backendSpan := waitForSpan(t, backendTP, backendExp, func(sp tracetest.SpanStub) bool {
+			return sp.SpanKind == trace.SpanKindServer
+		}, "backend ServerStream span")
+		waitForSpan(t, relayServerTP, relayServerExp, func(sp tracetest.SpanStub) bool {
+			return sp.Name == serverStreamMethodPath && sp.SpanContext.TraceID() == traceID
+		}, "relay-server ServerStream span")
+
+		if rcFwdSpan.Parent.SpanID() != rcRecvSpan.SpanContext.SpanID() {
+			t.Errorf("Forwarding span parent = %s, want Recv span %s", rcFwdSpan.Parent.SpanID(), rcRecvSpan.SpanContext.SpanID())
+		}
+		if rcClientSpan.Parent.SpanID() != rcRecvSpan.SpanContext.SpanID() {
+			t.Errorf("relay-client otelhttp span parent = %s, want Recv span %s", rcClientSpan.Parent.SpanID(), rcRecvSpan.SpanContext.SpanID())
+		}
+		if backendSpan.SpanContext.TraceID() != traceID || backendSpan.Parent.SpanID() != rcClientSpan.SpanContext.SpanID() {
+			t.Errorf("backend span = (trace=%s, parent=%s), want (trace=%s, parent=%s)",
+				backendSpan.SpanContext.TraceID(), backendSpan.Parent.SpanID(), traceID, rcClientSpan.SpanContext.SpanID())
+		}
+	})
+
+	t.Run("gRPC error status recorded on relay-server spans", func(t *testing.T) {
+		clientTP, _ := newTestTracerProvider(t, sdktrace.AlwaysSample())
+		relayServerTP, relayServerExp := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+		relayClientTP, _ := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+		backendTP, _ := newTestTracerProvider(t, sdktrace.ParentBased(sdktrace.NeverSample()))
+
+		env := setupTracedGRPCRelay(t, relayServerTP, relayClientTP, backendTP, telemetry.GRPCPropagator, &testServer{
+			unaryErr: status.Error(grpccodes.PermissionDenied, "access denied"),
+		})
+
+		conn, err := grpc.Dial(
+			fmt.Sprintf("127.0.0.1:%d", env.RelayPort),
+			grpc.WithInsecure(),
+			grpc.WithStatsHandler(otelgrpc.NewClientHandler(
+				otelgrpc.WithTracerProvider(clientTP),
+				otelgrpc.WithPropagators(telemetry.GRPCPropagator),
+			)),
+		)
+		if err != nil {
+			t.Fatalf("grpc.Dial() failed: %v", err)
+		}
+		defer conn.Close()
+
+		ctx, cancel := context.WithTimeout(metadata.AppendToOutgoingContext(t.Context(), "x-server-name", "server_name"), 10*time.Second)
+		defer cancel()
+
+		_, err = rt.NewTestServiceClient(conn).Unary(ctx, &rt.StringMessage{Value: "denied"})
+		if status.Code(err) != grpccodes.PermissionDenied {
+			t.Fatalf("Unary() error = %v, want PermissionDenied", err)
+		}
+
+		for _, spanName := range []string{unaryMethodPath, "Received user client request " + unaryMethodPath} {
+			sp := waitForSpan(t, relayServerTP, relayServerExp, func(s tracetest.SpanStub) bool {
+				return s.Name == spanName
+			}, spanName)
+			if sp.Status.Code != otelcodes.Error || sp.Status.Description != "access denied" {
+				t.Errorf("span %q status = (%v, %q), want (Error, %q)", spanName, sp.Status.Code, sp.Status.Description, "access denied")
+			}
+			var gotCode int64 = -1
+			for _, a := range sp.Attributes {
+				if a.Key == attribute.Key("rpc.grpc.status_code") {
+					gotCode = a.Value.AsInt64()
+				}
+			}
+			if gotCode != int64(grpccodes.PermissionDenied) {
+				t.Errorf("span %q rpc.grpc.status_code = %d, want %d", spanName, gotCode, grpccodes.PermissionDenied)
+			}
+		}
+	})
 }
