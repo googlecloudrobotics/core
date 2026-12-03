@@ -224,7 +224,7 @@ spec:
 
         local function extract_server(id)
           if not id then return nil end
-          return id:match("^([^:]+):")
+          return id:match("^([%w%-%._~]+):")
         end
 
         local function read_varint(s, pos)
