@@ -188,110 +188,138 @@ spec:
       kind: HTTPRoute
       name: kubernetes-relay-server-compat
   mergeType: StrategicMerge
-  wasm:
-    - name: relay-compat
-      rootID: relay-compat
-      failOpen: false
-      code:
-        type: Image
-        image:
-          url: {{ .Values.registry }}{{ .Values.images.relay_compat_plugin }}
-  # Alternative inline Lua implementation (no OCI Wasm image required):
-  # lua:
-  #   - type: Inline
-  #     inline: |
-  #       local function url_decode(s)
-  #         s = s:gsub("+", " ")
-  #         return (s:gsub("%%(%x%x)", function(h)
-  #           return string.char(tonumber(h, 16))
-  #         end))
-  #       end
-  #
-  #       local function extract_server(id)
-  #         if not id then return nil end
-  #         return id:match("^([^:]+):")
-  #       end
-  #
-  #       local function read_varint(buf, pos)
-  #         local val, mult = 0, 1
-  #         for _ = 1, 10 do
-  #           if pos > #buf then return nil, pos end
-  #           local b = buf:byte(pos)
-  #           pos = pos + 1
-  #           val = val + (b % 128) * mult
-  #           if b < 128 then return val, pos end
-  #           mult = mult * 128
-  #         end
-  #         return nil, pos
-  #       end
-  #
-  #       -- Walks top-level HttpResponse protobuf wire format for field 4 (id).
-  #       local function extract_proto_id(buf)
-  #         local pos, len = 1, #buf
-  #         while pos <= len do
-  #           local tag, next_pos = read_varint(buf, pos)
-  #           if not tag then return nil end
-  #           pos = next_pos
-  #           local wire_type = tag % 8
-  #           local field_num = math.floor(tag / 8)
-  #           if wire_type == 0 then
-  #             local v
-  #             v, pos = read_varint(buf, pos)
-  #             if not v then return nil end
-  #           elseif wire_type == 1 then
-  #             pos = pos + 8
-  #           elseif wire_type == 2 then
-  #             local n
-  #             n, pos = read_varint(buf, pos)
-  #             if not n or pos + n - 1 > len then return nil end
-  #             if field_num == 4 then
-  #               return buf:sub(pos, pos + n - 1)
-  #             end
-  #             pos = pos + n
-  #           elseif wire_type == 5 then
-  #             pos = pos + 4
-  #           else
-  #             return nil
-  #           end
-  #         end
-  #         return nil
-  #       end
-  #
-  #       function envoy_on_request(request_handle)
-  #         local path = request_handle:headers():get(":path")
-  #         if path then
-  #           local query = path:match("%?([^#]*)")
-  #           if query then
-  #             for k, v in query:gmatch("([^&=]+)=([^&]*)") do
-  #               if k == "server" and v ~= "" then
-  #                 request_handle:headers():replace("x-server-name", url_decode(v))
-  #                 return
-  #               elseif k == "id" and v ~= "" then
-  #                 local server = extract_server(url_decode(v))
-  #                 if not server then
-  #                   request_handle:respond({[":status"] = "400"}, "invalid id query parameter")
-  #                   return
-  #                 end
-  #                 request_handle:headers():replace("x-server-name", server)
-  #                 return
-  #               end
-  #             end
-  #           end
-  #         end
-  #
-  #         local body = request_handle:body()
-  #         if not body or body:length() == 0 then
-  #           request_handle:respond({[":status"] = "400"}, "missing request body")
-  #           return
-  #         end
-  #         local raw = body:getBytes(0, body:length())
-  #         local server = extract_server(extract_proto_id(raw))
-  #         if not server then
-  #           request_handle:respond({[":status"] = "400"}, "invalid request body")
-  #           return
-  #         end
-  #         request_handle:headers():replace("x-server-name", server)
-  #       end
+  # can't use wasm because it requires enabling `allow_on_headers_stop_iteration` which is not exposed in `EnvoyExtensionPolicy`.
+  lua:
+    - type: Inline
+      inline: |
+        local function send_error(request_handle, status, msg)
+          request_handle:respond(
+            {[":status"] = tostring(status), ["content-type"] = "text/plain"},
+            msg
+          )
+        end
+
+        local function url_decode(s)
+          s = s:gsub("+", " ")
+          return (s:gsub("%%(%x%x)", function(h)
+            return string.char(tonumber(h, 16))
+          end))
+        end
+
+        local function parse_query(path)
+          local q = path:match("%?([^#]*)")
+          if not q then return {} end
+          local params = {}
+          for part in q:gmatch("[^&]+") do
+            local k, v = part:match("^([^=]*)=(.*)$")
+            if k then
+              k = url_decode(k)
+              if params[k] == nil then
+                params[k] = url_decode(v)
+              end
+            end
+          end
+          return params
+        end
+
+        local function extract_server(id)
+          if not id then return nil end
+          return id:match("^([^:]+):")
+        end
+
+        local function read_varint(s, pos)
+          local val = 0
+          local mult = 1
+          local len = #s
+          for i = 0, 9 do
+            if pos > len then return nil end
+            local b = s:byte(pos)
+            pos = pos + 1
+            if i < 7 then
+              val = val + (b % 128) * mult
+              mult = mult * 128
+            elseif i == 9 and b > 1 then
+              return nil
+            end
+            if b < 128 then return val, pos end
+          end
+          return nil
+        end
+
+        -- Extracts HttpResponse.id (proto2 field 4, length-delimited string).
+        local function extract_response_id(s)
+          local pos = 1
+          local len = #s
+          local id = nil
+          while pos <= len do
+            local tag, next_pos = read_varint(s, pos)
+            if not tag or tag == 0 then return nil end
+            pos = next_pos
+            local wire_type = tag % 8
+            local field_num = math.floor(tag / 8)
+            if field_num == 0 then return nil end
+            if wire_type == 0 then
+              local _, p = read_varint(s, pos)
+              if not p then return nil end
+              pos = p
+            elseif wire_type == 1 then
+              if pos + 7 > len then return nil end
+              pos = pos + 8
+            elseif wire_type == 2 then
+              local flen, p = read_varint(s, pos)
+              if not flen or p + flen - 1 > len then return nil end
+              if field_num == 4 then
+                id = s:sub(p, p + flen - 1)
+              end
+              pos = p + flen
+            elseif wire_type == 5 then
+              if pos + 3 > len then return nil end
+              pos = pos + 4
+            else
+              return nil
+            end
+          end
+          return id
+        end
+
+        function envoy_on_request(request_handle)
+          local path = request_handle:headers():get(":path")
+          if not path then
+            request_handle:logErr("missing :path header")
+            return send_error(request_handle, 400, "missing :path header")
+          end
+
+          local q = parse_query(path)
+          if q["server"] and q["server"] ~= "" then
+            request_handle:headers():replace("X-Server-Name", q["server"])
+            return
+          end
+          if q["id"] and q["id"] ~= "" then
+            local server = extract_server(q["id"])
+            if not server then
+              request_handle:logErr("fail to extract server from id query")
+              return send_error(request_handle, 400, "invalid id query parameter")
+            end
+            request_handle:headers():replace("X-Server-Name", server)
+            return
+          end
+
+          local body = request_handle:body()
+          if not body or body:length() == 0 then
+            request_handle:logErr("missing or empty request body for path " .. path)
+            return send_error(request_handle, 400, "missing request body")
+          end
+
+          local raw = body:getBytes(0, body:length())
+          local id = extract_response_id(raw)
+          local server = extract_server(id)
+          if not server then
+            request_handle:logErr("fail to extract server from request body")
+            return send_error(request_handle, 400, "invalid request body")
+          end
+
+          request_handle:headers():replace("X-Server-Name", server)
+        end
 {{- end }}
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1

@@ -65,7 +65,6 @@ use_repo(
     "com_github_googlecloudrobotics_ilog",
     "com_github_motemen_go_loghttp",
     "com_github_prometheus_client_golang",
-    "com_github_proxy_wasm_proxy_wasm_go_sdk",
     "com_github_spf13_cobra",
     "com_github_spf13_pflag",
     "com_google_cloud_go_compute_metadata",
