@@ -558,6 +558,9 @@ func TestServerRequestResponseHandler(t *testing.T) {
 	reqRecorder := httptest.NewRecorder()
 	respRecorder := httptest.NewRecorder()
 	server := NewServer(Config{})
+	// Create the request channel before starting the handler goroutine to avoid
+	// racing with broker.GetRequest and to prevent 503 for unknown clients.
+	server.b.req["b"] = &backendState{reqChan: make(chan *pb.HttpRequest), lastActivity: time.Now()}
 	wg := sync.WaitGroup{}
 	wg.Add(1)
 	go func() {
@@ -566,11 +569,9 @@ func TestServerRequestResponseHandler(t *testing.T) {
 		wg.Done()
 	}()
 
-	// create the request channel to avoid 503 error for unknown clients.
-	server.b.req["b"] = &backendState{reqChan: make(chan *pb.HttpRequest), lastActivity: time.Now()}
 	serverRespChan, err := server.b.RelayRequest("b", backendReq)
 	if err != nil {
-		t.Errorf("Got relay request error: %v", err)
+		t.Fatalf("Got relay request error: %v", err)
 	}
 	serverResp := <-serverRespChan
 	wg.Wait()
