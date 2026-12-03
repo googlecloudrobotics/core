@@ -857,10 +857,13 @@ func (c *Client) localProxyWorker(ctx context.Context, remote, local *http.Clien
 }
 
 func (c *Client) buildRelayURL() string {
+	query := url.Values{}
+	query.Add("server", c.config.ServerName)
 	relayURL := url.URL{
-		Scheme: c.config.RelayScheme,
-		Host:   c.config.RelayAddress,
-		Path:   c.config.RelayPrefix + "/server/request",
+		Scheme:   c.config.RelayScheme,
+		Host:     c.config.RelayAddress,
+		Path:     c.config.RelayPrefix + "/server/request",
+		RawQuery: query.Encode(),
 	}
 	return relayURL.String()
 }
