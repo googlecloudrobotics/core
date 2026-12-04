@@ -712,6 +712,34 @@ func TestServerRequestMissingServer(t *testing.T) {
 	}
 }
 
+func TestServerRequestWithHeader(t *testing.T) {
+	backendReq := &pb.HttpRequest{
+		Id:     proto.String("b:1234"),
+		Method: proto.String("GET"),
+		Url:    proto.String("/my/url"),
+	}
+
+	req := httptest.NewRequest("GET", "/server/request", nil)
+	req.Header.Set("X-Server-Name", "b")
+	w := httptest.NewRecorder()
+	server := NewServer(Config{})
+	server.b.req["b"] = &backendState{reqChan: make(chan *pb.HttpRequest, 1), lastActivity: time.Now()}
+	server.b.req["b"].reqChan <- backendReq
+
+	server.serverRequest(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected status 200, got %d (body=%q)", w.Code, w.Body.String())
+	}
+	got := &pb.HttpRequest{}
+	if err := proto.Unmarshal(w.Body.Bytes(), got); err != nil {
+		t.Fatalf("Failed to unmarshal response: %v", err)
+	}
+	if got.GetId() != "b:1234" {
+		t.Errorf("got request ID %q, want %q", got.GetId(), "b:1234")
+	}
+}
+
 func TestNewServerConfig(t *testing.T) {
 	t.Run("default config", func(t *testing.T) {
 		s := NewServer(Config{})
