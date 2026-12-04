@@ -1,31 +1,13 @@
-load("@rules_helm//helm:defs.bzl", "helm_template")
 load("//bazel:app.bzl", "app")
 load("//bazel:app_chart.bzl", "app_chart")
 
-helm_template(
-    name = "grafana-operator-chart.cloud",
-    # We use the kube-prometheus-stack chart instead of the standalone grafana chart
-    # because it natively bundles all the default Kubernetes mixin dashboards (like node-exporter,
-    # kubelet, apiserver) as ConfigMaps. We disable the rest of the backend components in the values file.
-    chart = "//src/app_charts/prometheus:prometheus-operator-chart",
-    opts = [
-        "--name-template",
-        "grafana",
-        # The namespace will later be replaced with the actual one.
-        "--namespace",
-        "HELM-NAMESPACE",
-        "--kube-version",
-        "1.29.0",
-    ],
-    values = ["grafana-cloud.values.yaml"],
-)
-
 app_chart(
     name = "grafana-cloud",
+    api_version = "v2",
     # CRITICAL: Do NOT include 00-crds.yaml to prevent ownership collisions with Prometheus
     extra_values = ["values-cloud.yaml"],
-    files = [
-        ":grafana-operator-chart.cloud",
+    deps = [
+        "//src/app_charts/prometheus:prometheus-operator-chart",
     ],
 )
 

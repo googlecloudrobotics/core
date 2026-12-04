@@ -6,3 +6,8 @@ robots: []
 region: example-gcp-region
 # Token Vendor feature flags
 use_tv_k8s_verbose: false
+
+# global values so that subcharts can access them
+global:
+  domain: "example.com"
+  project: "my-gcp-project"
