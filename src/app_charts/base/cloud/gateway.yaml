@@ -66,6 +66,39 @@ spec:
     drainTimeout: 90s
     minDrainDuration: 35s
   telemetry:
+    accessLog:
+      # Keep Envoy Gateway's default JSON access log fields except downstream_remote_address
+      # and x-forwarded-for so client IP addresses are not persisted in access logs.
+      settings:
+      - format:
+          type: JSON
+          json:
+            start_time: "%START_TIME%"
+            method: "%REQ(:METHOD)%"
+            x-envoy-origin-path: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
+            protocol: "%PROTOCOL%"
+            response_code: "%RESPONSE_CODE%"
+            response_flags: "%RESPONSE_FLAGS%"
+            response_code_details: "%RESPONSE_CODE_DETAILS%"
+            connection_termination_details: "%CONNECTION_TERMINATION_DETAILS%"
+            upstream_transport_failure_reason: "%UPSTREAM_TRANSPORT_FAILURE_REASON%"
+            bytes_received: "%BYTES_RECEIVED%"
+            bytes_sent: "%BYTES_SENT%"
+            duration: "%DURATION%"
+            x-envoy-upstream-service-time: "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
+            user-agent: "%REQ(USER-AGENT)%"
+            x-request-id: "%REQ(X-REQUEST-ID)%"
+            ":authority": "%REQ(:AUTHORITY)%"
+            upstream_host: "%UPSTREAM_HOST%"
+            upstream_cluster: "%UPSTREAM_CLUSTER%"
+            upstream_local_address: "%UPSTREAM_LOCAL_ADDRESS%"
+            downstream_local_address: "%DOWNSTREAM_LOCAL_ADDRESS%"
+            requested_server_name: "%REQUESTED_SERVER_NAME%"
+            route_name: "%ROUTE_NAME%"
+        sinks:
+        - type: File
+          file:
+            path: /dev/stdout
     metrics:
       # Keep Envoy Gateway's default prefix (the vendored envoy-clusters dashboard
       # parses "<kind>/<namespace>/<name>/rule/<number>") and append the rule's
