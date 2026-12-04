@@ -1,3 +1,0 @@
-{{- $data := .Files.Get "files/victoriametrics-operator-chart.cloud.yaml" -}}
-{{- $data = $data | replace "HELM-NAMESPACE" .Release.Namespace -}}
-{{ $data }}
