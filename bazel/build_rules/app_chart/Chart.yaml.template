@@ -1,4 +1,4 @@
-apiVersion: v1
+apiVersion: ${api_version}
 name: ${name}
 version: ${version}
 # Linter expects an icon.

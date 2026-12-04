@@ -6,10 +6,17 @@ load("//bazel/build_rules/app_chart:push_all.bzl", "push_all")
 def _impl(ctx):
     chart_yaml = ctx.outputs.chart_yaml
 
+    # Charts with subcharts require apiVersion: v2 so Helm recognizes the
+    # `dependencies` list that rules_helm injects into Chart.yaml. Charts
+    # without subcharts stay on apiVersion: v1 for legacy Helm v2 robots.
     ctx.actions.expand_template(
         template = ctx.file._chart_yaml_template,
         output = chart_yaml,
-        substitutions = {"${name}": ctx.attr.chart_name, "${version}": "0.0.1"},
+        substitutions = {
+            "${api_version}": ctx.attr.api_version,
+            "${name}": ctx.attr.chart_name,
+            "${version}": "0.0.1",
+        },
     )
 
     values_yaml = ctx.outputs.values_yaml
@@ -86,10 +93,9 @@ _app_chart_backend = rule(
         #     default = [],
         #     doc = "Custom resource definitions to include in the chart.",
         # ),
-        "deps": attr.label_list(
-            allow_empty = True,
-            default = [],
-            doc = "Subcharts to be included",
+        "api_version": attr.string(
+            default = "v1",
+            doc = "Helm Chart.yaml apiVersion (v1 or v2).",
         ),
         "_chart_yaml_template": attr.label(
             default = Label("//bazel/build_rules/app_chart:Chart.yaml.template"),
@@ -126,6 +132,7 @@ _stage_subdir = rule(
 
 def app_chart(
         name,
+        api_version = "v1",
         values = None,
         extra_values = None,
         extra_templates = None,
@@ -144,15 +151,22 @@ def app_chart(
     Args:
       name: string. Must be in the format {app}-{chart}, where chart is
         robot, cloud, or cloud-per-robot.
+      api_version: string. Helm Chart.yaml apiVersion ("v1" or "v2"). Defaults to "v1"
+        for compatibility with legacy Helm v2 robots. Must be "v2" when `deps` is non-empty.
       values: file. Override the default values.yaml file.
       extra_values: list of files. Extra values files to append to values.yaml.
         Use this if you only want to add additional values without changing the defaults.
       extra_templates: list of files. Extra files for the chart's templates/ directory.
       files: list of files. Extra non-template files for the chart's files/ directory.
       images: dict. Images referenced by the chart.
-      deps: Subcharts included in the chart.
+      deps: Subcharts included in the chart. If non-empty, `api_version` must be set to "v2".
       visibility: Visibility.
     """
+
+    if api_version not in ("v1", "v2"):
+        fail("app_chart {}: api_version must be \"v1\" or \"v2\", got {!r}".format(name, api_version))
+    if deps and api_version != "v2":
+        fail("app_chart {}: `deps` requires `api_version = \"v2\"`".format(name))
 
     _, chart = name.rsplit("-", 1)
     if name.endswith("cloud-per-robot"):
@@ -172,6 +186,7 @@ def app_chart(
 
     _app_chart_backend(
         name = name + ".inputs",
+        api_version = api_version,
         chart_name = name,
         values = values,
         extra_values = extra_values,

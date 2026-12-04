@@ -3,19 +3,6 @@ load("//bazel:app.bzl", "app")
 load("//bazel:app_chart.bzl", "app_chart")
 
 helm_template(
-    name = "victoriametrics-operator-chart.cloud",
-    chart = "//src/app_charts/victoriametrics:victoriametrics-chart",
-    opts = [
-        "--name-template",
-        "vm-operator",
-        # The namespace will later be replaced with the actual one.
-        "--namespace",
-        "HELM-NAMESPACE",
-    ],
-    values = ["victoriametrics-operator-cloud.values.yaml"],
-)
-
-helm_template(
     name = "victoriametrics-operator-chart.robot",
     chart = "//src/app_charts/victoriametrics:victoriametrics-chart",
     opts = [
@@ -30,13 +17,15 @@ helm_template(
 
 app_chart(
     name = "victoriametrics-operator-cloud",
+    api_version = "v2",
     extra_templates = [
         "//third_party/victoria-metrics-k8s-stack:00-crds.yaml",
     ],
-    files = [
-        ":victoriametrics-operator-chart.cloud",
-    ],
+    extra_values = ["values-cloud.yaml"],
     images = {},
+    deps = [
+        "//src/app_charts/victoriametrics:victoriametrics-chart",
+    ],
 )
 
 app_chart(
