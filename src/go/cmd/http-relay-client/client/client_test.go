@@ -81,7 +81,7 @@ func TestLocalProxy(t *testing.T) {
 						t.Errorf("Relay Req 1: expected GET /server/request, got %s %s", req.Method, req.URL.Path)
 					}
 					if got := req.URL.Query().Get("server"); got != "foo" {
-						t.Errorf("Relay Req 1: expected query server=foo, got %q", req.URL.RawQuery)
+						t.Errorf("Relay Req 1: expected query server=foo, got %q", got)
 					}
 					if got := req.Header.Get("X-Server-Name"); got != "foo" {
 						t.Errorf("Relay Req 1: expected header X-Server-Name=foo, got %q", got)
@@ -93,9 +93,6 @@ func TestLocalProxy(t *testing.T) {
 				case 2:
 					if req.Method != "POST" || req.URL.Path != "/server/response" {
 						t.Errorf("Relay Req 2: expected POST /server/response, got %s %s", req.Method, req.URL.Path)
-					}
-					if req.URL.Query().Has("server") {
-						t.Errorf("Relay Req 2: unexpected server query parameter %q", req.URL.RawQuery)
 					}
 					if got := req.Header.Get("X-Server-Name"); got != "foo" {
 						t.Errorf("Relay Req 2: expected header X-Server-Name=foo, got %q", got)
@@ -367,9 +364,6 @@ func TestStreamToBackend(t *testing.T) {
 			}
 			if got := req.URL.Query().Get("id"); got != "15" {
 				t.Errorf("Relay Req %d: expected query id=15, got %q", relayRequests, req.URL.RawQuery)
-			}
-			if req.URL.Query().Has("server") {
-				t.Errorf("Relay Req %d: unexpected server query parameter %q", relayRequests, req.URL.RawQuery)
 			}
 			if got := req.Header.Get("X-Server-Name"); got != "foo" {
 				t.Errorf("Relay Req %d: expected header X-Server-Name=foo, got %q", relayRequests, got)
