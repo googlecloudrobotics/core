@@ -22,7 +22,6 @@ app_chart(
         "//third_party/victoria-metrics-k8s-stack:00-crds.yaml",
     ],
     extra_values = ["values-cloud.yaml"],
-    images = {},
     deps = [
         "//src/app_charts/victoriametrics:victoriametrics-chart",
     ],
