@@ -21,7 +21,9 @@ spec:
         args:
         - "--params=\
           domain={{ .Values.domain }},\
+          global.domain={{ .Values.domain }},\
           project={{ .Values.project }},\
+          global.project={{ .Values.project }},\
           ingress_ip={{ .Values.ingress_ip }},\
           registry={{ .Values.registry }},\
           deploy_environment={{ .Values.deploy_environment }},\

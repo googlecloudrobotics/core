@@ -1,18 +1,82 @@
-# Enable toggle for the standalone app components
-grafana:
-  enabled: true
+kube-prometheus-stack:
+  nameOverride: kube
+  fullnameOverride: kube
 
-# Grafana HTTP configuration
-gf_server_domain: "${CLOUD_ROBOTICS_DOMAIN}"
-gf_server_root_url: "https://${CLOUD_ROBOTICS_DOMAIN}/grafana"
-gf_csrf_trusted_origins: ""
-# Grafana Ingress configuration. Does not use the same replace as the values above.
+  kubeTargetVersionOverride: "1.23.8"
+
+  # We use the kube-prometheus-stack chart instead of the standalone grafana chart
+  # because the stack chart natively bundles and updates a large collection of standard
+  # kubernetes monitoring dashboards (via kubernetes-mixin, node-exporter-mixin, etc.) 
+  # as ConfigMaps. By disabling the rest of the backend components and keeping only Grafana 
+  # enabled, we get a fully configured standalone Grafana with all the rich Kubernetes 
+  # observability dashboards maintained for us out of the box.
+  grafana:
+    fullnameOverride: grafana
+
+    serviceAccount:
+      annotations:
+        iam.gke.io/gcp-service-account: "grafana@{{ .Values.global.project }}.iam.gserviceaccount.com"
+    # default password used by old releases, deployed behind auth-proxy so this
+    # is not a secret.
+    # we could also use "auth proxy authentication" but the second login defends
+    # against unintentional edits to dashboards.
+    adminPassword: "prom-operator"
+    testFramework:
+      enabled: false
+    env:
+      GF_SERVER_DOMAIN: "{{ .Values.global.domain }}"
+      GF_SERVER_ROOT_URL: "https://{{ .Values.global.domain }}/grafana"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+    # Load dashboards from configmaps with a given label across all namespaces.
+    sidecar:
+      datasources:
+        enabled: true
+        defaultDatasourceEnabled: false
+      dashboards:
+        enabled: true
+        label: grafana # Label our own legacy grafana-operator uses.
+        searchNamespace: ALL
+        multicluster:
+          global:
+            enabled: true
+          etcd:
+            enabled: true
+    grafana.ini:
+      analytics:
+        check_for_updates: false
+      plugins:
+        disable_plugins: grafana-exploretraces-app
+        preinstall_disabled: true
+      security:
+        csrf_trusted_origins: ""
+    serviceMonitor:
+      relabelings:
+      - sourceLabels: [__meta_kubernetes_pod_node_name]
+        targetLabel: instance
+    plugins:
+      - googlecloud-logging-datasource@1.8.1
+      - googlecloud-trace-datasource@1.4.0
+
+  # Disable all non-Grafana components
+  defaultRules:
+    create: false
+  alertmanager:
+    enabled: false
+  prometheus:
+    enabled: false
+  kubeStateMetrics:
+    enabled: false
+  nodeExporter:
+    enabled: false
+  prometheusOperator:
+    enabled: false
+  crds:
+    enabled: false
+
 gf_ingress_auth_url: "http://oauth2-proxy.default.svc.cluster.local/apis/core.token-vendor/v1/token.verify"
-# Header modification for Istio/HTTPRoutes support.
-gf_ingress_auth_url_header: ""
-gf_ingress_auth_url_headervalue: ""
-gf_ingress_auth_signin: "https://{{ .Values.domain }}/oauth2/start?rd=$escaped_request_uri"
-gf_ingress_error_page_403: "https://{{ .Values.domain }}/oauth2/start?rd=$escaped_request_uri"
+gf_ingress_auth_signin: "https://{{ .Values.global.domain }}/oauth2/start?rd=$escaped_request_uri"
+gf_ingress_error_page_403: "https://{{ .Values.global.domain }}/oauth2/start?rd=$escaped_request_uri"
+
 gf_auth_backend:
   protocol: "http"
   service: "oauth2-proxy"
@@ -28,16 +92,6 @@ authProxy:
   - x-forwarded-host
   - apikey-token
   - x-server-name
-
-# Grafana SMTP configuration
-# Notes: these need to be all string, since we apply them using the template funtion "replace"
-gf_smtp_enabled: "false"
-gf_smtp_host: "smtp-host"
-gf_smtp_user: "smtp-user"
-gf_smtp_password: "smtp-api-key"
-gf_smtp_from_address: "from-address@example.com"
-gf_smtp_from_name: "from-name"
-gf_smtp_skip_verify: "true"
 
 # Fallback prometheus datasource namespace
 prometheusNamespace: "app-prometheus"
