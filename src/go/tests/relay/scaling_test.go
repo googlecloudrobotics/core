@@ -37,6 +37,9 @@ func expectServerRequest(t *testing.T, serverName string) func(req *http.Request
 		if server := req.URL.Query().Get("server"); serverName != server {
 			t.Errorf("expected server query to contain %q, but got %q", serverName, server)
 		}
+		if server := req.Header.Get("X-Server-Name"); serverName != server {
+			t.Errorf("expected X-Server-Name header to be %q, but got %q", serverName, server)
+		}
 	}
 }
 
@@ -50,8 +53,8 @@ func expectServerResponse(t *testing.T, serverName string) func(req *http.Reques
 		if req.Method != http.MethodPost {
 			t.Errorf("expected request method to be %q, but got %q", http.MethodPost, req.Method)
 		}
-		if server := req.URL.Query().Get("server"); serverName != server {
-			t.Errorf("expected server query to be %q, but got %q", serverName, server)
+		if server := req.Header.Get("X-Server-Name"); serverName != server {
+			t.Errorf("expected X-Server-Name header to be %q, but got %q", serverName, server)
 		}
 	}
 }
