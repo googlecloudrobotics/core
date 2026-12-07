@@ -40,7 +40,10 @@ import (
 	"helm.sh/helm/v3/pkg/downloader"
 	"helm.sh/helm/v3/pkg/engine"
 	"helm.sh/helm/v3/pkg/getter"
+	"helm.sh/helm/v3/pkg/registry"
 	"helm.sh/helm/v3/pkg/repo"
+	"oras.land/oras-go/v2/errdef"
+	"oras.land/oras-go/v2/registry/remote/errcode"
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/cli-runtime/pkg/resource"
@@ -429,10 +432,10 @@ func (e *httpStatusError) Error() string {
 	return fmt.Sprintf("failed to fetch %s : %s", e.url, e.status)
 }
 
-// isTransient reports whether the HTTP status code may succeed on retry
-// (408, 429, 500, 502, 503, 504).
-func (e *httpStatusError) isTransient() bool {
-	switch e.statusCode {
+// isTransientStatusCode reports whether an HTTP status code may succeed on
+// retry (408, 429, 500, 502, 503, 504).
+func isTransientStatusCode(code int) bool {
+	switch code {
 	case http.StatusRequestTimeout,
 		http.StatusTooManyRequests,
 		http.StatusInternalServerError,
@@ -443,6 +446,11 @@ func (e *httpStatusError) isTransient() bool {
 	default:
 		return false
 	}
+}
+
+// isTransient reports whether the HTTP status code may succeed on retry.
+func (e *httpStatusError) isTransient() bool {
+	return isTransientStatusCode(e.statusCode)
 }
 
 // httpGetter implements Helm's getter.Getter using net/http and returns a
@@ -523,11 +531,20 @@ func isTransientChartErr(err error) bool {
 }
 
 // isTransientFetchErr reports whether a download error may resolve on retry
-// (transient HTTP status codes or non-HTTP network/I/O errors).
+// (transient HTTP/OCI status codes or non-HTTP network/I/O errors).
 func isTransientFetchErr(err error) bool {
 	var statusErr *httpStatusError
 	if errors.As(err, &statusErr) {
 		return statusErr.isTransient()
+	}
+	var ociErr *errcode.ErrorResponse
+	if errors.As(err, &ociErr) {
+		return isTransientStatusCode(ociErr.StatusCode)
+	}
+	if errors.Is(err, errdef.ErrNotFound) ||
+		errors.Is(err, errdef.ErrInvalidReference) ||
+		errors.Is(err, errdef.ErrUnsupported) {
+		return false
 	}
 	// Fail open to transient for non-HTTP errors (e.g. DNS, connection, TLS,
 	// timeout, or mid-stream I/O failures) so temporarily offline clusters
@@ -536,7 +553,33 @@ func isTransientFetchErr(err error) bool {
 	return true
 }
 
+// newRegistryClient constructs a Helm OCI registry client. Overridden in tests
+// to talk to an in-process httptest TLS server.
+var newRegistryClient = func() (*registry.Client, error) {
+	return registry.NewClient()
+}
+
 func fetchChartTar(repoURL, name, version string) (io.Reader, error) {
+	if registry.IsOCI(repoURL) {
+		client, err := newRegistryClient()
+		if err != nil {
+			return nil, err
+		}
+		sep := ":"
+		if strings.HasPrefix(version, "sha256:") {
+			sep = "@"
+		}
+		ref := fmt.Sprintf("%s/%s%s%s", strings.TrimRight(repoURL, "/"), name, sep, version)
+		result, err := client.Pull(ref)
+		if err != nil {
+			if isTransientFetchErr(err) {
+				return nil, &transientError{err: err}
+			}
+			return nil, err
+		}
+		return bytes.NewReader(result.Chart.Data), nil
+	}
+
 	c := downloader.ChartDownloader{
 		Getters: getter.Providers{
 			{Schemes: []string{"http", "https"}, New: newHTTPGetter},
