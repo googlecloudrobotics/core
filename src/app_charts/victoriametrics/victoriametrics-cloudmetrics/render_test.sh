@@ -221,8 +221,6 @@ vmagent:
             target:
               type: Utilization
               averageUtilization: 75
-    podDisruptionBudget:
-      minAvailable: 1
 vmagentCentral:
   statefulMode: false
   hpa:
@@ -246,8 +244,15 @@ assert_contains "${out}" "shardCount: 1" "vmagent-vmc init shardCount"
 assert_contains "${out}" "shardCount: 2" "vmagent-central init shardCount"
 assert_contains "${out}" "statefulMode: false" "vmagent-central stateless HPA"
 assert_contains "${out}" "terminationGracePeriodSeconds: 60" "vmagent-central default drain grace period"
-assert_contains "${out}" "minAvailable: 1" "native PDBs"
+assert_contains "${out}" "minAvailable: 1" "PDBs"
+assert_contains "${out}" "kind: PodDisruptionBudget" "cross-shard central PDB emitted"
+assert_contains "${out}" "name: vmagent-central" "cross-shard central PDB name"
+assert_contains "${out}" "app.kubernetes.io/instance: central" "cross-shard central PDB selector"
+assert_not_contains "${out}" "shard-num:" "cross-shard central PDB omits shard-num"
 assert_not_contains "${out}" "statefulStorage:" "stateless central omits statefulStorage"
+# Verify VMAgent/central and PodDisruptionBudget/vmagent-central are separate YAML docs and VMAgent/central omits spec.podDisruptionBudget.
+awk 'BEGIN{RS="\n---"} /kind: VMAgent/ && /name: central/ {found_vmagent=1; if (/podDisruptionBudget:/) bad_pdb=1} /kind: PodDisruptionBudget/ && /name: vmagent-central/ {found_pdb=1} END{exit !(found_vmagent && found_pdb && !bad_pdb)}' "${out}" \
+  || fail "hpa-all: expected separate VMAgent/central (without spec.podDisruptionBudget) and PodDisruptionBudget/vmagent-central docs"
 echo "PASS: hpa-all"
 
 # 6. Negative guardrails.
@@ -297,6 +302,32 @@ vmagent:
       maxReplicas: 4
 EOF
 render_fail bad-vmagent-hpa-and-shards "${TMPDIR_TEST}/bad-vmagent-hpa-and-shards.yaml" "do not set both vmagent.spec.hpa and vmagent.spec.shardCount"
+
+cat > "${TMPDIR_TEST}/bad-vmagent-hpa-pdb.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+    podDisruptionBudget:
+      minAvailable: 1
+EOF
+render_fail bad-vmagent-hpa-pdb "${TMPDIR_TEST}/bad-vmagent-hpa-pdb.yaml" "vmagent.spec.podDisruptionBudget cannot be used on sharded/HPA vmagent-vmc"
+
+cat > "${TMPDIR_TEST}/bad-central-hpa-pdb-min1.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagentCentral:
+  statefulMode: false
+  hpa:
+    minReplicas: 1
+    maxReplicas: 4
+  podDisruptionBudget:
+    minAvailable: 1
+EOF
+render_fail bad-central-hpa-pdb-min1 "${TMPDIR_TEST}/bad-central-hpa-pdb-min1.yaml" "minAvailable (1) must be < initial shard count (1)"
 
 cat > "${TMPDIR_TEST}/bad-central-hpa-stateful.yaml" <<'EOF'
 domain: example.com

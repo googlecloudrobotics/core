@@ -361,6 +361,9 @@
 {{- end }}
 {{- $vmagentPDBMap := $vmagentSpec.podDisruptionBudget | default dict -}}
 {{- if $vmagentPDBMap }}
+  {{- if and (or $vmagentHPAMap (not (kindIs "invalid" $vmagentSpec.shardCount))) (lt (int ($vmagentSpec.replicaCount | default 1)) 2) }}
+    {{- fail "victoriametrics-cloudmetrics: vmagent.spec.podDisruptionBudget cannot be used on sharded/HPA vmagent-vmc with replicaCount < 2 (vm-operator creates per-shard PDBs, leaving disruptionsAllowed=0 and blocking node drains)" }}
+  {{- end }}
   {{- $formattedPDB := toYaml $vmagentPDBMap | nindent 4 -}}
   {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_PDB_OBJECT: REMOVE_ME" (trimPrefix "    " (trimPrefix "\n" $formattedPDB)) -}}
 {{- else }}
@@ -1085,9 +1088,19 @@
     {{- $_ := set $centralSpec "shardCount" (int $central.shardCount) -}}
   {{- end }}
 {{- end }}
-{{- range $key := list "resources" "nodeSelector" "tolerations" "inlineRelabelConfig" "initContainers" "containers" "volumes" "volumeMounts" "podDisruptionBudget" "rollingUpdate" "terminationGracePeriodSeconds" "affinity" }}
+{{- range $key := list "resources" "nodeSelector" "tolerations" "inlineRelabelConfig" "initContainers" "containers" "volumes" "volumeMounts" "rollingUpdate" "terminationGracePeriodSeconds" "affinity" }}
   {{- with index $central $key }}
     {{- $_ := set $centralSpec $key . -}}
+  {{- end }}
+{{- end }}
+{{- $centralPDBMap := $central.podDisruptionBudget | default dict -}}
+{{- $centralShardedSingleReplica := and (or $centralHPAEnabled (not (kindIs "invalid" $central.shardCount))) (lt (int ($central.replicaCount | default 1)) 2) -}}
+{{- if and $centralPDBMap (not $centralShardedSingleReplica) }}
+  {{- $_ := set $centralSpec "podDisruptionBudget" $centralPDBMap -}}
+{{- else if and $centralPDBMap $centralShardedSingleReplica }}
+  {{- $centralMinPods := int ($centralSpec.shardCount | default 1) -}}
+  {{- if and (hasKey $centralPDBMap "minAvailable") (not (kindIs "string" $centralPDBMap.minAvailable)) (ge (int $centralPDBMap.minAvailable) $centralMinPods) }}
+    {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.podDisruptionBudget.minAvailable (%d) must be < initial shard count (%d) to avoid blocking node drains (disruptionsAllowed=0)" (int $centralPDBMap.minAvailable) $centralMinPods) }}
   {{- end }}
 {{- end }}
 
@@ -1153,4 +1166,22 @@ metadata:
     app.kubernetes.io/component: central-aggregator
 spec:
   {{- toYaml $centralSpec | nindent 2 }}
+{{ if and $centralPDBMap $centralShardedSingleReplica -}}
+{{- $centralPDBSpec := deepCopy $centralPDBMap -}}
+{{- $_ := set $centralPDBSpec "selector" (dict "matchLabels" (dict "app.kubernetes.io/component" "monitoring" "app.kubernetes.io/instance" "central" "app.kubernetes.io/name" "vmagent" "managed-by" "vm-operator")) -}}
+---
+# Cross-shard PDB covering all vmagent-central shard pods (vm-operator's
+# VMAgent.spec.podDisruptionBudget creates per-shard PDBs, which leaves
+# disruptionsAllowed=0 when replicaCount=1).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: vmagent-central
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/component: central-aggregator
+spec:
+  {{- toYaml $centralPDBSpec | nindent 2 }}
+{{- end }}
 {{- end }}
