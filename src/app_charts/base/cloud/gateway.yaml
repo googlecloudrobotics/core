@@ -64,10 +64,12 @@ spec:
               memory: 4Gi
   shutdown:
     drainTimeout: 90s
-    # Keep a terminating pod ready until the load balancer has taken its node out of
-    # rotation; with externalTrafficPolicy: Local the node refuses new connections otherwise.
-    healthCheckFailureDelay: 50s
-    minDrainDuration: 50s
+    # Never fail Envoy's readiness while it drains: with externalTrafficPolicy: Local the
+    # node refuses new connections once the pod is not ready, but the load balancer only
+    # watches the node's health check port and keeps sending connections for about a minute.
+    healthCheckFailureDelay: 90s
+    # Keep an idle pod running for the full drain so it can accept those late connections.
+    minDrainDuration: 90s
   telemetry:
     metrics:
       # Keep Envoy Gateway's default prefix (the vendored envoy-clusters dashboard
