@@ -24,10 +24,11 @@ spec:
               type: Utilization
               averageUtilization: 80
         # Scale down one pod at a time so connections that outlive drainTimeout
-        # are only cut on a single pod per period.
+        # are only cut on a single pod per period. Wait 30 minutes before scaling
+        # down so pods added for a load burst are still there for the next one.
         behavior:
           scaleDown:
-            stabilizationWindowSeconds: 300
+            stabilizationWindowSeconds: 1800
             policies:
             - type: Pods
               value: 1
