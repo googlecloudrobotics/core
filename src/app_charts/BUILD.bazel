@@ -30,6 +30,11 @@ run_parallel(
     ],
 )
 
+cache_gcr_credentials(
+    name = "push",
+    target = "push-cached-credentials",
+)
+
 # Apps whose charts are pushed to an OCI registry instead of being inlined
 # in their App CR. Each entry must set `repository` on app().
 REMOTE_APPS = [
@@ -37,7 +42,7 @@ REMOTE_APPS = [
 ]
 
 run_parallel(
-    name = "push-charts",
+    name = "push-charts-cached-credentials",
     targets = [
         "//src/app_charts/chart-assignment-controller:push-chart",
     ] + [
@@ -50,8 +55,8 @@ run_parallel(
 )
 
 cache_gcr_credentials(
-    name = "push",
-    target = "push-cached-credentials",
+    name = "push-charts",
+    target = "push-charts-cached-credentials",
 )
 
 filegroup(
