@@ -89,30 +89,69 @@ assert_contains "${out}" "regex: debug_.*" "inlineRelabelConfig"
 assert_contains "${out}" "https://www.endpoints.test-proj.cloud.goog/victoriametrics-robotmetrics-write/api/v1/write" "remoteWrite"
 echo "PASS: robot-ok"
 
-# 2. Negative guardrails: replicaCount 0 and 2, shardCount, streamAggr variants.
+# 2. Native VMAgent HPA and PDB.
+cat > "${TMPDIR_TEST}/robot-hpa.yaml" <<'EOF'
+robot:
+  name: robot-hpa
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+      metrics:
+        - type: Resource
+          resource:
+            name: cpu
+            target:
+              type: Utilization
+              averageUtilization: 75
+    podDisruptionBudget:
+      minAvailable: 1
+EOF
+out="$(render_ok robot-hpa "${TMPDIR_TEST}/robot-hpa.yaml")"
+assert_contains "${out}" "shardCount: 1" "robot hpa init shardCount"
+assert_contains "${out}" "maxReplicas: 4" "robot hpa maxReplicas"
+assert_contains "${out}" "minAvailable: 1" "robot pdb"
+assert_contains "${out}" "cpu: 100m" "robot default cpu request for HPA"
+echo "PASS: robot-hpa"
+
+# 3. Negative guardrails: invalid replicaCount/shardCount, hpa conflicts, streamAggr variants.
 cat > "${TMPDIR_TEST}/bad-replicas-0.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:
   spec:
     replicaCount: 0
 EOF
-render_fail bad-replicas-0 "${TMPDIR_TEST}/bad-replicas-0.yaml" "unset vmagent.spec.replicaCount"
+render_fail bad-replicas-0 "${TMPDIR_TEST}/bad-replicas-0.yaml" "vmagent.spec.replicaCount must be >= 1"
 
-cat > "${TMPDIR_TEST}/bad-replicas-2.yaml" <<'EOF'
+cat > "${TMPDIR_TEST}/bad-shards-0.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:
   spec:
-    replicaCount: 2
+    shardCount: 0
 EOF
-render_fail bad-replicas-2 "${TMPDIR_TEST}/bad-replicas-2.yaml" "unset vmagent.spec.replicaCount"
+render_fail bad-shards-0 "${TMPDIR_TEST}/bad-shards-0.yaml" "vmagent.spec.shardCount must be >= 1"
 
-cat > "${TMPDIR_TEST}/bad-shards.yaml" <<'EOF'
+cat > "${TMPDIR_TEST}/bad-hpa-and-shards.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:
   spec:
     shardCount: 2
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
 EOF
-render_fail bad-shards "${TMPDIR_TEST}/bad-shards.yaml" "vmagent.spec.shardCount is not supported"
+render_fail bad-hpa-and-shards "${TMPDIR_TEST}/bad-hpa-and-shards.yaml" "do not set both vmagent.spec.hpa and vmagent.spec.shardCount"
+
+cat > "${TMPDIR_TEST}/bad-hpa-bounds.yaml" <<'EOF'
+robot: {name: r1}
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 4
+      maxReplicas: 2
+EOF
+render_fail bad-hpa-bounds "${TMPDIR_TEST}/bad-hpa-bounds.yaml" "maxReplicas (2) must be >= minReplicas (4)"
 
 cat > "${TMPDIR_TEST}/bad-stream-spec.yaml" <<'EOF'
 robot: {name: r1}
