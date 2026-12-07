@@ -15,7 +15,7 @@ def _impl(ctx):
         substitutions = {
             "${api_version}": ctx.attr.api_version,
             "${name}": ctx.attr.chart_name,
-            "${version}": "0.0.1",
+            "${version}": ctx.attr.version,
         },
     )
 
@@ -70,6 +70,10 @@ _app_chart_backend = rule(
     attrs = {
         "chart_name": attr.string(
             mandatory = True,
+        ),
+        "version": attr.string(
+            default = "{STABLE_BUILD_VERSION}",
+            doc = "Helm Chart.yaml version (may contain {STABLE_BUILD_VERSION} when stamped).",
         ),
         "values": attr.label(
             allow_single_file = True,
@@ -142,11 +146,10 @@ def app_chart(
         visibility = None):
     """Macro for a standard Cloud Robotics helm chart.
 
-    This macro establishes two subrules for chart name "foo-cloud":
+    This macro establishes subrules for chart name "foo-cloud":
+    - :foo-cloud packages the Helm chart (stamped with {STABLE_BUILD_VERSION}).
+    - :foo-cloud.lint_test runs `helm lint` on the packaged chart.
     - :foo-cloud.push pushes the Docker images for the chart (if relevant).
-    - :foo-cloud.snippet-yaml is a snippet of YAML defining the chart, which is
-      used by app() to generate an App CR containing multiple inline
-      charts.
 
     Args:
       name: string. Must be in the format {app}-{chart}, where chart is
@@ -216,7 +219,7 @@ def app_chart(
         templates = [":" + name + ".templates"],
         files = [":" + name + ".files"],
         deps = deps,
-        stamp = 0,
+        stamp = 1,
         visibility = visibility,
     )
 
@@ -234,15 +237,4 @@ def app_chart(
         name = name + ".push",
         target = name + ".push-all-containers",
         visibility = visibility,
-    )
-
-    native.genrule(
-        name = name + ".snippet-yaml",
-        srcs = [name],
-        outs = [name + ".snippet.yaml"],
-        cmd = """cat <<EOF > $@
-    {target}:
-      inline: $$(base64 -w 0 $<)
-EOF
-""".format(name = name, target = chart),
     )
