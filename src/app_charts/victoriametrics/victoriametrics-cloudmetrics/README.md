@@ -5,7 +5,7 @@
 `victoriametrics-cloudmetrics` is the metrics backend of a project. It deploys:
 
 * **`vmagent-vmc`**: scrapes cloud services, `kube-state-metrics`, node exporters and the Kubernetes control plane.
-* **`vmagent-central`**: the central aggregation vmagent (always one replica, ingest only). It receives:
+* **`vmagent-central`**: the central ingest-only vmagent. It receives:
   * the robot vmagents (`vmagent-vmr`, from `victoriametrics-robotmetrics`) through the token-vendor protected write route `/victoriametrics-robotmetrics-write` (HTTPRoute `victoriametrics-cloudmetrics-write` + SecurityPolicy `victoriametrics-cloudmetrics-write-auth`);
   * `vmagent-vmc`;
   * in-cluster Prometheus remote write, at `http://vmagent-central.<namespace>.svc.cluster.local:8429/victoriametrics/cloud/vmagent-central/api/v1/write`.
@@ -39,6 +39,7 @@ See the [architecture diagram](../README.md#unified-architecture-diagram) for th
 * `externalLabels`: labels set on every series `vmagent-central` forwards, overriding the value sent by the writer. Rendered as `-remoteWrite.label` (`spec.remoteWriteSettings.label`), because `spec.externalLabels` only applies to scraped series and `vmagent-central` does not scrape.
 * `extraArgs`, `resources`, `nodeSelector`, `tolerations`. `http.pathPrefix` is fixed to `/victoriametrics/cloud/vmagent-central`, because the routes depend on it.
 * `statefulMode` (default `true`) and `statefulStorage`: vmagent keeps a separate on-disk queue per destination, so an outage of one endpoint does not block the others. In stateful mode the queues live on a PersistentVolume and survive pod restarts. Each queue is bounded by `extraArgs."remoteWrite.maxDiskUsagePerURL"` (default `5GB`); size `statefulStorage` for `maxDiskUsagePerURL x (1 + len(externalRemoteWrites))`.
+* `hpa` and `podDisruptionBudget`: optional native VictoriaMetrics Operator HPA (scales `spec.shardCount`) and PDB. Enabling `hpa` requires `statefulMode: false` and no `streamAggrConfig` (stream aggregation requires a single `vmagent-central` replica). Native `hpa` and `podDisruptionBudget` are also supported on `vmagent.spec`, `vmcluster.spec.vminsert`, and `vmcluster.spec.vmselect`.
 * The UI is at `<domain>/victoriametrics/cloud/vmagent-central/`. The legacy `/victoriametrics/robots/...` URLs redirect to `/victoriametrics/cloud/...` (`/victoriametrics/robots/vmagent/...` goes to `/victoriametrics/cloud/vmagent-central/...` when `vmagent-central` is enabled).
 
 ### vmagent-vmc remote write target
@@ -52,7 +53,7 @@ See the [architecture diagram](../README.md#unified-architecture-diagram) for th
 ### Sizing
 
 * `vmc` stores both robot and cloud metrics. Size `vmcluster.spec.vmstorage` storage for the combined ingestion rate times `retentionPeriod`, and `vminsert`/`vmselect` resources for the combined write and query load.
-* `vmagent-central` carries every write of the project and cannot be scaled horizontally (stream aggregation needs all samples of a series on one instance). Its memory grows with the number of active series under aggregation and with the ingestion rate; scale `vmagentCentral.resources` vertically with the fleet and watch `vmagent_remotewrite_pending_data_bytes` and container memory usage.
+* `vmagent-central` carries every write of the project. When stream aggregation is enabled, it must remain a single replica (`hpa` disabled) and scale vertically via `vmagentCentral.resources`; without stream aggregation, enable `vmagentCentral.hpa` with `statefulMode: false` to autoscale horizontally. Watch `vmagent_remotewrite_pending_data_bytes` and container memory usage.
 
 ### Upgrading from the previous layout
 
