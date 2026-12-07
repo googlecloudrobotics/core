@@ -8,7 +8,10 @@ fullnameOverride: "vmr"
 vmagent:
   spec:
     port: 8429
+    hpa: {}
+    podDisruptionBudget: {}
     inlineRelabelConfig: []
+    streamAggrConfig: {}
     serviceScrapeSelector: {}
     serviceScrapeNamespaceSelector: {}
     podScrapeSelector: {}
@@ -19,6 +22,14 @@ vmagent:
     probeNamespaceSelector: {}
     staticScrapeSelector: {}
     staticScrapeNamespaceSelector: {}
+    # Explicit CPU/memory requests are required for Kubernetes HPA utilization metrics.
+    resources:
+      requests:
+        cpu: "100m"
+        memory: "512Mi"
+      limits:
+        cpu: "500m"
+        memory: "512Mi"
   tmp_data_path: "/tmp/vmagent-remotewrite-data"
   max_disk_usage: "5GB"
   allowed_bytes: "200MB"

@@ -26,6 +26,9 @@ vmcluster:
       replicaCount: 2
       nodeSelector: {}
       tolerations: []
+      extraArgs:
+        # Deduplicate replicated samples from vmstorage replicationFactor=2.
+        dedup.minScrapeInterval: "1ms"
       resources:
         requests:
           cpu: "1000m"
@@ -44,6 +47,8 @@ vmcluster:
       port: 8480
       nodeSelector: {}
       tolerations: []
+      hpa: {}
+      podDisruptionBudget: {}
       resources:
         requests:
           cpu: "200m"
@@ -56,6 +61,11 @@ vmcluster:
       port: 8481
       nodeSelector: {}
       tolerations: []
+      hpa: {}
+      podDisruptionBudget: {}
+      extraArgs:
+        # Deduplicate replicated samples at query time (matches vmstorage).
+        dedup.minScrapeInterval: "1ms"
       resources:
         requests:
           cpu: "500m"
@@ -70,6 +80,10 @@ vmagent:
     externalLabels: {}
     nodeSelector: {}
     tolerations: []
+    hpa: {}
+    podDisruptionBudget: {}
+    inlineRelabelConfig: []
+    streamAggrConfig: {}
     serviceScrapeSelector: {}
     serviceScrapeNamespaceSelector: {}
     podScrapeSelector: {}
@@ -101,18 +115,21 @@ vmalert:
     tolerations: []
 
 # Where vmagent-vmc remote-writes scraped cloud metrics. Empty (default) means
-# vmagent-central when it is enabled, otherwise vminsert-vmc. To bypass
-# vmagent-central, set it to the vminsert-vmc write URL:
+# vmagent-central when enabled, otherwise vminsert-vmc. To bypass
+# vmagent-central, set it to vminsert-vmc:
 #   http://vminsert-vmc.<namespace>.svc.cluster.local:8480/insert/0/prometheus/api/v1/write
 victoriametrics_cloudmetrics_remote_write_url: ""
 
-# Central aggregation vmagent (vmagent-central). Receives all writes (robot
-# vmagents, vmagent-vmc, in-cluster Prometheus), applies stream aggregation and
-# writes to vminsert-vmc and to every externalRemoteWrites entry.
+# Central fan-out vmagent (vmagent-central). Receives all writes (robot vmagents
+# via /victoriametrics-robotmetrics-write, vmagent-vmc, and in-cluster Prometheus),
+# stamps project_id (-remoteWrite.label), and fans out to vminsert-vmc and every
+# externalRemoteWrites entry (e.g., Grafana Mimir over IAP).
 # In-cluster write URL:
 #   http://vmagent-central.<namespace>.svc.cluster.local:8429/victoriametrics/cloud/vmagent-central/api/v1/write
-# It always runs exactly one replica: stream aggregation needs every sample of a
-# series on the same instance, so do not scale it horizontally.
+#
+# Because stream aggregation runs at scrape time on vmagent-vmc / vmagent-vmr
+# (using -promscrape.cluster.shardByLabels), vmagent-central holds zero
+# aggregation state and autoscales horizontally via native VMAgent spec.hpa.
 vmagentCentral:
   # When false, vmagent-central is not deployed; vmagent-vmc and the robot write
   # route send to vminsert-vmc directly.
@@ -120,17 +137,53 @@ vmagentCentral:
   port: 8429
   # image.tag defaults to the vmagent-vmc version.
   image: {}
+  # Used only when vmagentCentral.hpa is null.
+  replicaCount: 2
+  # Native VMAgent HPA (EmbeddedHPA) scaling spec.shardCount across stateless
+  # fan-out Deployments behind Service/vmagent-central. Set to null to disable
+  # HPA and use static replicaCount (required if enabling single-replica
+  # vmagentCentral.streamAggrConfig).
+  hpa:
+    minReplicas: 2
+    maxReplicas: 10
+    metrics:
+      - type: Resource
+        resource:
+          name: cpu
+          target:
+            type: Utilization
+            averageUtilization: 70
+    behaviour:
+      scaleUp:
+        stabilizationWindowSeconds: 0
+      scaleDown:
+        stabilizationWindowSeconds: 300
+  # Native VMAgent spec.podDisruptionBudget covering all central fan-out pods.
+  podDisruptionBudget:
+    minAvailable: 1
+  # Fast zero-downtime rollout for stateless fan-out Deployments.
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: "100%"
   # Labels set on every series vmagent-central forwards (-remoteWrite.label),
   # overriding the value the writer sent, if any.
   externalLabels: {}
   nodeSelector: {}
   tolerations: []
+  extraEnvs: []
   extraArgs:
-    # Disk budget of each per-destination queue. The persistent volume below must
-    # hold maxDiskUsagePerURL x (1 + len(externalRemoteWrites)).
-    remoteWrite.maxDiskUsagePerURL: "5GB"
-  # Persistent remote-write queue, so buffered data survives pod restarts.
-  statefulMode: true
+    # Ephemeral per-pod queue budget per destination (bounded to keep node
+    # ephemeral storage small across autoscaled fan-out pods; upstream scrapers
+    # vmagent-vmc and vmagent-vmr maintain 5GB persistent/local buffers).
+    remoteWrite.maxDiskUsagePerURL: "500MB"
+  # Stateless Deployments by default so HPA scales 2..10 instantly without PVC
+  # attach latency or orphaned PVCs. Set true with statefulStorage if durable
+  # per-pod queues are needed (e.g., single-replica mode).
+  statefulMode: false
+  # Give vmagent time to drain in-flight remote-write queues on shutdown.
+  terminationGracePeriodSeconds: 60
+  # Optional StatefulSet PVC retention policy passthrough when statefulMode=true.
+  persistentVolumeClaimRetentionPolicy: {}
   statefulStorage:
     volumeClaimTemplate:
       spec:
@@ -143,9 +196,10 @@ vmagentCentral:
   # Global relabeling (-remoteWrite.relabelConfig), applied before writing to
   # every destination (including vminsert-vmc).
   inlineRelabelConfig: []
-  # Global stream aggregation, applied before writing to every destination
-  # (including vminsert-vmc). keepInput defaults to true unless set explicitly
-  # or dropInput is true.
+  # Optional stream aggregation — ONLY supported when vmagentCentral runs as a
+  # single replica (hpa: null, replicaCount: 1). For horizontally autoscaled
+  # deployments, configure streamAggrConfig + promscrape.cluster.shardByLabels on
+  # vmagent-vmc / vmagent-vmr instead.
   streamAggrConfig: {}
   resources:
     requests:
@@ -182,4 +236,3 @@ authProxy:
   - x-forwarded-host
   - apikey-token
   - x-server-name
-

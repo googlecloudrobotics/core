@@ -2,133 +2,68 @@
 
 ## Overview
 
-`victoriametrics-cloudmetrics` is the metrics backend of a project. It deploys:
+`victoriametrics-cloudmetrics` is the metrics backend of a project. It separates scrape-time aggregation from stateless fan-out so every tier autoscales using native VictoriaMetrics Operator primitives with zero custom controllers:
 
-* **`vmagent-vmc`**: scrapes cloud services, `kube-state-metrics`, node exporters and the Kubernetes control plane.
-* **`vmagent-central`**: the central aggregation vmagent (always one replica, ingest only). It receives:
-  * the robot vmagents (`vmagent-vmr`, from `victoriametrics-robotmetrics`) through the token-vendor protected write route `/victoriametrics-robotmetrics-write` (HTTPRoute `victoriametrics-cloudmetrics-write` + SecurityPolicy `victoriametrics-cloudmetrics-write-auth`);
+* **`vmagent-vmc`**: scrapes cloud services, `kube-state-metrics`, node exporters, and the Kubernetes control plane. Scales horizontally via native `VMAgent` `spec.hpa` (`spec.shardCount`) and supports scrape-time relabeling (`inlineRelabelConfig`) and stream aggregation (`streamAggrConfig`). When combining `streamAggrConfig` with HPA or `shardCount > 1`, `-promscrape.cluster.shardByLabels` (e.g. `namespace,job`) is enforced so all pods of an aggregated service land on the exact same shard.
+* **`vmagent-central`**: stateless, horizontally autoscaled fan-out tier (`VMAgent/central`, `ingestOnlyMode: true`, `statefulMode: false`, native `spec.hpa` scaling `2..10` shards + native `spec.podDisruptionBudget`). Receives:
+  * robot vmagents (`vmagent-vmr`, from `victoriametrics-robotmetrics`) through `/victoriametrics-robotmetrics-write` (HTTPRoute `victoriametrics-cloudmetrics-write` + SecurityPolicy `victoriametrics-cloudmetrics-write-auth`);
   * `vmagent-vmc`;
   * in-cluster Prometheus remote write, at `http://vmagent-central.<namespace>.svc.cluster.local:8429/victoriametrics/cloud/vmagent-central/api/v1/write`.
 
-  It applies stream aggregation and writes to `vminsert-vmc` and to every entry in `vmagentCentral.externalRemoteWrites`.
-* **The single vmcluster** (`vminsert-vmc`, `vmstorage-vmc`, `vmselect-vmc`) and **`vmalert-vmc`**, which evaluates all cloud and robot rules.
+  It stamps `project_id` (`-remoteWrite.label`) and fans out to `vminsert-vmc` (zstd VMProto) and every entry in `vmagentCentral.externalRemoteWrites` (e.g. central Grafana Mimir over IAP).
+* **The single vmcluster** (`vminsert-vmc`, `vmstorage-vmc`, `vmselect-vmc`, with `dedup.minScrapeInterval: 1ms` defaulted whenever `replicationFactor > 1`) and **`vmalert-vmc`**, which evaluates all cloud and robot rules.
 
 See the [architecture diagram](../README.md#unified-architecture-diagram) for the data flow.
 
 ---
 
-### Central aggregation vmagent (`vmagentCentral` in `values-cloud.yaml`)
+### Cloud scraper (`vmagent` in `values-cloud.yaml`)
+
+* `victoriametrics_cloudmetrics_remote_write_url`: overrides where `vmagent-vmc` writes. Empty (default) sends to `vmagent-central` when enabled, otherwise `vminsert-vmc`.
+* `vmagent.spec.hpa`: enables native `VMAgent` shard autoscaling (`spec.shardCount`, mutually exclusive with static `vmagent.spec.shardCount`).
+* `vmagent.spec.inlineRelabelConfig`: global relabeling (`-remoteWrite.relabelConfig`), applied after scrape-time `metric_relabel_configs` and before `streamAggrConfig`.
+* `vmagent.spec.streamAggrConfig`: scrape-time stream aggregation (`keepInput` defaults to `true` unless set or `dropInput: true`; `ignoreOldSamples` defaults to `true`).
+  * **Guardrail**: whenever `streamAggrConfig` (or any `streamAggr*` extraArg) is combined with `hpa` (`maxReplicas > 1`) or `shardCount > 1`, `vmagent.spec.extraArgs."promscrape.cluster.shardByLabels"` is required (e.g. `"namespace,job"`). Every label in `promscrape.cluster.shardByLabels` must be preserved by every stream aggregation rule (not dropped by `without`/`by`). Set `ignoreFirstIntervals: 1` and a conservative `hpa.behaviour.scaleDown.stabilizationWindowSeconds` (e.g. `1800`) to keep shard resize transitions clean.
+
+### Central fan-out tier (`vmagentCentral` in `values-cloud.yaml`)
 
 * `enabled` (default `true`). When `false`, `vmagent-central` is not deployed: `vmagent-vmc` and the robot write route send to `vminsert-vmc` directly.
-* `inlineRelabelConfig`: global relabeling (`-remoteWrite.relabelConfig`), applied before writing to **every** destination, including `vminsert-vmc`.
-* `streamAggrConfig`: global stream aggregation, applied before writing to **every** destination, including `vminsert-vmc`.
-
-> [!WARNING]
-> By default vmagent drops the input samples that match an aggregation rule and only writes the aggregates. For the global `streamAggrConfig` this chart sets `keepInput: true` unless you set `keepInput` yourself or set `dropInput: true`, so the vmcluster keeps the raw series. Setting `keepInput: false` (or `dropInput: true`) removes the matched raw series from **every** destination, `vmc` included. To send only aggregates to one endpoint, use `externalRemoteWrites[].streamAggrConfig` instead.
-
+* `hpa` (default native `VMAgent` `EmbeddedHPA`: `minReplicas: 2`, `maxReplicas: 10`, CPU 70%, `behaviour.scaleUp.stabilizationWindowSeconds: 0`, `scaleDown: 300`): scales `spec.shardCount` across stateless fan-out Deployments behind `Service/vmagent-central`. Set `hpa: null` to disable and use static `replicaCount`.
+* `podDisruptionBudget` (default `minAvailable: 1`): passed directly to `VMAgent/central` `spec.podDisruptionBudget`.
+* `rollingUpdate` (default `maxUnavailable: 0`, `maxSurge: "100%"` when `statefulMode: false`): zero-downtime fast rollouts.
+* `statefulMode` (default `false`): stateless Deployments allow instant HPA scaling without PVC attach latency or orphaned PVCs (upstream scrapers maintain local disk buffers, while `vmagent-central` bounds its per-pod ephemeral queue via `remoteWrite.maxDiskUsagePerURL: "500MB"`). Set `statefulMode: true` with `statefulStorage` if durable per-pod queues are desired (e.g. single-replica mode).
+* `inlineRelabelConfig`: global relabeling (`-remoteWrite.relabelConfig`) applied before writing to every destination.
+* `streamAggrConfig`: **blocked by guardrail** whenever `vmagent-central` scales horizontally (`hpa` with `maxReplicas > 1` or static `replicaCount`/`shardCount > 1`), because K8s Service round-robin across push-receiving replicas splits series across instances. Only permitted in single-replica opt-out mode (`hpa: null`, `replicaCount: 1`); for horizontally scaled deployments, run `streamAggrConfig` on `vmagent-vmc` / `vmagent-vmr` with `-promscrape.cluster.shardByLabels`.
 * `externalRemoteWrites`: any number of Prometheus remote-write compatible endpoints, written after `vminsert-vmc`. Each entry takes:
   * `url`;
   * `tenant`, sent as `X-Scope-OrgID`;
   * `headers`;
-  * `bearerTokenFile`, rendered into the per-URL `-remoteWrite.bearerTokenFile` list so the token only goes to that endpoint;
-  * `inlineUrlRelabelConfig` and `streamAggrConfig`, which apply to that endpoint only (matched input samples are dropped for that endpoint unless `keepInput: true`);
-  * `bearerTokenSecret`, `basicAuth`, `oauth2`, `tlsConfig` and `sendTimeout`, passed through.
-* `initContainers`, `containers`, `volumes`, `volumeMounts`: e.g. an init container and sidecar that seed and keep a token file fresh.
-* `serviceAccount.annotations`: applied to the `vmagent-central` ServiceAccount, which the chart creates and the VMAgent uses (e.g. for Workload Identity).
-* `image`: defaults to the `vmagent-vmc` image tag; set `image.tag` to pin another version.
-* `externalLabels`: labels set on every series `vmagent-central` forwards, overriding the value sent by the writer. Rendered as `-remoteWrite.label` (`spec.remoteWriteSettings.label`), because `spec.externalLabels` only applies to scraped series and `vmagent-central` does not scrape.
-* `extraArgs`, `resources`, `nodeSelector`, `tolerations`. `http.pathPrefix` is fixed to `/victoriametrics/cloud/vmagent-central`, because the routes depend on it.
-* `statefulMode` (default `true`) and `statefulStorage`: vmagent keeps a separate on-disk queue per destination, so an outage of one endpoint does not block the others. In stateful mode the queues live on a PersistentVolume and survive pod restarts. Each queue is bounded by `extraArgs."remoteWrite.maxDiskUsagePerURL"` (default `5GB`); size `statefulStorage` for `maxDiskUsagePerURL x (1 + len(externalRemoteWrites))`.
-* The UI is at `<domain>/victoriametrics/cloud/vmagent-central/`. The legacy `/victoriametrics/robots/...` URLs redirect to `/victoriametrics/cloud/...` (`/victoriametrics/robots/vmagent/...` goes to `/victoriametrics/cloud/vmagent-central/...` when `vmagent-central` is enabled).
+  * `bearerTokenFile`, rendered into the per-URL `-remoteWrite.bearerTokenFile` list;
+  * `forcePromProto` / `forceVMProto` (set `forcePromProto: true` for Grafana Mimir);
+  * `inlineUrlRelabelConfig` (has `%{POD_NAME}` available via injected Downward API `extraEnvs`) and optional single-replica `streamAggrConfig`;
+  * `bearerTokenSecret`, `basicAuth`, `oauth2`, `tlsConfig`, and `sendTimeout`.
+* `serviceAccount.annotations`: applied to `ServiceAccount/vmagent-central` (e.g., Workload Identity for Mimir IAP).
+* `externalLabels`: rendered as `-remoteWrite.label` (`spec.remoteWriteSettings.label`), stamping labels like `project_id` on every forwarded series.
+* UI at `<domain>/victoriametrics/cloud/vmagent-central/` (legacy `/victoriametrics/robots/vmagent` redirects here).
 
-### vmagent-vmc remote write target
+### VMCluster native HPA
 
-`victoriametrics_cloudmetrics_remote_write_url` overrides where `vmagent-vmc` writes. Empty (default) means `vmagent-central` when it is enabled, otherwise `vminsert-vmc`.
+* `vmcluster.spec.{vminsert,vmselect}.hpa` / `podDisruptionBudget`: passed directly to the `VMCluster` CR (when `hpa` is set, static `replicaCount` is omitted so `vm-operator` delegates scaling cleanly).
+* `vmcluster.spec.vmstorage.hpa` is rejected because HPA scale-down on stateful TSDB StatefulSets orphans data on higher-ordinal PVCs; `vmalert.spec.hpa` is rejected because the `VMAlert` CRD has no HPA field.
 
-### Rule selection
+### Deduplication (`vmcluster`)
 
-`vmalert-vmc` is rendered with `selectAllByDefault: true`, `ruleSelector: {}` and `ruleNamespaceSelector: {}` (unless overridden in `values-cloud.yaml`). With the VictoriaMetrics operator watching all namespaces, an empty (non-nil) namespace selector matches every namespace, so `VMRule`s (and `PrometheusRule`s, which the operator converts to `VMRule`s) from all namespaces are evaluated.
-
-### Sizing
-
-* `vmc` stores both robot and cloud metrics. Size `vmcluster.spec.vmstorage` storage for the combined ingestion rate times `retentionPeriod`, and `vminsert`/`vmselect` resources for the combined write and query load.
-* `vmagent-central` carries every write of the project and cannot be scaled horizontally (stream aggregation needs all samples of a series on one instance). Its memory grows with the number of active series under aggregation and with the ingestion rate; scale `vmagentCentral.resources` vertically with the fleet and watch `vmagent_remotewrite_pending_data_bytes` and container memory usage.
-
-### Upgrading from the previous layout
-
-Earlier versions deployed a separate robot vmcluster (`vmr`) from `victoriametrics-robotmetrics`. When upgrading an existing project:
-
-* Roll out `token-vendor` (and `base`) **before** `victoriametrics-cloudmetrics`, so `ReferenceGrant/allow-extauth-token-vendor` allows the new `victoriametrics-cloudmetrics-write-auth` `SecurityPolicy` in `app-victoriametrics-cloudmetrics`.
-* Roll out `victoriametrics-robotmetrics` **before** `victoriametrics-cloudmetrics`. Both versions define Gateway `HTTPRoute`s for `/victoriametrics-robotmetrics-write` and `/victoriametrics/robots` (and an `Ingress` for `/victoriametrics/robots`), so the Gateway prefers the older route until the old chart is removed. Robots buffer on disk in the meantime.
-* Point in-cluster Prometheus `remoteWrite` at `vmagent-central` (URL above) instead of `vminsert-vmr`.
-* Update Grafana datasources and any API clients sending `POST` queries to `/victoriametrics/robots/select/...` to use `/victoriametrics/cloud/select/...` directly, because HTTP `302` redirects convert `POST` to `GET` and drop request bodies.
-* Data stored in `vmr` is not migrated.
-* Robot rules are evaluated by `vmalert-vmc`; while both apps are deployed, alerts may fire twice.
-
----
-
-## Key Terminology
-
-* **Telemetry Domains**: `cloudmetrics` (cloud services and Kubernetes infrastructure) and `robotmetrics` (written by the robot vmagents); both are stored in `vmc`.
-* **Deployment Target**: `cloud` (Cloud-only deployment; no robot edge agent).
+When `replicationFactor > 1`, `dedup.minScrapeInterval: "1ms"` is automatically defaulted on both `vmstorage` and `vmselect` (unless explicitly overridden in `vmcluster.spec.{vmstorage,vmselect}.extraArgs`).
 
 ---
 
 ## Configuration Data Flow
 
-The configuration of this chart passes through a two-phase template expansion. Phase 1 (Build Time) bypasses Helm's static schema validation by injecting placeholder variables. Phase 2 (Deploy Time) resolves those placeholders using AppRollout configurations, while simultaneously evaluating natively authored supplementary templates.
+The configuration of this chart passes through two-phase template expansion (`victoriametrics-cloudmetrics-cloud.values.yaml` -> `helm_template` -> `cloud/victoriametrics-cloudmetrics-operator.yaml`). See the [App Chart Variable Substitution Guide](../../app_charts_variable_substitution.md).
 
-*See the [App Chart Variable Substitution Guide](../../app_charts_variable_substitution.md) for more details on the exact substitution steps and intermediate artifact extraction.*
-
-```mermaid
-flowchart TD
-    subgraph Phase1 [Phase 1: Build Time - Local/CI]
-        A["victoriametrics-cloudmetrics-cloud.values.yaml<br/>Has: CR pseudo-variables"] -->|"helm_template"| B["Intermediate Artifact<br/>Has: CR pseudo-variables"]
-        
-        B -->|"bazel build"| T_BUILD["App Chart Package (.tgz)<br/>Bundles: Intermediate Artifact, operator.yaml, Additional Resources"]
-        F["cloud/ Additional Resources<br/>Has: Go template tags"] -->|"bazel build"| T_BUILD
-        O["cloud/ operator.yaml<br/>Has: String replace logic"] -->|"bazel build"| T_BUILD
-    end
-
-    T_BUILD -->|"Pushed to"| REG[(Container Registry)]
-    REG -->|"Pulled at deploy time"| Phase2
-
-    subgraph Phase2 [Phase 2: Deploy Time - Cluster]
-        APP["App CRD"] -.->|"Pulls"| T_DEPLOY["App Chart Package (.tgz)"]
-        AR["AppRollout CRD"] -->|"Targets"| APP
-        AR -->|"Configures runtime overrides"| C["values-cloud.yaml"]
-        
-        T_DEPLOY -->|"Extracted by"| CAC["chart-assignment-controller"]
-        C -->|"Injected into"| CAC
-        
-        CAC -->|"Evaluates operator.yaml<br/>Substitutes CR variables"| G1["Final Manifests"]
-        CAC -->|"Evaluates Additional Resources<br/>Resolves Go tags natively"| G2["Final Additional Manifests"]
-    end
-```
-
-### File Reference
-
-#### Build-Time Files (Phase 1)
-* `BUILD.bazel`: Renders the upstream helm chart and packages everything into an `app_chart` tarball.
-* `victoriametrics-cloudmetrics-cloud.values.yaml`: Build-time helm values. It configures the core components but contains pseudo-variables (e.g., `$CR_VICTORIAMETRICS_CLOUDMETRICS_VMSTORAGE_RESOURCES_OBJECT: REMOVE_ME`) to bypass strict Helm array/object schema validation.
-* **Intermediate Artifact**: An internal YAML file generated by `helm_template` and bundled into the `app_chart`. It still contains the `$CR_...` pseudo-variables.
-
-#### Deploy-Time Files (Phase 2)
-* **App CRD**: The resource pointing to the `app_chart` tarball in the registry.
-* **AppRollout CRD**: The orchestrating resource that provisions runtime overrides (replicas, scaling limits, retention times) via the `values-cloud.yaml` structure.
-* `values-cloud.yaml`: The runtime configuration payload injected by the AppRollout.
-* `cloud/victoriametrics-cloudmetrics-operator.yaml`: The deployment script (Go `text/template`). Executed by the `chart-assignment-controller`, it reads the Intermediate Artifact and substitutes the `$CR_...` pseudo-variables with the structured data from `values-cloud.yaml`. This is where pseudo-variables cease to exist.
-
-#### Additional Resources
-These natively authored YAMLs reside in the `cloud/` directory and are bundled into the App Chart package. They do NOT contain pseudo-variables. Instead, they use standard Go text/template tags (e.g., `{{ .Values.domain }}`). The `chart-assignment-controller` evaluates them natively alongside `operator.yaml` using the data injected from `values-cloud.yaml`.
-* `cloud/victoriametrics-cloudmetrics-ingress.yaml`: Ingress definition exposing the `vmselect` UI/API behind OAuth2 proxy authentication.
-* `cloud/victoriametrics-cloudmetrics-read-http-route.yaml`: Gateway API `HTTPRoute` for modern secured access to `vmselect`.
-* `cloud/victoriametrics-cloudmetrics-write-http-route.yaml`: Gateway API `HTTPRoute` and `SecurityPolicy` for the token-vendor protected robot write route `/victoriametrics-robotmetrics-write`, forwarding to `vmagent-central` (or `vminsert-vmc` when it is disabled).
-* `cloud/base-alerts.yaml`: Prometheus alerting rules specific to cloud infrastructure.
 ### Accessing the Cloudmetrics UI
 
-You can securely access the internal cluster metrics and dashboards through the authenticated Ingress / Gateway endpoints:
-
 * **VMUI (Query Dashboard):** `https://<domain>/victoriametrics/cloud/select/0/vmui/`
-* **Active Alerts Dashboard:** `https://<domain>/victoriametrics/cloud/vmalert/` (Web UI tabs at `/victoriametrics/cloud/vmalert/vmalert/groups` and `/victoriametrics/cloud/vmalert/vmalert/alerts`)
-* **VMAgent Dashboard & Scrape Targets:** `https://<domain>/victoriametrics/cloud/vmagent/` and `https://<domain>/victoriametrics/cloud/vmagent/targets`
+* **Active Alerts Dashboard:** `https://<domain>/victoriametrics/cloud/vmalert/`
+* **Cloud Scraper (`vmagent-vmc`):** `https://<domain>/victoriametrics/cloud/vmagent/`
+* **Central Fan-out (`vmagent-central`):** `https://<domain>/victoriametrics/cloud/vmagent-central/`

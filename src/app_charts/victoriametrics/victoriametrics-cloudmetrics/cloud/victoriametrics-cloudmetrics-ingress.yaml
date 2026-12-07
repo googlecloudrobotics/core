@@ -73,7 +73,7 @@ spec:
             port:
               number: {{ $vmagentPort }}
       {{- if $centralEnabled }}
-      # Central aggregation vmagent status / stream aggregation UI
+      # Central fan-out vmagent status UI
       - path: {{ $centralPathPrefix }}
         pathType: Prefix
         backend:
