@@ -32,7 +32,9 @@ run_parallel(
 
 # Apps whose charts are pushed to an OCI registry instead of being inlined
 # in their App CR. Each entry must set `repository` on app().
-REMOTE_APPS = []
+REMOTE_APPS = [
+    "grafana"
+]
 
 run_parallel(
     name = "push-charts",

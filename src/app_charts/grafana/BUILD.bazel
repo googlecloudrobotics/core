@@ -16,5 +16,6 @@ app(
     charts = [
         ":grafana-cloud",
     ],
+    repository = "oci://us-docker.pkg.dev/cloud-robotics-releases/charts",
     visibility = ["//visibility:public"],
 )
