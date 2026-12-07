@@ -89,7 +89,7 @@ assert_contains "${out}" "regex: debug_.*" "inlineRelabelConfig"
 assert_contains "${out}" "https://www.endpoints.test-proj.cloud.goog/victoriametrics-robotmetrics-write/api/v1/write" "remoteWrite"
 echo "PASS: robot-ok"
 
-# 2. Native VMAgent HPA and PDB.
+# 2. Native VMAgent HPA.
 cat > "${TMPDIR_TEST}/robot-hpa.yaml" <<'EOF'
 robot:
   name: robot-hpa
@@ -105,17 +105,25 @@ vmagent:
             target:
               type: Utilization
               averageUtilization: 75
-    podDisruptionBudget:
-      minAvailable: 1
 EOF
 out="$(render_ok robot-hpa "${TMPDIR_TEST}/robot-hpa.yaml")"
 assert_contains "${out}" "shardCount: 1" "robot hpa init shardCount"
 assert_contains "${out}" "maxReplicas: 4" "robot hpa maxReplicas"
-assert_contains "${out}" "minAvailable: 1" "robot pdb"
 assert_contains "${out}" "cpu: 100m" "robot default cpu request for HPA"
 echo "PASS: robot-hpa"
 
 # 3. Negative guardrails: invalid replicaCount/shardCount, hpa conflicts, streamAggr variants.
+cat > "${TMPDIR_TEST}/bad-hpa-pdb.yaml" <<'EOF'
+robot: {name: r1}
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+    podDisruptionBudget:
+      minAvailable: 1
+EOF
+render_fail bad-hpa-pdb "${TMPDIR_TEST}/bad-hpa-pdb.yaml" "vmagent.spec.podDisruptionBudget cannot be used on sharded/HPA vmagent-vmr"
 cat > "${TMPDIR_TEST}/bad-replicas-0.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:

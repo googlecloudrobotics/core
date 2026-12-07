@@ -58,6 +58,9 @@
 {{- end }}
 {{- $vmagentPDBMap := $vmagentSpec.podDisruptionBudget | default dict -}}
 {{- if $vmagentPDBMap }}
+  {{- if and (or $vmagentHPAMap (not (kindIs "invalid" $vmagentSpec.shardCount))) (lt (int ($vmagentSpec.replicaCount | default 1)) 2) }}
+    {{- fail "victoriametrics-robotmetrics: vmagent.spec.podDisruptionBudget cannot be used on sharded/HPA vmagent-vmr with replicaCount < 2 (vm-operator creates per-shard PDBs, leaving disruptionsAllowed=0 and blocking node drains)." }}
+  {{- end }}
   {{- $formattedPDB := toYaml $vmagentPDBMap | nindent 4 -}}
   {{- $data = $data | replace "$CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_PDB_OBJECT: REMOVE_ME" (trimPrefix "    " (trimPrefix "\n" $formattedPDB)) -}}
 {{- else }}
