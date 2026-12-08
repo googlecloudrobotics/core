@@ -310,6 +310,22 @@
   {{- $data = $data | replace "  podDisruptionBudget:\n    $CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_PDB_OBJECT: REMOVE_ME\n" "" -}}
 {{- end }}
 
+{{- /* Collector-side relabeling and stream aggregation on vmagent-vmc. */ -}}
+{{- $vmagentStreamAggrMap := $vmagentSpec.streamAggrConfig | default dict -}}
+{{- $inlineRelabelList := $vmagentSpec.inlineRelabelConfig | default list -}}
+{{- if $inlineRelabelList }}
+  {{- $formattedInlineRelabel := toYaml $inlineRelabelList | nindent 2 -}}
+  {{- $data = $data | replace "- $CR_VICTORIAMETRICS_CLOUDMETRICS_INLINE_RELABEL_CONFIG_OBJECT: REMOVE_ME" (trimPrefix "  " (trimPrefix "\n" $formattedInlineRelabel)) -}}
+{{- else }}
+  {{- $data = $data | replace "  inlineRelabelConfig:\n  - $CR_VICTORIAMETRICS_CLOUDMETRICS_INLINE_RELABEL_CONFIG_OBJECT: REMOVE_ME\n" "" -}}
+{{- end }}
+{{- if $vmagentStreamAggrMap }}
+  {{- $formattedStreamAggr := toYaml $vmagentStreamAggrMap | nindent 4 -}}
+  {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_STREAM_AGGR_CONFIG_OBJECT: REMOVE_ME" (trimPrefix "    " (trimPrefix "\n" $formattedStreamAggr)) -}}
+{{- else }}
+  {{- $data = $data | replace "  streamAggrConfig:\n    $CR_VICTORIAMETRICS_CLOUDMETRICS_STREAM_AGGR_CONFIG_OBJECT: REMOVE_ME\n" "" -}}
+{{- end }}
+
 # Inject Alertmanager notifiers if configured
 {{- $notifiersList := list -}}
 {{- if .Values.vmalert }}
