@@ -69,7 +69,16 @@ assert_contains() {
   fi
 }
 
-# 1. Default robot render + inlineRelabelConfig + remoteWrite.
+assert_not_contains() {
+  local file="$1"
+  local pattern="$2"
+  local desc="$3"
+  if grep -qF -- "${pattern}" "${file}"; then
+    fail "${desc}: unexpectedly found '${pattern}'"
+  fi
+}
+
+# 1. Default robot render + inlineRelabelConfig + remoteWrite + metrics-server.
 cat > "${TMPDIR_TEST}/robot-ok.yaml" <<'EOF'
 robot:
   name: robot-alpha
@@ -87,7 +96,34 @@ assert_contains "${out}" "robot: robot-alpha" "robot externalLabels"
 assert_contains "${out}" "cluster: robot-alpha" "cluster externalLabels"
 assert_contains "${out}" "regex: debug_.*" "inlineRelabelConfig"
 assert_contains "${out}" "https://www.endpoints.test-proj.cloud.goog/victoriametrics-robotmetrics-write/api/v1/write" "remoteWrite"
+assert_contains "${out}" "name: v1beta1.metrics.k8s.io" "metrics-server APIService"
+assert_contains "${out}" "image: \"registry.k8s.io/metrics-server/metrics-server:v0.9.1\"" "metrics-server image"
+assert_contains "${out}" "--kubelet-insecure-tls" "metrics-server kubelet-insecure-tls"
+assert_contains "${out}" "name: metrics-server-auth-reader" "metrics-server kube-system RoleBinding"
 echo "PASS: robot-ok"
+
+# 1b. metrics-server opt-out and TLS toggle.
+cat > "${TMPDIR_TEST}/robot-no-metrics-server.yaml" <<'EOF'
+robot:
+  name: robot-gke-sim
+metricsServer:
+  enabled: false
+EOF
+out="$(render_ok robot-no-metrics-server "${TMPDIR_TEST}/robot-no-metrics-server.yaml")"
+assert_not_contains "${out}" "v1beta1.metrics.k8s.io" "metrics-server disabled APIService"
+assert_not_contains "${out}" "name: metrics-server" "metrics-server disabled Deployment"
+echo "PASS: robot-no-metrics-server"
+
+cat > "${TMPDIR_TEST}/robot-metrics-server-strict-tls.yaml" <<'EOF'
+robot:
+  name: robot-tls
+metricsServer:
+  kubeletInsecureTls: false
+EOF
+out="$(render_ok robot-metrics-server-strict-tls "${TMPDIR_TEST}/robot-metrics-server-strict-tls.yaml")"
+assert_contains "${out}" "name: v1beta1.metrics.k8s.io" "metrics-server strict TLS APIService"
+assert_not_contains "${out}" "--kubelet-insecure-tls" "metrics-server strict TLS omits insecure flag"
+echo "PASS: robot-metrics-server-strict-tls"
 
 # 2. Native VMAgent HPA.
 cat > "${TMPDIR_TEST}/robot-hpa.yaml" <<'EOF'
