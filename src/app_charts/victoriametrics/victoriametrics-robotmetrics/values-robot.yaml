@@ -34,3 +34,23 @@ vmagent:
   allowed_bytes: "200MB"
   memory_request: "512Mi"
   memory_limit: "512Mi"
+
+# Kubernetes Metrics Server (v1beta1.metrics.k8s.io) for robot clusters.
+# Replaces legacy prometheus-adapter (which required a local Prometheus server)
+# so HPA work on robots. Set enabled: false if the robot cluster already 
+# provides metrics.k8s.io.
+metricsServer:
+  enabled: true
+  image:
+    repository: registry.k8s.io/metrics-server/metrics-server
+    tag: v0.9.1
+  # Robot kubelets use self-signed serving certificates (no serverTLSBootstrap).
+  kubeletInsecureTls: true
+  resources:
+    requests:
+      cpu: "25m"
+      memory: "64Mi"
+    limits:
+      cpu: "200m"
+      memory: "256Mi"
+  extraArgs: []

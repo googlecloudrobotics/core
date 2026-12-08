@@ -2,7 +2,7 @@
 
 ## Overview
 
-`victoriametrics-robotmetrics` is a **robot-only** app. It deploys `vmagent-vmr` on each robot (horizontally autoscalable via native `VMAgent` `spec.hpa` / `spec.shardCount`), plus `kube-state-metrics`, `prometheus-node-exporter` and `smartctl-exporter`.
+`victoriametrics-robotmetrics` is a **robot-only** app. It deploys `vmagent-vmr` on each robot (horizontally autoscalable via native `VMAgent` `spec.hpa` / `spec.shardCount`), plus `metrics-server` (`v1beta1.metrics.k8s.io` for HPA / `kubectl top`), `kube-state-metrics`, `prometheus-node-exporter` and `smartctl-exporter`.
 
 `vmagent-vmr` scrapes every ServiceMonitor/PodMonitor on the robot, buffers on disk (`vmagent.max_disk_usage`), and remote-writes over TLS to the project's write route `/victoriametrics-robotmetrics-write`. That route, and everything behind it, belongs to [`victoriametrics-cloudmetrics`](../victoriametrics-cloudmetrics/README.md):
 
@@ -26,7 +26,7 @@ Robot metrics are queried in the cloudmetrics vmcluster, filtered by the `robot`
 * `vmagent.spec.remoteWrite` (or `victoriametrics_robotmetrics_remote_write_url`): the cloud write route, e.g. `https://www.endpoints.<project>.cloud.goog/victoriametrics-robotmetrics-write/api/v1/write`, plus the auth sidecars and volumes (`vmagent.spec.containers`, `initContainers`, `volumes`, `volumeMounts`).
 * `vmagent.spec.inlineRelabelConfig`: baseline relabeling applied to everything the robot sends (`-remoteWrite.relabelConfig`).
 * `vmagent.spec.externalLabels`: `robot` and `cluster` are set from `robot.name`.
-* Scrape selectors, `extraArgs`, `resources`, `hpa`, `podDisruptionBudget`, `nodeSelector`, `tolerations`, and `prometheus-node-exporter.*`.
+* Scrape selectors, `extraArgs`, `resources`, `hpa`, `podDisruptionBudget`, `nodeSelector`, `tolerations`, `prometheus-node-exporter.*`, and `metricsServer.*` (`enabled` defaults to `true`, `kubeletInsecureTls` defaults to `true`).
 
 The chart refuses to render:
 
