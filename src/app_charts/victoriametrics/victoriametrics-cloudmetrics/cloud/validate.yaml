@@ -71,6 +71,35 @@
 {{- end }}
 {{- $pdbChecks = append $pdbChecks (dict "prefix" "vmagent.spec" "pdb" $vmagentPDBMap "minPods" $vmagentReplicas "label" "replicaCount") -}}
 
+{{- $vmagentStreamAggrMap := $vmagentSpec.streamAggrConfig | default dict -}}
+{{- $vmagentHasStreamAggr := gt (len $vmagentStreamAggrMap) 0 -}}
+{{- range $k, $_ := ($vmagentSpec.extraArgs | default dict) }}
+  {{- if contains "streamAggr" $k }}
+    {{- $vmagentHasStreamAggr = true -}}
+  {{- end }}
+{{- end }}
+{{- range $rw := ($vmagentSpec.remoteWrite | default list) }}
+  {{- if and (kindIs "map" $rw) $rw.streamAggrConfig }}
+    {{- $vmagentHasStreamAggr = true -}}
+  {{- end }}
+{{- end }}
+{{- range $rw := ((.Values.vmagent | default dict).additionalRemoteWrites | default list) }}
+  {{- if and (kindIs "map" $rw) $rw.streamAggrConfig }}
+    {{- $vmagentHasStreamAggr = true -}}
+  {{- end }}
+{{- end }}
+{{- $vmagentCanShard := or (and $vmagentHPAMap (gt (int ($vmagentHPAMap.maxReplicas | default 0)) 1)) (and (not (kindIs "invalid" $vmagentSpec.shardCount)) (gt (int $vmagentSpec.shardCount) 1)) -}}
+{{- $vmagentMultiReplica := and (not (kindIs "invalid" $vmagentSpec.replicaCount)) (gt (int $vmagentSpec.replicaCount) 1) -}}
+{{- if and $vmagentHasStreamAggr $vmagentMultiReplica }}
+  {{- fail "victoriametrics-cloudmetrics: vmagent stream aggregation cannot be used with vmagent.spec.replicaCount > 1 (active-active replicas produce diverging counter aggregates)" }}
+{{- end }}
+{{- if and $vmagentHasStreamAggr $vmagentCanShard }}
+  {{- $shardByLabels := trim (toString (index ($vmagentSpec.extraArgs | default dict) "promscrape.cluster.shardByLabels" | default "")) -}}
+  {{- if not $shardByLabels }}
+    {{- fail "victoriametrics-cloudmetrics: vmagent stream aggregation with sharding/HPA (maxReplicas > 1 or shardCount > 1) requires vmagent.spec.extraArgs[\"promscrape.cluster.shardByLabels\"] (e.g. \"job,namespace,node\") so multi-pod services stay on one shard and do not emit colliding aggregated series" }}
+  {{- end }}
+{{- end }}
+
 {{- $central := .Values.vmagentCentral | default dict -}}
 {{- $centralEnabled := include "victoriametrics-cloudmetrics.centralEnabled" . -}}
 {{- if $centralEnabled }}

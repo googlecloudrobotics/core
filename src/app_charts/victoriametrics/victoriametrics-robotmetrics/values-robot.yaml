@@ -11,6 +11,7 @@ vmagent:
     hpa: {}
     podDisruptionBudget: {}
     inlineRelabelConfig: []
+    streamAggrConfig: {}
     serviceScrapeSelector: {}
     serviceScrapeNamespaceSelector: {}
     podScrapeSelector: {}

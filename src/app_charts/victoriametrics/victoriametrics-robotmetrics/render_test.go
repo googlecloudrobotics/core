@@ -183,6 +183,87 @@ vmagent:
 	})
 }
 
+func TestRobotStreamAggr(t *testing.T) {
+	t.Parallel()
+
+	t.Run("hpa_with_shard_by_labels", func(t *testing.T) {
+		t.Parallel()
+		docs := robotChart.RenderOK(t, `
+robot:
+  name: robot-aggr
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+      metrics:
+        - type: Resource
+          resource:
+            name: cpu
+            target:
+              type: Utilization
+              averageUtilization: 75
+    extraArgs:
+      promscrape.cluster.shardByLabels: "job,namespace,node"
+    streamAggrConfig:
+      dropInput: false
+      keepInput: false
+      enableWindows: true
+      rules:
+        - match: 'grpc_io_server_completed_rpcs'
+          interval: 30s
+          without: [pod, instance]
+          outputs: [total_prometheus]
+          keep_metric_names: true
+`)
+		vmagent := charttest.FindDoc(t, docs, "VMAgent", "vmr")
+		extraArgs := charttest.MustStringMap(t, vmagent.Object, "spec", "extraArgs")
+		if got, want := extraArgs["promscrape.cluster.shardByLabels"], "job,namespace,node"; got != want {
+			t.Errorf("VMAgent/vmr shardByLabels = %q, want %q", got, want)
+		}
+		if got := charttest.MustBool(t, vmagent.Object, "spec", "streamAggrConfig", "enableWindows"); !got {
+			t.Errorf("VMAgent/vmr streamAggrConfig.enableWindows = %v, want true", got)
+		}
+		rules := charttest.MustSlice(t, vmagent.Object, "spec", "streamAggrConfig", "rules")
+		rule0, ok := rules[0].(map[string]any)
+		if !ok {
+			t.Fatalf("streamAggrConfig.rules[0] unexpected type %T", rules[0])
+		}
+		var outputs []string
+		for _, o := range charttest.MustSlice(t, rule0, "outputs") {
+			if s, ok := o.(string); ok {
+				outputs = append(outputs, s)
+			}
+		}
+		if !slices.Contains(outputs, "total_prometheus") {
+			t.Errorf("VMAgent/vmr streamAggrConfig.rules[0].outputs = %v, want total_prometheus", outputs)
+		}
+	})
+
+	t.Run("single_shard_without_shard_by_labels", func(t *testing.T) {
+		t.Parallel()
+		docs := robotChart.RenderOK(t, `
+robot:
+  name: robot-single
+vmagent:
+  spec:
+    streamAggrConfig:
+      dropInput: false
+      keepInput: false
+      rules:
+        - match: 'grpc_io_server_completed_rpcs'
+          interval: 30s
+          without: [pod, instance]
+          outputs: [total_prometheus]
+`)
+		vmagent := charttest.FindDoc(t, docs, "VMAgent", "vmr")
+		rules := charttest.MustSlice(t, vmagent.Object, "spec", "streamAggrConfig", "rules")
+		if len(rules) != 1 {
+			t.Errorf("VMAgent/vmr streamAggrConfig.rules len = %d, want 1", len(rules))
+		}
+	})
+}
+
 func TestValidationGuardrails(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -297,51 +378,69 @@ vmagent:
 			wantErr: "vmagent.spec.hpa.minReplicas must be >= 1, got 0.",
 		},
 		{
-			name: "bad-stream-spec",
+			name: "bad-hpa-stream-spec",
 			values: `
 robot: {name: r1}
 vmagent:
   spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
     streamAggrConfig:
-      rules: []
+      rules:
+        - match: 'foo'
+          interval: 30s
+          outputs: [total_prometheus]
 `,
-			wantErr: "stream aggregation runs on the central cloud vmagent",
+			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
 		},
 		{
-			name: "bad-stream-arg",
+			name: "bad-hpa-stream-arg",
 			values: `
 robot: {name: r1}
 vmagent:
   spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
     extraArgs:
       remoteWrite.streamAggr.config: /etc/aggr.yaml
 `,
-			wantErr: "not allowed on robots",
+			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
 		},
 		{
-			name: "bad-stream-rw",
+			name: "bad-hpa-stream-rw",
 			values: `
 robot: {name: r1}
 vmagent:
   spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
     remoteWrite:
       - url: https://example.com/write
         streamAggrConfig:
-          rules: []
+          rules:
+            - match: 'foo'
+              interval: 30s
+              outputs: [total_prometheus]
 `,
-			wantErr: "remoteWrite[0].streamAggrConfig is not allowed on robots",
+			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
 		},
 		{
-			name: "bad-stream-additional-rw",
+			name: "bad-replicas-stream",
 			values: `
 robot: {name: r1}
 vmagent:
-  additionalRemoteWrites:
-    - url: https://example.com/write
-      streamAggrConfig:
-        rules: []
+  spec:
+    replicaCount: 2
+    streamAggrConfig:
+      rules:
+        - match: 'foo'
+          interval: 30s
+          outputs: [total_prometheus]
 `,
-			wantErr: "additionalRemoteWrites[0].streamAggrConfig is not allowed on robots",
+			wantErr: "vmagent stream aggregation cannot be used with vmagent.spec.replicaCount > 1",
 		},
 	}
 
