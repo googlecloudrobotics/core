@@ -255,6 +255,66 @@ awk 'BEGIN{RS="\n---"} /kind: VMAgent/ && /name: central/ {found_vmagent=1; if (
   || fail "hpa-all: expected separate VMAgent/central (without spec.podDisruptionBudget) and PodDisruptionBudget/vmagent-central docs"
 echo "PASS: hpa-all"
 
+# 5b. Collector-side inlineRelabelConfig + streamAggrConfig on HPA-sharded vmagent-vmc with shardByLabels.
+cat > "${TMPDIR_TEST}/vmagent-stream-aggr-hpa.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+      metrics:
+        - type: Resource
+          resource:
+            name: cpu
+            target:
+              type: Utilization
+              averageUtilization: 75
+    extraArgs:
+      promscrape.cluster.shardByLabels: "job,namespace,node"
+    inlineRelabelConfig:
+      - sourceLabels: [__name__]
+        regex: "prober_probe_.*"
+        action: drop
+    streamAggrConfig:
+      dropInput: false
+      keepInput: false
+      enableWindows: true
+      rules:
+        - match: 'envoy_cluster_upstream_rq_total'
+          interval: 30s
+          without: [pod, instance]
+          outputs: [total_prometheus]
+          keep_metric_names: true
+EOF
+out="$(render_ok vmagent-stream-aggr-hpa "${TMPDIR_TEST}/vmagent-stream-aggr-hpa.yaml")"
+assert_contains "${out}" "promscrape.cluster.shardByLabels: job,namespace,node" "vmagent shardByLabels"
+assert_contains "${out}" "regex: prober_probe_.*" "vmagent inlineRelabelConfig"
+assert_contains "${out}" "streamAggrConfig:" "vmagent streamAggrConfig"
+assert_contains "${out}" "total_prometheus" "vmagent streamAggr output"
+assert_contains "${out}" "enableWindows: true" "vmagent streamAggr enableWindows"
+echo "PASS: vmagent-stream-aggr-hpa"
+
+# 5c. Single-shard vmagent-vmc streamAggrConfig works without shardByLabels.
+cat > "${TMPDIR_TEST}/vmagent-stream-aggr-single.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    streamAggrConfig:
+      dropInput: false
+      keepInput: false
+      rules:
+        - match: 'envoy_cluster_upstream_rq_total'
+          interval: 30s
+          without: [pod, instance]
+          outputs: [total_prometheus]
+EOF
+out="$(render_ok vmagent-stream-aggr-single "${TMPDIR_TEST}/vmagent-stream-aggr-single.yaml")"
+assert_contains "${out}" "streamAggrConfig:" "single-shard vmagent streamAggrConfig"
+echo "PASS: vmagent-stream-aggr-single"
+
 # 6. Negative guardrails.
 cat > "${TMPDIR_TEST}/bad-vmstorage-hpa.yaml" <<'EOF'
 domain: example.com
@@ -315,6 +375,50 @@ vmagent:
       minAvailable: 1
 EOF
 render_fail bad-vmagent-hpa-pdb "${TMPDIR_TEST}/bad-vmagent-hpa-pdb.yaml" "vmagent.spec.podDisruptionBudget cannot be used on sharded/HPA vmagent-vmc"
+
+cat > "${TMPDIR_TEST}/bad-vmagent-hpa-stream-no-shard-by.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+    streamAggrConfig:
+      rules:
+        - match: 'foo'
+          interval: 30s
+          outputs: [total_prometheus]
+EOF
+render_fail bad-vmagent-hpa-stream-no-shard-by "${TMPDIR_TEST}/bad-vmagent-hpa-stream-no-shard-by.yaml" 'requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]'
+
+cat > "${TMPDIR_TEST}/bad-vmagent-shards-stream-no-shard-by.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    shardCount: 2
+    streamAggrConfig:
+      rules:
+        - match: 'foo'
+          interval: 30s
+          outputs: [total_prometheus]
+EOF
+render_fail bad-vmagent-shards-stream-no-shard-by "${TMPDIR_TEST}/bad-vmagent-shards-stream-no-shard-by.yaml" 'requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]'
+
+cat > "${TMPDIR_TEST}/bad-vmagent-replicas-stream.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    replicaCount: 2
+    streamAggrConfig:
+      rules:
+        - match: 'foo'
+          interval: 30s
+          outputs: [total_prometheus]
+EOF
+render_fail bad-vmagent-replicas-stream "${TMPDIR_TEST}/bad-vmagent-replicas-stream.yaml" "vmagent stream aggregation cannot be used with vmagent.spec.replicaCount > 1"
 
 cat > "${TMPDIR_TEST}/bad-central-hpa-pdb-min1.yaml" <<'EOF'
 domain: example.com

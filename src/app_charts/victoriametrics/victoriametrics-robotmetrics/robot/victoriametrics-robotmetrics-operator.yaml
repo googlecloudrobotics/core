@@ -66,32 +66,51 @@
 {{- else }}
   {{- $data = $data | replace "  podDisruptionBudget:\n    $CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_PDB_OBJECT: REMOVE_ME\n" "" -}}
 {{- end }}
-{{- if $vmagentSpec.streamAggrConfig }}
-  {{- fail "victoriametrics-robotmetrics: stream aggregation runs on the central cloud vmagent (vmagent-central), not on robots. Set vmagentCentral.streamAggrConfig or vmagentCentral.externalRemoteWrites[].streamAggrConfig in the victoriametrics-cloudmetrics values." }}
-{{- end }}
-{{- range $k, $v := ($vmagentSpec.extraArgs | default dict) }}
+{{- /* Collector-side stream aggregation on vmagent-vmr (intra-robot aggregation). */ -}}
+{{- $vmagentStreamAggrMap := $vmagentSpec.streamAggrConfig | default dict -}}
+{{- $vmagentHasStreamAggr := gt (len $vmagentStreamAggrMap) 0 -}}
+{{- range $k, $_ := ($vmagentSpec.extraArgs | default dict) }}
   {{- if contains "streamAggr" $k }}
-    {{- fail (printf "victoriametrics-robotmetrics: vmagent.spec.extraArgs.%s is not allowed on robots; stream aggregation runs on the central cloud vmagent (vmagent-central)." $k) }}
+    {{- $vmagentHasStreamAggr = true -}}
   {{- end }}
 {{- end }}
-{{- range $i, $rw := ($vmagentSpec.remoteWrite | default list) }}
+{{- range $rw := ($vmagentSpec.remoteWrite | default list) }}
   {{- if and (kindIs "map" $rw) $rw.streamAggrConfig }}
-    {{- fail (printf "victoriametrics-robotmetrics: vmagent.spec.remoteWrite[%d].streamAggrConfig is not allowed on robots; stream aggregation runs on the central cloud vmagent (vmagent-central)." $i) }}
+    {{- $vmagentHasStreamAggr = true -}}
   {{- end }}
 {{- end }}
-{{- range $i, $rw := ($vmagentValues.additionalRemoteWrites | default list) }}
+{{- range $rw := ($vmagentValues.additionalRemoteWrites | default list) }}
   {{- if and (kindIs "map" $rw) $rw.streamAggrConfig }}
-    {{- fail (printf "victoriametrics-robotmetrics: vmagent.additionalRemoteWrites[%d].streamAggrConfig is not allowed on robots; stream aggregation runs on the central cloud vmagent (vmagent-central)." $i) }}
+    {{- $vmagentHasStreamAggr = true -}}
+  {{- end }}
+{{- end }}
+{{- $vmagentCanShard := or (and $vmagentHPAMap (gt (int ($vmagentHPAMap.maxReplicas | default 0)) 1)) (and (not (kindIs "invalid" $vmagentSpec.shardCount)) (gt (int $vmagentSpec.shardCount) 1)) -}}
+{{- $vmagentMultiReplica := and (not (kindIs "invalid" $vmagentSpec.replicaCount)) (gt (int $vmagentSpec.replicaCount) 1) -}}
+{{- if $vmagentHasStreamAggr }}
+  {{- if $vmagentMultiReplica }}
+    {{- fail "victoriametrics-robotmetrics: vmagent stream aggregation cannot be used with vmagent.spec.replicaCount > 1 (active-active replicas produce diverging counter aggregates)." }}
+  {{- end }}
+  {{- if $vmagentCanShard }}
+    {{- $shardByLabels := trim (toString (dig "extraArgs" "promscrape.cluster.shardByLabels" "" $vmagentSpec)) -}}
+    {{- if not $shardByLabels }}
+      {{- fail "victoriametrics-robotmetrics: vmagent stream aggregation with sharding/HPA (maxReplicas > 1 or shardCount > 1) requires vmagent.spec.extraArgs[\"promscrape.cluster.shardByLabels\"] (e.g. \"job,namespace,node\") so multi-pod services stay on one shard and do not emit colliding aggregated series." }}
+    {{- end }}
   {{- end }}
 {{- end }}
 
-{{- /* Baseline relabeling on the scraper (-remoteWrite.relabelConfig). */ -}}
+{{- /* Baseline relabeling and stream aggregation on the scraper (-remoteWrite.relabelConfig / -remoteWrite.streamAggr.config). */ -}}
 {{- $inlineRelabelList := $vmagentSpec.inlineRelabelConfig | default list -}}
 {{- if $inlineRelabelList }}
   {{- $formattedInlineRelabel := toYaml $inlineRelabelList | nindent 2 -}}
   {{- $data = $data | replace "- $CR_VICTORIAMETRICS_ROBOTMETRICS_INLINE_RELABEL_CONFIG_OBJECT: REMOVE_ME" (trimPrefix "  " (trimPrefix "\n" $formattedInlineRelabel)) -}}
 {{- else }}
   {{- $data = $data | replace "  inlineRelabelConfig:\n  - $CR_VICTORIAMETRICS_ROBOTMETRICS_INLINE_RELABEL_CONFIG_OBJECT: REMOVE_ME\n" "" -}}
+{{- end }}
+{{- if $vmagentStreamAggrMap }}
+  {{- $formattedStreamAggr := toYaml $vmagentStreamAggrMap | nindent 4 -}}
+  {{- $data = $data | replace "$CR_VICTORIAMETRICS_ROBOTMETRICS_STREAM_AGGR_CONFIG_OBJECT: REMOVE_ME" (trimPrefix "    " (trimPrefix "\n" $formattedStreamAggr)) -}}
+{{- else }}
+  {{- $data = $data | replace "  streamAggrConfig:\n    $CR_VICTORIAMETRICS_ROBOTMETRICS_STREAM_AGGR_CONFIG_OBJECT: REMOVE_ME\n" "" -}}
 {{- end }}
 
 {{- $vmagentPort := 8429 -}}

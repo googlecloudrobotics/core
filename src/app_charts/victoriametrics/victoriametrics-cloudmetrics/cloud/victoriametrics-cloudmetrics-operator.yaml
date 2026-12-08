@@ -370,6 +370,51 @@
   {{- $data = $data | replace "  podDisruptionBudget:\n    $CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_PDB_OBJECT: REMOVE_ME\n" "" -}}
 {{- end }}
 
+{{- /* Collector-side relabeling and stream aggregation on vmagent-vmc. */ -}}
+{{- $vmagentStreamAggrMap := $vmagentSpec.streamAggrConfig | default dict -}}
+{{- $vmagentHasStreamAggr := gt (len $vmagentStreamAggrMap) 0 -}}
+{{- range $k, $_ := ($vmagentSpec.extraArgs | default dict) }}
+  {{- if contains "streamAggr" $k }}
+    {{- $vmagentHasStreamAggr = true -}}
+  {{- end }}
+{{- end }}
+{{- range $rw := ($vmagentSpec.remoteWrite | default list) }}
+  {{- if and (kindIs "map" $rw) $rw.streamAggrConfig }}
+    {{- $vmagentHasStreamAggr = true -}}
+  {{- end }}
+{{- end }}
+{{- range $rw := ((.Values.vmagent | default dict).additionalRemoteWrites | default list) }}
+  {{- if and (kindIs "map" $rw) $rw.streamAggrConfig }}
+    {{- $vmagentHasStreamAggr = true -}}
+  {{- end }}
+{{- end }}
+{{- $vmagentCanShard := or (and $vmagentHPAMap (gt (int ($vmagentHPAMap.maxReplicas | default 0)) 1)) (and (not (kindIs "invalid" $vmagentSpec.shardCount)) (gt (int $vmagentSpec.shardCount) 1)) -}}
+{{- $vmagentMultiReplica := and (not (kindIs "invalid" $vmagentSpec.replicaCount)) (gt (int $vmagentSpec.replicaCount) 1) -}}
+{{- if $vmagentHasStreamAggr }}
+  {{- if $vmagentMultiReplica }}
+    {{- fail "victoriametrics-cloudmetrics: vmagent stream aggregation cannot be used with vmagent.spec.replicaCount > 1 (active-active replicas produce diverging counter aggregates)" }}
+  {{- end }}
+  {{- if $vmagentCanShard }}
+    {{- $shardByLabels := trim (toString (dig "extraArgs" "promscrape.cluster.shardByLabels" "" $vmagentSpec)) -}}
+    {{- if not $shardByLabels }}
+      {{- fail "victoriametrics-cloudmetrics: vmagent stream aggregation with sharding/HPA (maxReplicas > 1 or shardCount > 1) requires vmagent.spec.extraArgs[\"promscrape.cluster.shardByLabels\"] (e.g. \"job,namespace,node\") so multi-pod services stay on one shard and do not emit colliding aggregated series" }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- $inlineRelabelList := $vmagentSpec.inlineRelabelConfig | default list -}}
+{{- if $inlineRelabelList }}
+  {{- $formattedInlineRelabel := toYaml $inlineRelabelList | nindent 2 -}}
+  {{- $data = $data | replace "- $CR_VICTORIAMETRICS_CLOUDMETRICS_INLINE_RELABEL_CONFIG_OBJECT: REMOVE_ME" (trimPrefix "  " (trimPrefix "\n" $formattedInlineRelabel)) -}}
+{{- else }}
+  {{- $data = $data | replace "  inlineRelabelConfig:\n  - $CR_VICTORIAMETRICS_CLOUDMETRICS_INLINE_RELABEL_CONFIG_OBJECT: REMOVE_ME\n" "" -}}
+{{- end }}
+{{- if $vmagentStreamAggrMap }}
+  {{- $formattedStreamAggr := toYaml $vmagentStreamAggrMap | nindent 4 -}}
+  {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_STREAM_AGGR_CONFIG_OBJECT: REMOVE_ME" (trimPrefix "    " (trimPrefix "\n" $formattedStreamAggr)) -}}
+{{- else }}
+  {{- $data = $data | replace "  streamAggrConfig:\n    $CR_VICTORIAMETRICS_CLOUDMETRICS_STREAM_AGGR_CONFIG_OBJECT: REMOVE_ME\n" "" -}}
+{{- end }}
+
 # Inject Alertmanager notifiers if configured
 {{- $notifiersList := list -}}
 {{- if .Values.vmalert }}
