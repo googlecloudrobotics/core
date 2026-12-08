@@ -293,12 +293,23 @@ function helm_region_shared {
   fi
 
 
+  local IS_PRIMARY_REGION="false"
+  if [[ "${CLUSTER_NAME}" = "${PROJECT_NAME}" ]]; then
+    IS_PRIMARY_REGION="true"
+  fi
+  local HAS_ADDITIONAL_REGIONS="false"
+  if (( ${#ADDITIONAL_REGIONS[@]} > 0 )); then
+    HAS_ADDITIONAL_REGIONS="true"
+  fi
+
   local values
   values=(
     --set-string "domain=${CLUSTER_DOMAIN}"
     --set-string "ingress_ip=${INGRESS_IP}"
     --set-string "project=${GCP_PROJECT_ID}"
     --set-string "region=${CLUSTER_REGION}"
+    --set-string "is_primary_region=${IS_PRIMARY_REGION}"
+    --set-string "has_additional_regions=${HAS_ADDITIONAL_REGIONS}"
     --set-string "registry=${SOURCE_CONTAINER_REGISTRY}"
     --set-string "owner_email=${CLOUD_ROBOTICS_OWNER_EMAIL}"
     --set-string "app_management=${APP_MANAGEMENT}"
@@ -333,14 +344,23 @@ function helm_region_shared {
     | ${SYNK_COMMAND} --context "${CLUSTER_CONTEXT}" apply base-cloud -n ${BASE_NAMESPACE} -f - \
     || die "Synk failed for base-cloud"
 
-  # This is the main region. Only run this here!
-  if [[ "${CLUSTER_NAME}" = "${PROJECT_NAME}" ]]; then
-    echo "installing platform-apps-cloud to ${CLOUD_ROBOTICS_CTX}..."
-    ${HELM_COMMAND} --kube-context "${CLUSTER_CONTEXT}" template platform-apps-cloud "${values[@]}" \
-        ./bazel-bin/src/app_charts/platform-apps/platform-apps-cloud.tgz \
-      | ${SYNK_COMMAND} --context "${CLUSTER_CONTEXT}" apply platform-apps-cloud -f - \
-      || die "Synk failed for platform-apps-cloud"
+  # Install all platform App CRs in the primary region; in additional-region
+  # clusters install only vm-operator and vm-cloudmetrics so they scrape locally
+  # and remote-write to the primary vmcluster via MCS without activating
+  # primary-only apps (e.g. token-vendor, prometheus).
+  local platform_apps_args=()
+  if [[ "${CLUSTER_NAME}" != "${PROJECT_NAME}" ]]; then
+    platform_apps_args=(
+      -s templates/victoriametrics-operator.yaml
+      -s templates/victoriametrics-cloudmetrics.yaml
+    )
   fi
+  echo "installing platform-apps-cloud to ${CLUSTER_CONTEXT}..."
+  ${HELM_COMMAND} --kube-context "${CLUSTER_CONTEXT}" template platform-apps-cloud "${values[@]}" \
+      "${platform_apps_args[@]}" \
+      ./bazel-bin/src/app_charts/platform-apps/platform-apps-cloud.tgz \
+    | ${SYNK_COMMAND} --context "${CLUSTER_CONTEXT}" apply platform-apps-cloud -f - \
+    || die "Synk failed for platform-apps-cloud"
 }
 
 function helm_main_region {
