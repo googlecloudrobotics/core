@@ -2,6 +2,10 @@ domain: "example.com"
 ingress_ip: ""
 project: "my-gcp-project"
 region: "us-north1-a"
+# Cluster topology flags injected automatically by deploy.sh and forwarded via
+# app-rollout-controller --params into every cloud ChartAssignment.
+is_primary_region: "true"
+has_additional_regions: "false"
 deploy_environment: "GCP"
 registry: "gcr.io/my-gcp-project"
 owner_email: "info@example.com"

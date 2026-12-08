@@ -75,6 +75,11 @@ project: test-project
 	if got := charttest.MustString(t, rw0, "url"); got != wantURL {
 		t.Errorf("VMAgent/vmc remoteWrite[0].url = %q, want %q", got, wantURL)
 	}
+	charttest.AssertNoKind(t, docs, "ServiceExport")
+	extLabels := charttest.MustStringMap(t, vmagentVMC.Object, "spec", "externalLabels")
+	if _, exists := extLabels["cluster"]; exists {
+		t.Errorf("single-cluster default unexpectedly injected cluster label: %v", extLabels)
+	}
 }
 
 func TestCentralDisabled(t *testing.T) {
@@ -489,6 +494,138 @@ vmagent:
 		rules := charttest.MustSlice(t, vmagent.Object, "spec", "streamAggrConfig", "rules")
 		if len(rules) != 1 {
 			t.Errorf("VMAgent/vmc streamAggrConfig.rules len = %d, want 1", len(rules))
+		}
+	})
+}
+
+func TestMultiRegion(t *testing.T) {
+	t.Parallel()
+
+	t.Run("primary_with_additional_regions", func(t *testing.T) {
+		t.Parallel()
+		docs := cloudChart.RenderOK(t, `
+domain: portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: us-central1
+is_primary_region: true
+has_additional_regions: true
+vmagent:
+  spec:
+    externalLabels:
+      project_id: intrinsic-portal-dev
+`)
+		se := charttest.FindDoc(t, docs, "ServiceExport", "vmagent-central")
+		if got, want := se.GetAPIVersion(), "net.gke.io/v1"; got != want {
+			t.Errorf("ServiceExport/vmagent-central apiVersion = %q, want %q", got, want)
+		}
+		if got, want := se.GetNamespace(), "app-victoriametrics-cloudmetrics"; got != want {
+			t.Errorf("ServiceExport/vmagent-central namespace = %q, want %q", got, want)
+		}
+		vmagent := charttest.FindDoc(t, docs, "VMAgent", "vmc")
+		extLabels := charttest.MustStringMap(t, vmagent.Object, "spec", "externalLabels")
+		if got, want := extLabels["cluster"], "cloud"; got != want {
+			t.Errorf("VMAgent/vmc externalLabels[cluster] = %q, want %q", got, want)
+		}
+		if got, want := extLabels["region"], "us-central1"; got != want {
+			t.Errorf("VMAgent/vmc externalLabels[region] = %q, want %q", got, want)
+		}
+		rws := charttest.MustSlice(t, vmagent.Object, "spec", "remoteWrite")
+		rw0, ok := rws[0].(map[string]any)
+		if !ok {
+			t.Fatalf("remoteWrite[0] unexpected type %T", rws[0])
+		}
+		wantURL := "http://vmagent-central.app-victoriametrics-cloudmetrics.svc.cluster.local:8429/victoriametrics/cloud/vmagent-central/api/v1/write"
+		if got := charttest.MustString(t, rw0, "url"); got != wantURL {
+			t.Errorf("multi-region primary remoteWrite[0].url = %q, want %q", got, wantURL)
+		}
+	})
+
+	t.Run("primary_no_central_exports_vminsert", func(t *testing.T) {
+		t.Parallel()
+		docs := cloudChart.RenderOK(t, `
+domain: portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: us-central1
+is_primary_region: true
+has_additional_regions: true
+vmagentCentral:
+  enabled: false
+`)
+		se := charttest.FindDoc(t, docs, "ServiceExport", "vminsert-vmc")
+		if got, want := se.GetNamespace(), "app-victoriametrics-cloudmetrics"; got != want {
+			t.Errorf("ServiceExport/vminsert-vmc namespace = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("secondary_region", func(t *testing.T) {
+		t.Parallel()
+		docs := cloudChart.RenderOK(t, `
+domain: europe-west1.portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: europe-west1
+is_primary_region: false
+has_additional_regions: true
+vmagentCentral:
+  enabled: true
+  statefulMode: false
+  hpa:
+    minReplicas: 2
+    maxReplicas: 10
+vmagent:
+  spec:
+    externalLabels:
+      project_id: intrinsic-portal-dev
+`)
+		vmagent := charttest.FindDoc(t, docs, "VMAgent", "vmc")
+		rws := charttest.MustSlice(t, vmagent.Object, "spec", "remoteWrite")
+		rw0, ok := rws[0].(map[string]any)
+		if !ok {
+			t.Fatalf("remoteWrite[0] unexpected type %T", rws[0])
+		}
+		wantURL := "http://vmagent-central.app-victoriametrics-cloudmetrics.svc.clusterset.local:8429/victoriametrics/cloud/vmagent-central/api/v1/write"
+		if got := charttest.MustString(t, rw0, "url"); got != wantURL {
+			t.Errorf("secondary remoteWrite[0].url = %q, want %q", got, wantURL)
+		}
+		extLabels := charttest.MustStringMap(t, vmagent.Object, "spec", "externalLabels")
+		if got, want := extLabels["cluster"], "cloud-europe-west1"; got != want {
+			t.Errorf("secondary externalLabels[cluster] = %q, want %q", got, want)
+		}
+		if got, want := extLabels["region"], "europe-west1"; got != want {
+			t.Errorf("secondary externalLabels[region] = %q, want %q", got, want)
+		}
+		charttest.FindDoc(t, docs, "Deployment", "vmc-kube-state-metrics")
+		charttest.FindDoc(t, docs, "DaemonSet", "vmc-prometheus-node-exporter")
+		charttest.AssertNoDoc(t, docs, "VMAgent", "central")
+		for _, kind := range []string{"VMCluster", "VMAlert", "StorageClass", "PrometheusRule", "Ingress", "HTTPRoute", "SecurityPolicy", "ServiceExport"} {
+			charttest.AssertNoKind(t, docs, kind)
+		}
+		for _, doc := range docs {
+			if strings.Contains(doc.GetName(), "sync-job") {
+				t.Errorf("secondary region unexpectedly emitted sync-job %s/%s", doc.GetKind(), doc.GetName())
+			}
+		}
+	})
+
+	t.Run("secondary_region_no_central", func(t *testing.T) {
+		t.Parallel()
+		docs := cloudChart.RenderOK(t, `
+domain: europe-west1.portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: europe-west1
+is_primary_region: false
+has_additional_regions: true
+vmagentCentral:
+  enabled: false
+`)
+		vmagent := charttest.FindDoc(t, docs, "VMAgent", "vmc")
+		rws := charttest.MustSlice(t, vmagent.Object, "spec", "remoteWrite")
+		rw0, ok := rws[0].(map[string]any)
+		if !ok {
+			t.Fatalf("remoteWrite[0] unexpected type %T", rws[0])
+		}
+		wantURL := "http://vminsert-vmc.app-victoriametrics-cloudmetrics.svc.clusterset.local:8480/insert/0/prometheus/api/v1/write"
+		if got := charttest.MustString(t, rw0, "url"); got != wantURL {
+			t.Errorf("secondary no-central remoteWrite[0].url = %q, want %q", got, wantURL)
 		}
 	})
 }
@@ -1044,6 +1181,16 @@ vmagentCentral:
         key: t
 `,
 			wantErr: "set only one of bearerTokenFile, bearerTokenSecret, basicAuth or oauth2",
+		},
+		{
+			name: "bad-secondary-no-region",
+			values: `
+domain: europe-west1.portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: ""
+is_primary_region: false
+`,
+			wantErr: "secondary region requires region or vmagent.spec.externalLabels.cluster",
 		},
 	}
 

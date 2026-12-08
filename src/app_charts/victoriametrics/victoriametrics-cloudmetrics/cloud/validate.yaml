@@ -100,6 +100,15 @@
   {{- end }}
 {{- end }}
 
+{{- $isSecondary := include "victoriametrics-cloudmetrics.isSecondary" . -}}
+{{- if $isSecondary }}
+  {{- $extLabels := $vmagentSpec.externalLabels | default dict -}}
+  {{- $regionVal := trim (toString (.Values.region | default "")) -}}
+  {{- if and (not (hasKey $extLabels "cluster")) (not $regionVal) }}
+    {{- fail "victoriametrics-cloudmetrics: secondary region requires region or vmagent.spec.externalLabels.cluster" }}
+  {{- end }}
+{{- end }}
+
 {{- $central := .Values.vmagentCentral | default dict -}}
 {{- $centralEnabled := include "victoriametrics-cloudmetrics.centralEnabled" . -}}
 {{- if $centralEnabled }}
