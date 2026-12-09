@@ -50,6 +50,7 @@
 {{- else }}
   {{- $data = $data | replace "  podDisruptionBudget:\n    $CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_PDB_OBJECT: REMOVE_ME\n" "" -}}
 {{- end }}
+
 {{- /* Baseline relabeling and stream aggregation on the scraper (-remoteWrite.relabelConfig / -remoteWrite.streamAggr.config). */ -}}
 {{- $vmagentStreamAggrMap := $vmagentSpec.streamAggrConfig | default dict -}}
 {{- $inlineRelabelList := $vmagentSpec.inlineRelabelConfig | default list -}}

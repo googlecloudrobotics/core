@@ -888,14 +888,17 @@
 {{- $parts := splitList "\n---\n# Source: " (printf "\n%s" $data) -}}
 {{- $newData := "" -}}
 {{- $vmcAgentTag := "" -}}
-{{- $centralImageTagOverride := dig "image" "tag" "" $central -}}
+{{- $centralImageTagOverride := ($central.image | default dict).tag | default "" -}}
 {{- range $part := $parts -}}
   {{- if (trim $part) }}
     {{- if not (and (not $nodeExporterEnabled) (contains "app.kubernetes.io/name: prometheus-node-exporter" $part)) }}
       {{- if and $centralEnabled (not $centralImageTagOverride) (not $vmcAgentTag) (contains "kind: VMAgent" $part) }}
         {{- $doc := fromYaml (printf "# Source: %s" $part) -}}
-        {{- if and (eq (toString $doc.kind) "VMAgent") (eq (toString (dig "metadata" "name" "" $doc)) "vmc") }}
-          {{- $vmcAgentTag = toString (dig "spec" "image" "tag" "" $doc) -}}
+        {{- $docMeta := $doc.metadata | default dict -}}
+        {{- $docSpec := $doc.spec | default dict -}}
+        {{- $docImage := $docSpec.image | default dict -}}
+        {{- if and (eq (toString $doc.kind) "VMAgent") (eq (toString ($docMeta.name | default "")) "vmc") }}
+          {{- $vmcAgentTag = toString ($docImage.tag | default "") -}}
         {{- end }}
       {{- end }}
       {{- $newData = printf "%s\n---\n# Source: %s" $newData $part -}}
