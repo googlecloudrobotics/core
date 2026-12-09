@@ -95,6 +95,8 @@
   in-cluster Prometheus all write to it; it writes to vminsert-vmc and to every
   vmagentCentral.externalRemoteWrites entry.
 */ -}}
+{{- $isSecondary := include "victoriametrics-cloudmetrics.isSecondary" . -}}
+{{- $mcsExportEnabled := include "victoriametrics-cloudmetrics.mcsExportEnabled" . -}}
 {{- $central := .Values.vmagentCentral | default dict -}}
 {{- /* The path prefix is fixed: the ingress and HTTPRoutes depend on it. */ -}}
 {{- $centralEnabled := include "victoriametrics-cloudmetrics.centralEnabled" . -}}
@@ -137,13 +139,13 @@
 
 {{- /*
   Primary vmagent-vmc remoteWrite URL: victoriametrics_cloudmetrics_remote_write_url
-  if set, else the central vmagent when enabled, else vminsert-vmc directly.
+  if set, else writeTargetService over svc.clusterset.local (GKE MCS) on secondary
+  regions or svc.cluster.local on the primary region.
 */ -}}
-{{- $remoteWriteURL := $vminsertWriteURL -}}
+{{- $clusterDomain := ternary "svc.clusterset.local" "svc.cluster.local" (ne $isSecondary "") -}}
+{{- $remoteWriteURL := printf "http://%s.%s.%s:%s%sapi/v1/write" (include "victoriametrics-cloudmetrics.writeTargetService" .) .Release.Namespace $clusterDomain (include "victoriametrics-cloudmetrics.writeTargetPort" .) (include "victoriametrics-cloudmetrics.writeTargetPathPrefix" .) -}}
 {{- if .Values.victoriametrics_cloudmetrics_remote_write_url -}}
   {{- $remoteWriteURL = toString .Values.victoriametrics_cloudmetrics_remote_write_url -}}
-{{- else if $centralEnabled -}}
-  {{- $remoteWriteURL = printf "http://vmagent-central.%s.svc.cluster.local:%s%s/api/v1/write" .Release.Namespace $centralPort $centralPathPrefix -}}
 {{- end -}}
 {{- $data = $data | replace "\"${CR_VICTORIAMETRICS_CLOUDMETRICS_REMOTE_WRITE_URL}\"" (quote $remoteWriteURL) -}}
 {{- $data = $data | replace "${CR_VICTORIAMETRICS_CLOUDMETRICS_REMOTE_WRITE_URL}" (quote $remoteWriteURL) -}}
@@ -911,8 +913,24 @@
 {{- if .Values.vmagent }}
   {{- if .Values.vmagent.spec }}
     {{- if .Values.vmagent.spec.externalLabels }}
-      {{- $externalLabelsMap = .Values.vmagent.spec.externalLabels -}}
+      {{- $externalLabelsMap = deepCopy .Values.vmagent.spec.externalLabels -}}
     {{- end }}
+  {{- end }}
+{{- end }}
+{{- if or $isSecondary $mcsExportEnabled }}
+  {{- $regionVal := trim (toString (.Values.region | default "")) -}}
+  {{- if not (hasKey $externalLabelsMap "cluster") }}
+    {{- if $isSecondary }}
+      {{- if not $regionVal }}
+        {{- fail "victoriametrics-cloudmetrics: secondary region requires region or vmagent.spec.externalLabels.cluster" }}
+      {{- end }}
+      {{- $_ := set $externalLabelsMap "cluster" (printf "cloud-%s" $regionVal) -}}
+    {{- else }}
+      {{- $_ := set $externalLabelsMap "cluster" "cloud" -}}
+    {{- end }}
+  {{- end }}
+  {{- if and $regionVal (not (hasKey $externalLabelsMap "region")) }}
+    {{- $_ := set $externalLabelsMap "region" $regionVal -}}
   {{- end }}
 {{- end }}
 {{- if $externalLabelsMap }}
@@ -989,7 +1007,13 @@
 {{- $centralImageTagOverride := ($central.image | default dict).tag | default "" -}}
 {{- range $part := $parts -}}
   {{- if (trim $part) }}
-    {{- if not (and (not $nodeExporterEnabled) (contains "app.kubernetes.io/name: prometheus-node-exporter" $part)) }}
+    {{- $skipDoc := and (not $nodeExporterEnabled) (contains "app.kubernetes.io/name: prometheus-node-exporter" $part) -}}
+    {{- if and $isSecondary (not $skipDoc) }}
+      {{- if or (contains "\nkind: VMCluster\n" $part) (contains "\nkind: VMAlert\n" $part) (contains "app.kubernetes.io/component: syncJob" $part) }}
+        {{- $skipDoc = true -}}
+      {{- end }}
+    {{- end }}
+    {{- if not $skipDoc }}
       {{- if and $centralEnabled (not $centralImageTagOverride) (not $vmcAgentTag) (contains "kind: VMAgent" $part) }}
         {{- $doc := fromYaml (printf "# Source: %s" $part) -}}
         {{- $docMeta := $doc.metadata | default dict -}}

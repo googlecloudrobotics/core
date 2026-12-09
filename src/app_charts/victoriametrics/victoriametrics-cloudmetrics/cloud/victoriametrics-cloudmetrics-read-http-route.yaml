@@ -1,3 +1,4 @@
+{{- if not (include "victoriametrics-cloudmetrics.isSecondary" .) }}
 {{- $vmselectPort := 8481 -}}
 {{- $vmagentPort := 8429 -}}
 {{- $vmalertPort := 8080 -}}
@@ -159,3 +160,4 @@ spec:
         {{- end }}
         port: {{ .Values.victoriametrics_cloudmetrics_auth_backend.port }}
     {{- end }}
+{{- end }}

@@ -1,0 +1,13 @@
+{{- if include "victoriametrics-cloudmetrics.mcsExportEnabled" . }}
+{{- $targetService := include "victoriametrics-cloudmetrics.writeTargetService" . -}}
+# Export the primary cluster's VictoriaMetrics write target over GKE Multi-Cluster
+# Services (MCS) so non-primary region clusters in the same fleet/VPC can remote-write
+# to {{ $targetService }}.{{ .Release.Namespace }}.svc.clusterset.local.
+apiVersion: net.gke.io/v1
+kind: ServiceExport
+metadata:
+  name: {{ $targetService }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+{{- end }}

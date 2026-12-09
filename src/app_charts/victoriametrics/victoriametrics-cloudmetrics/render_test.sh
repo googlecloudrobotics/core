@@ -90,6 +90,8 @@ assert_contains "${out}" "replacePrefixMatch: /victoriametrics/cloud/vmagent-cen
 assert_contains "${out}" "storageClassName: victoriametrics-cloudmetrics-cloud-ssd" "default storageClassName"
 assert_contains "${out}" "rewrite ^/victoriametrics/robots/vmagent(/.*)?\$ /victoriametrics/cloud/vmagent-central\$1 redirect;" "default ingress regex"
 assert_contains "${out}" "http://vmagent-central.app-victoriametrics-cloudmetrics.svc.cluster.local:8429/victoriametrics/cloud/vmagent-central/api/v1/write" "default vmagent-vmc target"
+assert_not_contains "${out}" "kind: ServiceExport" "default must not emit ServiceExport"
+assert_not_contains "${out}" "cluster: cloud" "single-cluster default must not auto-inject cluster label"
 echo "PASS: default"
 
 # 2. vmagentCentral.enabled: false with empty vminsert.port falls back to vminsert-vmc:8480.
@@ -315,6 +317,87 @@ out="$(render_ok vmagent-stream-aggr-single "${TMPDIR_TEST}/vmagent-stream-aggr-
 assert_contains "${out}" "streamAggrConfig:" "single-shard vmagent streamAggrConfig"
 echo "PASS: vmagent-stream-aggr-single"
 
+# 5d. Multi-region primary (is_primary_region=true, has_additional_regions=true):
+# exports vmagent-central via MCS and stamps cluster=cloud + region.
+cat > "${TMPDIR_TEST}/multi-region-primary.yaml" <<'EOF'
+domain: portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: us-central1
+is_primary_region: true
+has_additional_regions: true
+vmagent:
+  spec:
+    externalLabels:
+      project_id: intrinsic-portal-dev
+EOF
+out="$(render_ok multi-region-primary "${TMPDIR_TEST}/multi-region-primary.yaml")"
+awk 'BEGIN{RS="\n---"} /apiVersion: net.gke.io\/v1/ && /kind: ServiceExport/ && /name: vmagent-central/ && /namespace: app-victoriametrics-cloudmetrics/ {found=1} END{exit !found}' "${out}" \
+  || fail "multi-region-primary: expected net.gke.io/v1 ServiceExport/vmagent-central"
+assert_contains "${out}" "cluster: cloud" "multi-region-primary cluster label"
+assert_contains "${out}" "region: us-central1" "multi-region-primary region label"
+assert_contains "${out}" "http://vmagent-central.app-victoriametrics-cloudmetrics.svc.cluster.local:8429/victoriametrics/cloud/vmagent-central/api/v1/write" "multi-region-primary writes locally"
+echo "PASS: multi-region-primary"
+
+# 5e. Multi-region primary with vmagentCentral.enabled=false exports vminsert-vmc.
+cat > "${TMPDIR_TEST}/multi-region-primary-no-central.yaml" <<'EOF'
+domain: portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: us-central1
+is_primary_region: true
+has_additional_regions: true
+vmagentCentral:
+  enabled: false
+EOF
+out="$(render_ok multi-region-primary-no-central "${TMPDIR_TEST}/multi-region-primary-no-central.yaml")"
+awk 'BEGIN{RS="\n---"} /kind: ServiceExport/ && /name: vminsert-vmc/ && /namespace: app-victoriametrics-cloudmetrics/ {found=1} END{exit !found}' "${out}" \
+  || fail "multi-region-primary-no-central: expected ServiceExport/vminsert-vmc"
+echo "PASS: multi-region-primary-no-central"
+
+# 5f. Secondary region (is_primary_region=false) receiving full AppRollout values:
+# omits primary-only components and pipes vmagent-vmc to primary via GKE MCS.
+cat > "${TMPDIR_TEST}/secondary-region.yaml" <<'EOF'
+domain: europe-west1.portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: europe-west1
+is_primary_region: false
+has_additional_regions: true
+vmagentCentral:
+  enabled: true
+  statefulMode: false
+  hpa:
+    minReplicas: 2
+    maxReplicas: 10
+vmagent:
+  spec:
+    externalLabels:
+      project_id: intrinsic-portal-dev
+EOF
+out="$(render_ok secondary-region "${TMPDIR_TEST}/secondary-region.yaml")"
+assert_contains "${out}" "kind: VMAgent" "secondary-region deploys vmagent-vmc"
+assert_contains "${out}" "http://vmagent-central.app-victoriametrics-cloudmetrics.svc.clusterset.local:8429/victoriametrics/cloud/vmagent-central/api/v1/write" "secondary-region MCS URL"
+assert_contains "${out}" "cluster: cloud-europe-west1" "secondary-region cluster label"
+assert_contains "${out}" "region: europe-west1" "secondary-region region label"
+assert_contains "${out}" "name: vmc-kube-state-metrics" "secondary-region KSM"
+assert_contains "${out}" "name: vmc-prometheus-node-exporter" "secondary-region node-exporter"
+for forbidden in "kind: VMCluster" "kind: VMAlert" "name: central" "vmc-sync-job" "kind: StorageClass" "kind: PrometheusRule" "kind: Ingress" "kind: HTTPRoute" "kind: SecurityPolicy" "kind: ServiceExport"; do
+  assert_not_contains "${out}" "${forbidden}" "secondary-region omits ${forbidden}"
+done
+echo "PASS: secondary-region"
+
+# 5g. Secondary region with vmagentCentral.enabled=false targets vminsert-vmc via MCS.
+cat > "${TMPDIR_TEST}/secondary-region-no-central.yaml" <<'EOF'
+domain: europe-west1.portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: europe-west1
+is_primary_region: false
+has_additional_regions: true
+vmagentCentral:
+  enabled: false
+EOF
+out="$(render_ok secondary-region-no-central "${TMPDIR_TEST}/secondary-region-no-central.yaml")"
+assert_contains "${out}" "http://vminsert-vmc.app-victoriametrics-cloudmetrics.svc.clusterset.local:8480/insert/0/prometheus/api/v1/write" "secondary-region-no-central MCS vminsert URL"
+echo "PASS: secondary-region-no-central"
+
 # 6. Negative guardrails.
 cat > "${TMPDIR_TEST}/bad-vmstorage-hpa.yaml" <<'EOF'
 domain: example.com
@@ -516,5 +599,13 @@ vmagentCentral:
         key: t
 EOF
 render_fail bad-mixed-auth "${TMPDIR_TEST}/bad-mixed-auth.yaml" "set only one of bearerTokenFile, bearerTokenSecret, basicAuth or oauth2"
+
+cat > "${TMPDIR_TEST}/bad-secondary-no-region.yaml" <<'EOF'
+domain: europe-west1.portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: ""
+is_primary_region: false
+EOF
+render_fail bad-secondary-no-region "${TMPDIR_TEST}/bad-secondary-no-region.yaml" "secondary region requires region or vmagent.spec.externalLabels.cluster"
 
 echo "ALL CLOUDMETRICS RENDER TESTS PASSED"

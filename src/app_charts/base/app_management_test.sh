@@ -67,5 +67,19 @@ expect_app_installed "${HELM} template base-cloud ${CLOUD_BASE} --set-string app
 expect_app_not_installed "${HELM} template base-cloud ${CLOUD_BASE} --set-string app_management=false" "app-rollout-controller"
 expect_app_not_installed "${HELM} template base-cloud ${CLOUD_BASE} --set-string app_management=false" "chart-assignment-controller"
 
+# Verify multi-region cluster topology params propagate into app-rollout-controller --params.
+ar_template=$("${HELM}" template base-cloud "${CLOUD_BASE}" \
+  --set-string app_management=true \
+  --set-string is_primary_region=false \
+  --set-string has_additional_regions=true)
+if [[ "${ar_template}" != *"is_primary_region=false,"* ]] || [[ "${ar_template}" != *"has_additional_regions=true,"* ]]; then
+  test_failed "expected is_primary_region=false and has_additional_regions=true in app-rollout-controller --params"
+fi
+default_template=$("${HELM}" template base-cloud "${CLOUD_BASE}" --set-string app_management=true)
+if [[ "${default_template}" != *"is_primary_region=true,"* ]] || [[ "${default_template}" != *"has_additional_regions=false,"* ]]; then
+  test_failed "expected default is_primary_region=true and has_additional_regions=false in app-rollout-controller --params"
+fi
+test_passed "multi-region topology params propagated into app-rollout-controller"
+
 expect_app_installed "${HELM} template base-robot ${ROBOT_BASE} --set-string app_management=true" "chart-assignment-controller"
 expect_app_not_installed "${HELM} template base-robot ${ROBOT_BASE} --set-string app_management=false" "chart-assignment-controller"
