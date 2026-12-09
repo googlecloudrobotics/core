@@ -1225,3 +1225,105 @@ func TestExtractParentSpanContext_LegacyTraceID(t *testing.T) {
 		t.Errorf("Expected TraceID = 4bf92f3577b34da6a3ce929d0e0e4736, got %q", got)
 	}
 }
+
+func TestGenerateChartAssignments_MixedRemoteAndInline(t *testing.T) {
+	tests := []struct {
+		name      string
+		cloudComp apps.AppComponent
+		robotComp apps.AppComponent
+		wantCloud apps.AssignedChart
+		wantRobot apps.AssignedChart
+	}{
+		{
+			name:      "cloud remote, robot inline",
+			cloudComp: apps.AppComponent{Name: "my-app-cloud"},
+			robotComp: apps.AppComponent{Inline: "robot-tgz-b64"},
+			wantCloud: apps.AssignedChart{
+				Repository: "oci://example.com/charts",
+				Version:    "1.2.3",
+				Name:       "my-app-cloud",
+			},
+			wantRobot: apps.AssignedChart{
+				Inline: "robot-tgz-b64",
+			},
+		},
+		{
+			name:      "cloud inline, robot remote",
+			cloudComp: apps.AppComponent{Inline: "cloud-tgz-b64"},
+			robotComp: apps.AppComponent{Name: "my-app-robot"},
+			wantCloud: apps.AssignedChart{
+				Inline: "cloud-tgz-b64",
+			},
+			wantRobot: apps.AssignedChart{
+				Repository: "oci://example.com/charts",
+				Version:    "1.2.3",
+				Name:       "my-app-robot",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			app := apps.App{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "my-app",
+					Labels: map[string]string{
+						labelAppName:    "my-app",
+						labelAppVersion: "",
+					},
+				},
+				Spec: apps.AppSpec{
+					Repository: "oci://example.com/charts",
+					Version:    "1.2.3",
+					Components: apps.AppComponents{
+						Cloud: tc.cloudComp,
+						Robot: tc.robotComp,
+					},
+				},
+			}
+			robots := []registry.Robot{generateRobot("robot-1", nil)}
+			rollout := &apps.AppRollout{
+				ObjectMeta: metav1.ObjectMeta{Name: "my-rollout"},
+				Spec: apps.AppRolloutSpec{
+					AppName: "my-app",
+					Robots: []apps.AppRolloutSpecRobot{
+						{Selector: &apps.RobotSelector{Any: new(true)}},
+					},
+				},
+			}
+
+			cas, err := generateChartAssignments([]apps.App{app}, robots, rollout, chartutil.Values{})
+			if err != nil {
+				t.Fatalf("generateChartAssignments() error = %v", err)
+			}
+			if len(cas) != 2 {
+				t.Fatalf("Expected 2 ChartAssignments, got %d", len(cas))
+			}
+
+			byName := map[string]*apps.ChartAssignment{}
+			for _, ca := range cas {
+				byName[ca.Name] = ca
+			}
+
+			cloudCA := byName["my-rollout-cloud"]
+			if cloudCA == nil {
+				t.Fatalf("Missing cloud ChartAssignment")
+			}
+			gotCloud := cloudCA.Spec.Chart
+			gotCloud.Values = nil
+			if !reflect.DeepEqual(gotCloud, tc.wantCloud) {
+				t.Errorf("Cloud chart = %+v, want %+v", gotCloud, tc.wantCloud)
+			}
+
+			robotCA := byName["my-rollout-robot-robot-1"]
+			if robotCA == nil {
+				t.Fatalf("Missing robot ChartAssignment")
+			}
+			gotRobot := robotCA.Spec.Chart
+			gotRobot.Values = nil
+			if !reflect.DeepEqual(gotRobot, tc.wantRobot) {
+				t.Errorf("Robot chart = %+v, want %+v", gotRobot, tc.wantRobot)
+			}
+		})
+	}
+}

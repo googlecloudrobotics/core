@@ -35,10 +35,11 @@ cache_gcr_credentials(
     target = "push-cached-credentials",
 )
 
-# Apps whose charts are pushed to an OCI registry instead of being inlined
-# in their App CR. Each entry must set `repository` on app().
+# Apps with at least one chart pushed to an OCI registry instead of being
+# inlined in their App CR. Each entry must set `cloud_remote`/`robot_remote`
+# and `repository` on app().
 REMOTE_APPS = [
-    "grafana"
+    "grafana",
 ]
 
 run_parallel(

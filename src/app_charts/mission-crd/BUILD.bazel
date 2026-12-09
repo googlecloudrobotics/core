@@ -15,9 +15,7 @@ app_chart(
 
 app(
     name = "mission-crd",
-    charts = [
-        ":mission-crd-cloud",
-        ":mission-crd-robot",
-    ],
+    cloud_chart = ":mission-crd-cloud",
+    robot_chart = ":mission-crd-robot",
     visibility = ["//visibility:public"],
 )

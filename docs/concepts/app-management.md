@@ -41,14 +41,12 @@ metadata:
 spec:
   components:
     cloud:
-      chart:
-        inline: <base64>
+      inline: <base64>
     robot:
-      chart:
-        inline: <base64>
+      inline: <base64>
 ```
 
-Right now we only have bazel build rules to produce inline charts.
+Components can also mix sources within a single `App` (for example, `cloud` referencing a chart from `spec.repository` while `robot` remains `inline`). In Bazel, `app()` accepts `cloud_chart` and `robot_chart`, with `cloud_remote` / `robot_remote` and `repository` for remote charts.
 
 ## AppRollout Resource
 
