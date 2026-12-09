@@ -69,6 +69,8 @@ app_chart(
 app(
     name = "prometheus",
     cloud_chart = ":prometheus-cloud",
+    cloud_remote = True,
+    repository = "oci://us-docker.pkg.dev/cloud-robotics-releases/charts",
     robot_chart = ":prometheus-robot",
     visibility = ["//visibility:public"],
 )

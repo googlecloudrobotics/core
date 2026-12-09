@@ -40,6 +40,7 @@ cache_gcr_credentials(
 # and `repository` on app().
 REMOTE_APPS = [
     "grafana",
+    "prometheus",
 ]
 
 run_parallel(
