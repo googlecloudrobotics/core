@@ -69,7 +69,16 @@ assert_contains() {
   fi
 }
 
-# 1. Default robot render + inlineRelabelConfig + remoteWrite.
+assert_not_contains() {
+  local file="$1"
+  local pattern="$2"
+  local desc="$3"
+  if grep -qF -- "${pattern}" "${file}"; then
+    fail "${desc}: unexpectedly found '${pattern}'"
+  fi
+}
+
+# 1. Default robot render + inlineRelabelConfig + remoteWrite + metrics-server.
 cat > "${TMPDIR_TEST}/robot-ok.yaml" <<'EOF'
 robot:
   name: robot-alpha
@@ -87,32 +96,106 @@ assert_contains "${out}" "robot: robot-alpha" "robot externalLabels"
 assert_contains "${out}" "cluster: robot-alpha" "cluster externalLabels"
 assert_contains "${out}" "regex: debug_.*" "inlineRelabelConfig"
 assert_contains "${out}" "https://www.endpoints.test-proj.cloud.goog/victoriametrics-robotmetrics-write/api/v1/write" "remoteWrite"
+assert_contains "${out}" "name: v1beta1.metrics.k8s.io" "metrics-server APIService"
+assert_contains "${out}" "image: \"registry.k8s.io/metrics-server/metrics-server:v0.9.1\"" "metrics-server image"
+assert_contains "${out}" "--kubelet-insecure-tls" "metrics-server kubelet-insecure-tls"
+assert_contains "${out}" "name: metrics-server-auth-reader" "metrics-server kube-system RoleBinding"
 echo "PASS: robot-ok"
 
-# 2. Negative guardrails: replicaCount 0 and 2, shardCount, streamAggr variants.
+# 1b. metrics-server opt-out and TLS toggle.
+cat > "${TMPDIR_TEST}/robot-no-metrics-server.yaml" <<'EOF'
+robot:
+  name: robot-gke-sim
+metricsServer:
+  enabled: false
+EOF
+out="$(render_ok robot-no-metrics-server "${TMPDIR_TEST}/robot-no-metrics-server.yaml")"
+assert_not_contains "${out}" "v1beta1.metrics.k8s.io" "metrics-server disabled APIService"
+assert_not_contains "${out}" "name: metrics-server" "metrics-server disabled Deployment"
+echo "PASS: robot-no-metrics-server"
+
+cat > "${TMPDIR_TEST}/robot-metrics-server-strict-tls.yaml" <<'EOF'
+robot:
+  name: robot-tls
+metricsServer:
+  kubeletInsecureTls: false
+EOF
+out="$(render_ok robot-metrics-server-strict-tls "${TMPDIR_TEST}/robot-metrics-server-strict-tls.yaml")"
+assert_contains "${out}" "name: v1beta1.metrics.k8s.io" "metrics-server strict TLS APIService"
+assert_not_contains "${out}" "--kubelet-insecure-tls" "metrics-server strict TLS omits insecure flag"
+echo "PASS: robot-metrics-server-strict-tls"
+
+# 2. Native VMAgent HPA.
+cat > "${TMPDIR_TEST}/robot-hpa.yaml" <<'EOF'
+robot:
+  name: robot-hpa
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+      metrics:
+        - type: Resource
+          resource:
+            name: cpu
+            target:
+              type: Utilization
+              averageUtilization: 75
+EOF
+out="$(render_ok robot-hpa "${TMPDIR_TEST}/robot-hpa.yaml")"
+assert_contains "${out}" "shardCount: 1" "robot hpa init shardCount"
+assert_contains "${out}" "maxReplicas: 4" "robot hpa maxReplicas"
+assert_contains "${out}" "cpu: 100m" "robot default cpu request for HPA"
+echo "PASS: robot-hpa"
+
+# 3. Negative guardrails: invalid replicaCount/shardCount, hpa conflicts, streamAggr variants.
+cat > "${TMPDIR_TEST}/bad-hpa-pdb.yaml" <<'EOF'
+robot: {name: r1}
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+    podDisruptionBudget:
+      minAvailable: 1
+EOF
+render_fail bad-hpa-pdb "${TMPDIR_TEST}/bad-hpa-pdb.yaml" "vmagent.spec.podDisruptionBudget cannot be used on sharded/HPA vmagent-vmr"
 cat > "${TMPDIR_TEST}/bad-replicas-0.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:
   spec:
     replicaCount: 0
 EOF
-render_fail bad-replicas-0 "${TMPDIR_TEST}/bad-replicas-0.yaml" "unset vmagent.spec.replicaCount"
+render_fail bad-replicas-0 "${TMPDIR_TEST}/bad-replicas-0.yaml" "vmagent.spec.replicaCount must be >= 1"
 
-cat > "${TMPDIR_TEST}/bad-replicas-2.yaml" <<'EOF'
+cat > "${TMPDIR_TEST}/bad-shards-0.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:
   spec:
-    replicaCount: 2
+    shardCount: 0
 EOF
-render_fail bad-replicas-2 "${TMPDIR_TEST}/bad-replicas-2.yaml" "unset vmagent.spec.replicaCount"
+render_fail bad-shards-0 "${TMPDIR_TEST}/bad-shards-0.yaml" "vmagent.spec.shardCount must be >= 1"
 
-cat > "${TMPDIR_TEST}/bad-shards.yaml" <<'EOF'
+cat > "${TMPDIR_TEST}/bad-hpa-and-shards.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:
   spec:
     shardCount: 2
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
 EOF
-render_fail bad-shards "${TMPDIR_TEST}/bad-shards.yaml" "vmagent.spec.shardCount is not supported"
+render_fail bad-hpa-and-shards "${TMPDIR_TEST}/bad-hpa-and-shards.yaml" "do not set both vmagent.spec.hpa and vmagent.spec.shardCount"
+
+cat > "${TMPDIR_TEST}/bad-hpa-bounds.yaml" <<'EOF'
+robot: {name: r1}
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 4
+      maxReplicas: 2
+EOF
+render_fail bad-hpa-bounds "${TMPDIR_TEST}/bad-hpa-bounds.yaml" "maxReplicas (2) must be >= minReplicas (4)"
 
 cat > "${TMPDIR_TEST}/bad-stream-spec.yaml" <<'EOF'
 robot: {name: r1}

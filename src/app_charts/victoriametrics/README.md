@@ -47,7 +47,7 @@ flowchart TD
 
 ## Extra Objects & Autoscaling
 
-The `victoriametrics-cloudmetrics` and `victoriametrics-robotmetrics` charts support injecting arbitrary Kubernetes manifests (such as HPAs, VPAs, PodDisruptionBudgets, and custom scrapes) natively via the `extraObjects` value in `AppRollout`.
+Both charts plumb native VictoriaMetrics Operator `hpa` and `podDisruptionBudget` fields on `vmagent-vmr`, `vmagent-vmc`, `vmagent-central` (when `statefulMode: false` and no `streamAggrConfig`), `vminsert-vmc`, and `vmselect-vmc`, and also support injecting arbitrary Kubernetes manifests via `extraObjects` in `AppRollout`.
 
 ## Documentation
 
