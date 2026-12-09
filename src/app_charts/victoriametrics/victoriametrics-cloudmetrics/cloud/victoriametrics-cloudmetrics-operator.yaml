@@ -8,15 +8,17 @@
 {{- $vmselectPort := 8481 -}}
 {{- $vmagentPort := 8429 -}}
 {{- $vmalertPort := 8080 -}}
-{{- $vmclusterSpec := dig "spec" dict (.Values.vmcluster | default dict) -}}
+{{- $vmclusterSpec := (.Values.vmcluster | default dict).spec | default dict -}}
 {{- $vminsertSpec := $vmclusterSpec.vminsert | default dict -}}
 {{- $vmselectSpec := $vmclusterSpec.vmselect | default dict -}}
+{{- $vmstorageSpec := $vmclusterSpec.vmstorage | default dict -}}
+{{- $vmalertSpec := (.Values.vmalert | default dict).spec | default dict -}}
 {{- $vminsertHPAMap := $vminsertSpec.hpa | default dict -}}
 {{- $vmselectHPAMap := $vmselectSpec.hpa | default dict -}}
-{{- if dig "vmstorage" "hpa" nil $vmclusterSpec }}
+{{- if $vmstorageSpec.hpa }}
   {{- fail "victoriametrics-cloudmetrics: vmcluster.spec.vmstorage.hpa is not supported (HPA scale-down on stateful vmstorage StatefulSets orphans TSDB PVCs); use vmcluster.spec.vmstorage.replicaCount instead" }}
 {{- end }}
-{{- if dig "spec" "hpa" nil (.Values.vmalert | default dict) }}
+{{- if $vmalertSpec.hpa }}
   {{- fail "victoriametrics-cloudmetrics: vmalert.spec.hpa is not supported by the VMAlert CRD" }}
 {{- end }}
 {{- range $comp := list (dict "name" "vminsert" "hpa" $vminsertHPAMap) (dict "name" "vmselect" "hpa" $vmselectHPAMap) }}
@@ -316,7 +318,7 @@
 {{- end }}
 
 # Inject shardCount, replicaCount, hpa, and podDisruptionBudget for vmagent-vmc
-{{- $vmagentSpec := dig "spec" dict (.Values.vmagent | default dict) -}}
+{{- $vmagentSpec := (.Values.vmagent | default dict).spec | default dict -}}
 {{- $vmagentHPAMap := $vmagentSpec.hpa | default dict -}}
 {{- if and $vmagentHPAMap (not (kindIs "invalid" $vmagentSpec.shardCount)) }}
   {{- fail "victoriametrics-cloudmetrics: do not set both vmagent.spec.hpa and vmagent.spec.shardCount (VMAgent HPA manages spec.shardCount)" }}
@@ -395,7 +397,14 @@
     {{- fail "victoriametrics-cloudmetrics: vmagent stream aggregation cannot be used with vmagent.spec.replicaCount > 1 (active-active replicas produce diverging counter aggregates)" }}
   {{- end }}
   {{- if $vmagentCanShard }}
-    {{- $shardByLabels := trim (toString (dig "extraArgs" "promscrape.cluster.shardByLabels" "" $vmagentSpec)) -}}
+    {{- $vmagentExtraArgsForShard := $vmagentSpec.extraArgs | default dict -}}
+    {{- $shardByLabels := "" -}}
+    {{- if hasKey $vmagentExtraArgsForShard "promscrape.cluster.shardByLabels" -}}
+      {{- $rawShardBy := index $vmagentExtraArgsForShard "promscrape.cluster.shardByLabels" -}}
+      {{- if not (kindIs "invalid" $rawShardBy) -}}
+        {{- $shardByLabels = trim (toString $rawShardBy) -}}
+      {{- end -}}
+    {{- end -}}
     {{- if not $shardByLabels }}
       {{- fail "victoriametrics-cloudmetrics: vmagent stream aggregation with sharding/HPA (maxReplicas > 1 or shardCount > 1) requires vmagent.spec.extraArgs[\"promscrape.cluster.shardByLabels\"] (e.g. \"job,namespace,node\") so multi-pod services stay on one shard and do not emit colliding aggregated series" }}
     {{- end }}
@@ -977,14 +986,17 @@
 {{- $parts := splitList "\n---\n# Source: " (printf "\n%s" $data) -}}
 {{- $newData := "" -}}
 {{- $vmcAgentTag := "" -}}
-{{- $centralImageTagOverride := dig "image" "tag" "" $central -}}
+{{- $centralImageTagOverride := ($central.image | default dict).tag | default "" -}}
 {{- range $part := $parts -}}
   {{- if (trim $part) }}
     {{- if not (and (not $nodeExporterEnabled) (contains "app.kubernetes.io/name: prometheus-node-exporter" $part)) }}
       {{- if and $centralEnabled (not $centralImageTagOverride) (not $vmcAgentTag) (contains "kind: VMAgent" $part) }}
         {{- $doc := fromYaml (printf "# Source: %s" $part) -}}
-        {{- if and (eq (toString $doc.kind) "VMAgent") (eq (toString (dig "metadata" "name" "" $doc)) "vmc") }}
-          {{- $vmcAgentTag = toString (dig "spec" "image" "tag" "" $doc) -}}
+        {{- $docMeta := $doc.metadata | default dict -}}
+        {{- $docSpec := $doc.spec | default dict -}}
+        {{- $docImage := $docSpec.image | default dict -}}
+        {{- if and (eq (toString $doc.kind) "VMAgent") (eq (toString ($docMeta.name | default "")) "vmc") }}
+          {{- $vmcAgentTag = toString ($docImage.tag | default "") -}}
         {{- end }}
       {{- end }}
       {{- $newData = printf "%s\n---\n# Source: %s" $newData $part -}}

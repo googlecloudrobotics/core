@@ -91,7 +91,14 @@
     {{- fail "victoriametrics-robotmetrics: vmagent stream aggregation cannot be used with vmagent.spec.replicaCount > 1 (active-active replicas produce diverging counter aggregates)." }}
   {{- end }}
   {{- if $vmagentCanShard }}
-    {{- $shardByLabels := trim (toString (dig "extraArgs" "promscrape.cluster.shardByLabels" "" $vmagentSpec)) -}}
+    {{- $vmagentExtraArgsForShard := $vmagentSpec.extraArgs | default dict -}}
+    {{- $shardByLabels := "" -}}
+    {{- if hasKey $vmagentExtraArgsForShard "promscrape.cluster.shardByLabels" -}}
+      {{- $rawShardBy := index $vmagentExtraArgsForShard "promscrape.cluster.shardByLabels" -}}
+      {{- if not (kindIs "invalid" $rawShardBy) -}}
+        {{- $shardByLabels = trim (toString $rawShardBy) -}}
+      {{- end -}}
+    {{- end -}}
     {{- if not $shardByLabels }}
       {{- fail "victoriametrics-robotmetrics: vmagent stream aggregation with sharding/HPA (maxReplicas > 1 or shardCount > 1) requires vmagent.spec.extraArgs[\"promscrape.cluster.shardByLabels\"] (e.g. \"job,namespace,node\") so multi-pod services stay on one shard and do not emit colliding aggregated series." }}
     {{- end }}
