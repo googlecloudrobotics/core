@@ -22,3 +22,8 @@ build --bes_instance_name=robco-integration-test
 # Try to mitigate DEADLINE_EXCEEDED errors (b/346715839).
 # Remove experimental_ prefix when updating Bazel.
 build --experimental_build_event_upload_max_retries=8
+
+# Suppress noisy -Wdeprecated-attributes warnings in external C++ dependencies
+# (e.g. abseil-cpp compiled with newer Clang from hermetic-llvm).
+build --per_file_copt=external/.*@-Wno-deprecated-attributes
+build --host_per_file_copt=external/.*@-Wno-deprecated-attributes
