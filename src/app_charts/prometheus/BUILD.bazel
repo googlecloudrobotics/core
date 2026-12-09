@@ -9,21 +9,6 @@ helm_import(
 )
 
 helm_template(
-    name = "prometheus-operator-chart.cloud",
-    chart = ":prometheus-operator-chart",
-    opts = [
-        "--name-template",
-        "prom",
-        # The namespace will later be replaced with the actual one.
-        "--namespace",
-        "HELM-NAMESPACE",
-        "--kube-version",
-        "1.29.0",
-    ],
-    values = ["prometheus-cloud.values.yaml"],
-)
-
-helm_template(
     name = "prometheus-operator-chart.robot",
     chart = ":prometheus-operator-chart",
     opts = [
