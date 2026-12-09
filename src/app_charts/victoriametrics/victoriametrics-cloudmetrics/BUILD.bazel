@@ -30,9 +30,7 @@ app_chart(
 
 app(
     name = "victoriametrics-cloudmetrics",
-    charts = [
-        ":victoriametrics-cloudmetrics-cloud",
-    ],
+    cloud_chart = ":victoriametrics-cloudmetrics-cloud",
     visibility = ["//visibility:public"],
 )
 

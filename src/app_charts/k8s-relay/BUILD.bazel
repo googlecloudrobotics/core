@@ -15,9 +15,7 @@ app_chart(
 
 app(
     name = "k8s-relay",
-    charts = [
-        ":k8s-relay-cloud",
-        ":k8s-relay-robot",
-    ],
+    cloud_chart = ":k8s-relay-cloud",
+    robot_chart = ":k8s-relay-robot",
     visibility = ["//visibility:public"],
 )

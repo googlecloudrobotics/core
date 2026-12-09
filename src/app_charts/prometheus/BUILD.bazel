@@ -68,9 +68,7 @@ app_chart(
 
 app(
     name = "prometheus",
-    charts = [
-        ":prometheus-cloud",
-        ":prometheus-robot",
-    ],
+    cloud_chart = ":prometheus-cloud",
+    robot_chart = ":prometheus-robot",
     visibility = ["//visibility:public"],
 )

@@ -14,8 +14,6 @@ app_chart(
 
 app(
     name = "token-vendor",
-    charts = [
-        ":token-vendor-cloud",
-    ],
+    cloud_chart = ":token-vendor-cloud",
     visibility = ["//visibility:public"],
 )
