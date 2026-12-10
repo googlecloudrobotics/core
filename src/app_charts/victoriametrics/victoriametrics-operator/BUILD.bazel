@@ -40,9 +40,7 @@ app_chart(
 
 app(
     name = "victoriametrics-operator",
-    charts = [
-        ":victoriametrics-operator-cloud",
-        ":victoriametrics-operator-robot",
-    ],
+    cloud_chart = ":victoriametrics-operator-cloud",
+    robot_chart = ":victoriametrics-operator-robot",
     visibility = ["//visibility:public"],
 )

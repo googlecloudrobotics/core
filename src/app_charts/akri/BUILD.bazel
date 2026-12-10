@@ -34,8 +34,6 @@ app_chart(
 
 app(
     name = "akri",
-    charts = [
-        ":akri-robot",
-    ],
+    robot_chart = ":akri-robot",
     visibility = ["//visibility:public"],
 )

@@ -1,40 +1,3 @@
-# The default requests/limits are sufficient for small deployments with a few
-# robots. For a large deployment with ~30 robots, you might need ~2CPU and
-# ~12Gi mem.
-# TODO(rodrigoq): can we reduce this by updating prometheus?
-limits:
-  cpu: "2000m"
-  memory: "2Gi"
-
-# The default persistent disk size. You need to adjust this defeping your fleet
-# size and desired retention time.
-#
-# To compute the disk space required we used the formula in
-# https://devops.stackexchange.com/questions/9298/how-to-calculate-disk-space-required-by-prometheus-v2-2
-#
-# retention_time_seconds = 90 * 24 * 60 * 60
-# ingested_samples_per_second = avg(sum(rate(prometheus_tsdb_head_samples_appended_total[1d]))) = ~7000
-# bytes_per_sample = avg(sum(rate(prometheus_tsdb_compaction_chunk_size_bytes_sum[1d]) /
-#                            rate(prometheus_tsdb_compaction_chunk_samples_sum[1d]))) = ~1.0
-# needed_disk_space = retention_time_seconds * ingested_samples_per_second * bytes_per_sample = ~72G
-# Use a larger volume to account for future growth.
-requests:
-  storage: "200Gi"
-retention:
-  time: "90d"
-  # Keep in sync with the disksize above and keep some headroom to avoid alerts.
-  # Retention size should be at most 80-85% of total storage to account for  WAL, chunks, and filesystem overhead.
-  size: "160GB"
-
-# MetricRelabelConfigs to apply to samples after scraping, but before ingestion.
-prometheus:
-  prometheusSpec:
-    externalLabels: {}
-    nodeSelector: {}
-    tolerations: []
-  serviceMonitor:
-    metricRelabelings: []
-
 # Prometheus
 prom_ingress_auth_url: "http://oauth2-proxy.default.svc.cluster.local/apis/core.token-vendor/v1/token.verify"
 # Header modification for Envoy Gateway/HTTPRoutes support.
@@ -57,5 +20,187 @@ authProxy:
   - x-forwarded-host
   - apikey-token
   - x-server-name
-# Prometheus: Using ${} replacement
-prom_external_url: "https://${CLOUD_ROBOTICS_DOMAIN}/prometheus/"
+
+prometheus:
+  serviceMonitor:
+    metricRelabelings: []
+
+kube-prometheus-stack:
+  nameOverride: kube
+  fullnameOverride: kube
+
+  kubeTargetVersionOverride: "1.23.8"
+
+  # Alertmanagers have to be deployed individually by users.
+  alertmanager:
+    enabled: false
+
+  defaultRules:
+    rules:
+      kubeApiserver: false
+
+  prometheus:
+    prometheusSpec:
+      # Pick up all service monitors across all namespaces by default.
+      serviceMonitorNamespaceSelector:
+        matchExpressions:
+        - key: "non-existent-label-for-universal-matching"
+          operator: "DoesNotExist"
+      serviceMonitorSelectorNilUsesHelmValues: false
+
+      # Pick up all pod monitors across all namespaces by default.
+      podMonitorNamespaceSelector:
+        matchExpressions:
+        - key: "non-existent-label-for-universal-matching"
+          operator: "DoesNotExist"
+      podMonitorSelectorNilUsesHelmValues: false
+
+      # Pick up all rules across all namespaces by default.
+      ruleNamespaceSelector:
+        # Inverse selector selects everything
+        matchExpressions:
+        - key: "non-existent-label-for-universal-matching"
+          operator: "DoesNotExist"
+      ruleSelectorNilUsesHelmValues: false
+
+      scrapeClasses:
+      - name: default
+        default: true
+        relabelings:
+        - sourceLabels: [cluster]
+          regex: '^$'
+          targetLabel: cluster
+          replacement: "cloud-robotics"
+
+      externalUrl: "https://{{ .Values.global.domain }}/prometheus/"
+      # Keep in sync with the disksize below and keep some headroom to avoid alerts.
+      # Retention size should be at most 80-85% of total storage to account for  WAL, chunks, and filesystem overhead.
+      retention: "90d"
+      retentionSize: "160GB"
+      walCompression: true
+      resources:
+        # The default requests/limits are sufficient for small deployments with a few
+        # robots. For a large deployment with ~30 robots, you might need ~2CPU and
+        # ~12Gi mem.
+        # TODO(rodrigoq): can we reduce this by updating prometheus?
+        requests:
+          cpu: "2000m"
+          memory: "2Gi"
+        limits:
+          cpu: "2000m"
+          memory: "2Gi"
+      storageSpec:
+        volumeClaimTemplate:
+          spec:
+            storageClassName: ssd
+            accessModes: ["ReadWriteOnce"]
+            resources:
+              requests:
+                # The default persistent disk size. You need to adjust this defeping your fleet
+                # size and desired retention time.
+                #
+                # To compute the disk space required we used the formula in
+                # https://devops.stackexchange.com/questions/9298/how-to-calculate-disk-space-required-by-prometheus-v2-2
+                #
+                # retention_time_seconds = 90 * 24 * 60 * 60
+                # ingested_samples_per_second = avg(sum(rate(prometheus_tsdb_head_samples_appended_total[1d]))) = ~7000
+                # bytes_per_sample = avg(sum(rate(prometheus_tsdb_compaction_chunk_size_bytes_sum[1d]) /
+                #                            rate(prometheus_tsdb_compaction_chunk_samples_sum[1d]))) = ~1.0
+                # needed_disk_space = retention_time_seconds * ingested_samples_per_second * bytes_per_sample = ~72G
+                # Use a larger volume to account for future growth.
+                storage: "200Gi"
+      # Pick up user-created Alertmanager pods with app=alertmanager and a non-empty port.
+      additionalAlertManagerConfigs:
+      - kubernetes_sd_configs:
+        - role: service
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        authorization:
+          type: Bearer
+          credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        relabel_configs:
+        - source_labels: [__meta_kubernetes_service_label_app]
+          regex: kube-alertmanager
+          action: keep
+      # Set absurdly high thresholds as a workaround for not being able to disable these and not having enough time to WAL replay
+      # https://github.com/prometheus-operator/prometheus-operator/issues/3587
+      containers:
+      - name: prometheus
+        startupProbe:
+          # Allow up to 1 hour for WAL replay before startupProbe considers Prometheus failed
+          failureThreshold: 240
+          httpGet:
+            path: /-/ready
+            port: http-web
+            scheme: HTTP
+          periodSeconds: 15
+          successThreshold: 1
+          timeoutSeconds: 3
+    serviceMonitor:
+      relabelings:
+      - sourceLabels: [__meta_kubernetes_pod_node_name]
+        targetLabel: instance
+
+  # etcd, scheduler, and controller-manager are managed by GKE and hidden.
+  kubeEtcd:
+    enabled: false
+  kubeControllerManager:
+    enabled: false
+  kubeScheduler:
+    enabled: false
+  coreDns:
+    enabled: false
+
+  # Throws an invalid namespace "kube-system" error during deployment, as this is
+  # trying to install resources into the kube-system namespace, which synk does
+  # not support.
+  kubeProxy:
+    enabled: false
+
+  prometheusOperator:
+    admissionWebhooks:
+      enabled: true
+      certManager:
+        enabled: true
+        issuerRef:
+          name: "selfsigned-issuer"
+          kind: "ClusterIssuer"
+    serviceMonitor:
+      relabelings:
+      - sourceLabels: [__meta_kubernetes_pod_node_name]
+        targetLabel: instance
+
+  # Default scraping interval is 20s and these metrics result in a large amount of data
+  kubeApiServer:
+    serviceMonitor:
+      interval: 1m
+      relabelings:
+      - sourceLabels: [__meta_kubernetes_pod_node_name]
+        targetLabel: instance
+
+  kubelet:
+    serviceMonitor:
+      # From kubernetes 1.18, /metrics/resource/v1alpha1 renamed to /metrics/resource
+      resourcePath: "/metrics/resource"
+      relabelings:
+      - sourceLabels: [__meta_kubernetes_pod_node_name]
+        targetLabel: instance
+      - sourceLabels: [__metrics_path__]
+        targetLabel: metrics_path
+
+  # Subcharts
+
+  kube-state-metrics:
+    fullnameOverride: prom-kube-state-metrics
+
+  prometheus-node-exporter:
+    fullnameOverride: prom-prometheus-node-exporter
+
+  nodeExporter:
+    enabled: true
+
+  grafana:
+    enabled: false
+
+  crds:
+    enabled: false
