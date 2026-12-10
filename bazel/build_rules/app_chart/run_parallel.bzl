@@ -5,7 +5,29 @@ def _get_runfile_path(ctx, f):
     else:
         return "${RUNFILES}/" + f.short_path
 
+def _shell_quote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+def _build_command(ctx, target):
+    parts = ["async"]
+    if RunEnvironmentInfo in target and target[RunEnvironmentInfo].environment:
+        parts.append("env")
+        for k, v in sorted(target[RunEnvironmentInfo].environment.items()):
+            parts.append(_shell_quote("{}={}".format(k, v)))
+    parts.append("\"%s\"" % _get_runfile_path(ctx, target.files_to_run.executable))
+    parts.append("\"$@\"")
+    return " ".join(parts)
+
 def _impl(ctx):
+    """Run multiple targets in parallel.
+
+    This rule builds a "bazel run" target that runs a series of subtargets in
+    parallel. If a subtarget has errors, execution results in an error when all
+    subtargets have completed.
+
+    Args:
+    targets: A list of targets that can be run with "bazel run".
+    """
     runfiles = ctx.runfiles(files = [
         target.files_to_run.executable
         for target in ctx.attr.targets
@@ -18,7 +40,7 @@ def _impl(ctx):
         template = ctx.file._sh_tpl,
         substitutions = {
             "%{commands}": "\n".join([
-                "async \"%s\" \"$@\"" % _get_runfile_path(ctx, command.files_to_run.executable)
+                _build_command(ctx, command)
                 for command in ctx.attr.targets
             ]),
         },
@@ -42,12 +64,3 @@ run_parallel = rule(
     executable = True,
     implementation = _impl,
 )
-"""Run multiple targets in parallel.
-
-This rule builds a "bazel run" target that runs a series of subtargets in
-parallel. If a subtarget has errors, execution results in an error when all
-subtargets have completed.
-
-Args:
-  targets: A list of targets that can be run with "bazel run".
-"""
