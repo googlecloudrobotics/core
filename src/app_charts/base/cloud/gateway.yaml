@@ -235,6 +235,181 @@ spec:
     http:
       requestTimeout: 60s
 ---
+# Internal (east-west) Envoy Gateway for cluster-local L7 routing (e.g., consistent
+# hashing for prometheus-relay, k8s-relay, and other downstream deployments).
+# Exposed only via a ClusterIP Service at:
+#   crc-internal-gateway.envoy-gateway-system.svc.cluster.local:80
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: crc-internal-gateway-proxy-config
+  namespace: envoy-gateway-system
+spec:
+  concurrency: 2
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        name: crc-internal-gateway
+        type: ClusterIP
+      envoyHpa:
+        minReplicas: 2
+        maxReplicas: 5
+        metrics:
+        - type: Resource
+          resource:
+            name: cpu
+            target:
+              type: Utilization
+              averageUtilization: 80
+        behavior:
+          scaleDown:
+            stabilizationWindowSeconds: 300
+            policies:
+            - type: Pods
+              value: 1
+              periodSeconds: 180
+      envoyPDB:
+        maxUnavailable: 1
+      envoyDeployment:
+        pod:
+          affinity:
+            podAntiAffinity:
+              preferredDuringSchedulingIgnoredDuringExecution:
+              - weight: 100
+                podAffinityTerm:
+                  labelSelector:
+                    matchLabels:
+                      gateway.envoyproxy.io/owning-gateway-name: crc-internal-gateway
+                  topologyKey: kubernetes.io/hostname
+          topologySpreadConstraints:
+          - maxSkew: 1
+            topologyKey: topology.kubernetes.io/zone
+            whenUnsatisfiable: ScheduleAnyway
+            labelSelector:
+              matchLabels:
+                gateway.envoyproxy.io/owning-gateway-name: crc-internal-gateway
+        container:
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+  shutdown:
+    drainTimeout: 60s
+  telemetry:
+    accessLog:
+      settings:
+      - format:
+          type: JSON
+          json:
+            start_time: "%START_TIME%"
+            method: "%REQ(:METHOD)%"
+            x-envoy-origin-path: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
+            protocol: "%PROTOCOL%"
+            response_code: "%RESPONSE_CODE%"
+            response_flags: "%RESPONSE_FLAGS%"
+            response_code_details: "%RESPONSE_CODE_DETAILS%"
+            connection_termination_details: "%CONNECTION_TERMINATION_DETAILS%"
+            upstream_transport_failure_reason: "%UPSTREAM_TRANSPORT_FAILURE_REASON%"
+            bytes_received: "%BYTES_RECEIVED%"
+            bytes_sent: "%BYTES_SENT%"
+            duration: "%DURATION%"
+            x-envoy-upstream-service-time: "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
+            user-agent: "%REQ(USER-AGENT)%"
+            x-request-id: "%REQ(X-REQUEST-ID)%"
+            ":authority": "%REQ(:AUTHORITY)%"
+            upstream_host: "%UPSTREAM_HOST%"
+            upstream_cluster: "%UPSTREAM_CLUSTER%"
+            upstream_local_address: "%UPSTREAM_LOCAL_ADDRESS%"
+            downstream_local_address: "%DOWNSTREAM_LOCAL_ADDRESS%"
+            requested_server_name: "%REQUESTED_SERVER_NAME%"
+            route_name: "%ROUTE_NAME%"
+        sinks:
+        - type: File
+          file:
+            path: /dev/stdout
+    metrics:
+      clusterStatName: "%ROUTE_KIND%/%ROUTE_NAMESPACE%/%ROUTE_NAME%/rule/%ROUTE_RULE_NUMBER%/%BACKEND_REFS%"
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg-internal
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: crc-internal-gateway-proxy-config
+    namespace: envoy-gateway-system
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: crc-internal-gateway
+spec:
+  gatewayClassName: eg-internal
+  allowedListeners:
+    namespaces:
+      from: Selector
+      selector:
+        matchLabels:
+          crc-internal-gateway-allow-listenerset: "true"
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+    allowedRoutes:
+      namespaces:
+        from: All
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: crc-internal-gateway-client-traffic-policy
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: Gateway
+    name: crc-internal-gateway
+  headers:
+    withUnderscoresAction: DropHeader
+  connection:
+    bufferLimit: 8Mi
+  http2:
+    maxConcurrentStreams: 100
+    initialStreamWindowSize: 5242880      # 5 MiB
+    initialConnectionWindowSize: 8388608  # 8 MiB
+    connectionKeepalive:
+      idleInterval: 60s
+      interval: 60s
+      timeout: 15s
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: crc-internal-gateway-backend-traffic-policy
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: Gateway
+    name: crc-internal-gateway
+  circuitBreaker:
+    maxConnections: 2048
+    maxParallelRequests: 2048
+    maxPendingRequests: 2048
+  connection:
+    bufferLimit: 4Mi
+  http2:
+    initialStreamWindowSize: 1048576      # 1 MiB
+    initialConnectionWindowSize: 4194304  # 4 MiB
+  timeout:
+    http:
+      requestTimeout: 60s
+---
 apiVersion: monitoring.coreos.com/v1
 kind: PodMonitor
 metadata:
