@@ -28,6 +28,10 @@ spec:
   secretName: tls
   dnsNames:
     - {{ .Values.domain }}
+  privateKey:
+    algorithm: ECDSA
+    size: 384
+    rotationPolicy: Always
   issuerRef:
     name: letsencrypt-prod
     kind: ClusterIssuer
