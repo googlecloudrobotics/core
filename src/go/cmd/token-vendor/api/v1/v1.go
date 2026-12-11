@@ -510,7 +510,7 @@ var jwtMatch = regexp.MustCompile(jwtRegex).MatchString
 //
 // The returned error provides details on why the validation failed.
 func isValidJWT(jwt string) (bool, error) {
-	const minSize, maxSize = 100, 5000 // guess
+	const minSize, maxSize = 100, 16384 // accommodates post-quantum JWT signatures (e.g. ML-DSA)
 	if len(jwt) < minSize || len(jwt) > maxSize {
 		return false, fmt.Errorf("invalid size, assert %d <= %d <= %d",
 			minSize, len(jwt), maxSize)

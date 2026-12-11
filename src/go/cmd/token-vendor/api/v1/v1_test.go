@@ -562,8 +562,14 @@ func TestIsValidJWT(t *testing.T) {
 		// valid
 		{"valid", strings.Repeat("a", 100) + "." + strings.Repeat("a", 100) +
 			"." + strings.Repeat("a", 100), true},
+		{"valid post-quantum sized", strings.Repeat("a", 100) + "." + strings.Repeat("a", 1500) +
+			"." + strings.Repeat("a", 4500), true},
+		{"exact max", strings.Repeat("a", 100) + "." + strings.Repeat("a", 100) +
+			"." + strings.Repeat("a", 16182), true},
 		//invalid
 		{"empty", "", false}, {"too short", "abc", false}, {"no dots", strings.Repeat("a", 100), false},
+		{"too long", strings.Repeat("a", 100) + "." + strings.Repeat("a", 100) +
+			"." + strings.Repeat("a", 16183), false},
 		{"new line", strings.Repeat("a", 100) + "\n" + strings.Repeat("a", 100), false},
 		{"wrong characters", strings.Repeat("a", 100) + "#!", false},
 	}
