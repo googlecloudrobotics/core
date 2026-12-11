@@ -258,7 +258,7 @@ function set_oauth_vars {
 
   if [[ -z "${CLOUD_ROBOTICS_COOKIE_SECRET}" ]] ||\
       ask_yn "Generate new cookie secret?" "n"; then
-    CLOUD_ROBOTICS_COOKIE_SECRET="$( head -c 16 /dev/urandom | base64 )"
+    CLOUD_ROBOTICS_COOKIE_SECRET="$( head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=' )"
   fi
 }
 

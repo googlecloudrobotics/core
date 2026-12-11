@@ -57,7 +57,7 @@ resource "google_storage_bucket_object" "config_store_crc_version" {
 resource "random_id" "cloud_robotics_cookie_secret" {
   count = var.managed_config ? 1 : 0
 
-  byte_length = 16
+  byte_length = 32
 }
 
 resource "google_storage_bucket_object" "crc_config" {
