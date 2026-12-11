@@ -48,6 +48,14 @@ prometheus:
     ruleSelector:
       $CR_PROMETHEUS_RULE_SELECTOR_OBJECT: REMOVE_ME
 
+    # Pick up all scrape configs across all namespaces by default.
+    scrapeConfigNamespaceSelector:
+      matchExpressions:
+      - key: "non-existent-label-for-universal-matching"
+        operator: "DoesNotExist"
+    scrapeConfigSelectorNilUsesHelmValues: false
+    scrapeConfigSelector: {}
+
     scrapeClasses:
     - name: default
       default: true

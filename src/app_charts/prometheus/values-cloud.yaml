@@ -35,6 +35,19 @@ prometheus:
   serviceMonitor:
     metricRelabelings: []
 
+# Populated by app-rollout-controller from the base chart's use_gateway setting.
+use_gateway: "false"
+
+prometheus_relay_server:
+  # If enabled, supports legacy relay clients when scaling server at the cost of additional overhead.
+  enableRelayScalingCompat: false
+  # Setting replicas > 1 requires use_gateway="true" (Envoy Gateway consistent hashing).
+  replicas: 1
+  resources:
+    requests:
+      memory: "50Mi"
+      cpu: "100m"
+
 # Prometheus
 prom_ingress_auth_url: "http://oauth2-proxy.default.svc.cluster.local/apis/core.token-vendor/v1/token.verify"
 # Header modification for Envoy Gateway/HTTPRoutes support.
