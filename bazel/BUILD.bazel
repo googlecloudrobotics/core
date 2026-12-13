@@ -29,6 +29,8 @@ platform(
         "@platforms//os:linux",
         "@platforms//cpu:x86_64",
         "@bazel_tools//tools/cpp:clang",
+        # Target glibc 2.31 (Debian bullseye), matching the previously used sysroot.
+        "@llvm//constraints/libc:gnu.2.31",
     ],
     exec_properties = {
         "container-image": "docker://gcr.io/cloud-robotics-releases/bazel-rbe-executor@sha256:3ee043e7a322caaff8c9edaa302373deb80e67ad6e42ae35d34b8f3597b8995e",

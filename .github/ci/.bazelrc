@@ -7,9 +7,10 @@ build --keep_going
 build --config=remote
 build --remote_instance_name=projects/robco-integration-test/instances/default_instance
 build --google_default_credentials=true
-# Slightly higher than the numer of available remote workers (10 in default_instance).
-# This has not been tuned a lot.
-build --jobs=12
+# Most actions are remote cache hits, which don't occupy a remote worker, so allow
+# many more concurrent actions than the 10 remote workers in default_instance.
+# Cache misses beyond the worker count are queued by RBE.
+build --jobs=50
 # No neeed to download every intermediate output to the local runner.
 build --remote_download_toplevel
 

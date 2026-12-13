@@ -84,15 +84,13 @@ func WaitForClient(t testing.TB, relayPort int, serverName string) {
 	}
 }
 
-// startRelay starts a relay server on the given listener and a relay client with the given config.
-func startRelay(t testing.TB, ctx context.Context, relayLn net.Listener, config client.ClientConfig) {
+// startRelay starts a relay server on the given listener and a relay client with the given configs.
+func startRelay(t testing.TB, ctx context.Context, relayLn net.Listener, serverConfig server.Config, clientConfig client.ClientConfig) {
 	t.Helper()
-	relayServer := server.NewServer(server.Config{
-		BlockSize: 10 * 1024,
-	})
+	relayServer := server.NewServer(serverConfig)
 	go relayServer.StartOnListener(ctx, relayLn)
 
-	relayClient := client.NewClient(config)
+	relayClient := client.NewClient(clientConfig)
 	go relayClient.Start(ctx)
 }
 
@@ -164,6 +162,13 @@ func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler
 // It returns the environment, a listener for the backend server, and a cleanup function.
 func SetupRelay(t testing.TB, config client.ClientConfig) (*RelayEnv, net.Listener, func()) {
 	t.Helper()
+	return SetupRelayWithServerConfig(t, server.Config{BlockSize: 10 * 1024}, config)
+}
+
+// SetupRelayWithServerConfig creates a new relay environment with explicit
+// server and client configurations.
+func SetupRelayWithServerConfig(t testing.TB, serverConfig server.Config, config client.ClientConfig) (*RelayEnv, net.Listener, func()) {
+	t.Helper()
 
 	backendLn, backendPort := listenAndPort(t)
 	relayLn, relayPort := listenAndPort(t)
@@ -172,7 +177,7 @@ func SetupRelay(t testing.TB, config client.ClientConfig) (*RelayEnv, net.Listen
 	config.BackendAddress = fmt.Sprintf("127.0.0.1:%d", backendPort)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	startRelay(t, ctx, relayLn, config)
+	startRelay(t, ctx, relayLn, serverConfig, config)
 	waitForRelay(t, relayPort)
 
 	cleanup := func() {

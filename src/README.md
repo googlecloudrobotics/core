@@ -6,7 +6,13 @@ components are written in `Go` and everything is build using `bazel`.
 ## Bazel
 
 Run `bazel build //...` to build everything and likewise `bazel test //...` to
-run all tests. For a test coverage report run:
+run all tests. To run Go tests with the race detector enabled:
+
+```shell
+bazel test --config=race //src/go/...
+```
+
+For a test coverage report run:
 
 ```shell
 bazel coverage --combined_report=lcov //...

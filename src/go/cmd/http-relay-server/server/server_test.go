@@ -16,9 +16,11 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -26,11 +28,18 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
 
 	hijacktest "github.com/getlantern/httptest"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -551,6 +560,9 @@ func TestServerRequestResponseHandler(t *testing.T) {
 	reqRecorder := httptest.NewRecorder()
 	respRecorder := httptest.NewRecorder()
 	server := NewServer(Config{})
+	// Create the request channel before starting the handler goroutine to avoid
+	// racing with broker.GetRequest and to prevent 503 for unknown clients.
+	server.b.req["b"] = &backendState{reqChan: make(chan *pb.HttpRequest), lastActivity: time.Now()}
 	wg := sync.WaitGroup{}
 	wg.Add(1)
 	go func() {
@@ -559,11 +571,9 @@ func TestServerRequestResponseHandler(t *testing.T) {
 		wg.Done()
 	}()
 
-	// create the request channel to avoid 503 error for unknown clients.
-	server.b.req["b"] = &backendState{reqChan: make(chan *pb.HttpRequest), lastActivity: time.Now()}
 	serverRespChan, err := server.b.RelayRequest("b", backendReq)
 	if err != nil {
-		t.Errorf("Got relay request error: %v", err)
+		t.Fatalf("Got relay request error: %v", err)
 	}
 	serverResp := <-serverRespChan
 	wg.Wait()
@@ -704,6 +714,34 @@ func TestServerRequestMissingServer(t *testing.T) {
 	}
 }
 
+func TestServerRequestWithHeader(t *testing.T) {
+	backendReq := &pb.HttpRequest{
+		Id:     proto.String("b:1234"),
+		Method: proto.String("GET"),
+		Url:    proto.String("/my/url"),
+	}
+
+	req := httptest.NewRequest("GET", "/server/request", nil)
+	req.Header.Set("X-Server-Name", "b")
+	w := httptest.NewRecorder()
+	server := NewServer(Config{})
+	server.b.req["b"] = &backendState{reqChan: make(chan *pb.HttpRequest, 1), lastActivity: time.Now()}
+	server.b.req["b"].reqChan <- backendReq
+
+	server.serverRequest(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected status 200, got %d (body=%q)", w.Code, w.Body.String())
+	}
+	got := &pb.HttpRequest{}
+	if err := proto.Unmarshal(w.Body.Bytes(), got); err != nil {
+		t.Fatalf("Failed to unmarshal response: %v", err)
+	}
+	if got.GetId() != "b:1234" {
+		t.Errorf("got request ID %q, want %q", got.GetId(), "b:1234")
+	}
+}
+
 func TestNewServerConfig(t *testing.T) {
 	t.Run("default config", func(t *testing.T) {
 		s := NewServer(Config{})
@@ -837,4 +875,357 @@ func TestResponseFilterChunking(t *testing.T) {
 	if more {
 		t.Error("Expected chunks channel to be closed")
 	}
+}
+
+func TestH2CPerStreamTracing(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSyncer(exporter),
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.NeverSample())),
+	)
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() failed: %v", err)
+	}
+	s := NewServer(Config{TracerProvider: tp})
+	s.b.req["robot"] = &backendState{reqChan: make(chan *pb.HttpRequest), lastActivity: time.Now()}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	var srvWG sync.WaitGroup
+	srvWG.Go(func() { s.StartOnListener(ctx, ln) })
+	t.Cleanup(func() {
+		cancel()
+		srvWG.Wait()
+	})
+
+	// Answer two relayed requests from the broker in the background.
+	relayed := make(chan *pb.HttpRequest, 2)
+	go func() {
+		for range 2 {
+			req, err := s.b.GetRequest(ctx, "robot", "/")
+			if err != nil {
+				return
+			}
+			relayed <- req
+			_ = s.b.SendResponse(&pb.HttpResponse{
+				Id:         req.Id,
+				StatusCode: proto.Int32(http.StatusOK),
+				Body:       []byte("ok"),
+				Eof:        proto.Bool(true),
+			})
+		}
+	}()
+
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			Protocols:       h2cProtocols,
+			MaxConnsPerHost: 1,
+		},
+	}
+	t.Cleanup(httpClient.CloseIdleConnections)
+
+	traceIDs := []string{
+		"11111111111111111111111111111111",
+		"22222222222222222222222222222222",
+	}
+	parentSpanIDs := []string{
+		"aaaaaaaaaaaaaaaa",
+		"bbbbbbbbbbbbbbbb",
+	}
+
+	for i, tid := range traceIDs {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+			fmt.Sprintf("http://%s/pkg.Svc/Method%d", ln.Addr().String(), i),
+			strings.NewReader("payload"))
+		if err != nil {
+			t.Fatalf("http.NewRequestWithContext() failed: %v", err)
+		}
+		req.Header.Set("X-Server-Name", "robot")
+		req.Header.Set("Content-Type", "application/grpc")
+		req.Header.Set("traceparent", fmt.Sprintf("00-%s-%s-01", tid, parentSpanIDs[i]))
+
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("request %d failed: %v", i, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.ProtoMajor != 2 {
+			t.Fatalf("request %d used HTTP/%d.%d, want HTTP/2", i, resp.ProtoMajor, resp.ProtoMinor)
+		}
+
+		backendReq := <-relayed
+		var gotTraceparent string
+		for _, h := range backendReq.Header {
+			if strings.EqualFold(h.GetName(), "traceparent") {
+				gotTraceparent = h.GetValue()
+			}
+		}
+		wantPrefix := fmt.Sprintf("00-%s-", tid)
+		if !strings.HasPrefix(gotTraceparent, wantPrefix) || !strings.HasSuffix(gotTraceparent, "-01") {
+			t.Errorf("request %d forwarded traceparent = %q, want prefix %q and sampled flag -01", i, gotTraceparent, wantPrefix)
+		}
+	}
+
+	if err := tp.ForceFlush(t.Context()); err != nil {
+		t.Fatalf("tp.ForceFlush() failed: %v", err)
+	}
+
+	spans := exporter.GetSpans()
+	seenTrace := map[string]bool{}
+	for _, sp := range spans {
+		if sp.Name == "*" {
+			t.Errorf("unexpected HTTP/2 preface span %q recorded", sp.Name)
+		}
+		if sp.Name == "/pkg.Svc/Method0" || sp.Name == "/pkg.Svc/Method1" {
+			tid := sp.SpanContext.TraceID().String()
+			seenTrace[tid] = true
+			if sp.SpanKind != trace.SpanKindServer {
+				t.Errorf("span %q kind = %v, want SpanKindServer", sp.Name, sp.SpanKind)
+			}
+			idx := 0
+			if sp.Name == "/pkg.Svc/Method1" {
+				idx = 1
+			}
+			if sp.Parent.SpanID().String() != parentSpanIDs[idx] {
+				t.Errorf("span %q parent = %s, want %s", sp.Name, sp.Parent.SpanID(), parentSpanIDs[idx])
+			}
+		}
+	}
+	for _, tid := range traceIDs {
+		if !seenTrace[tid] {
+			t.Errorf("missing server span for trace ID %s (recorded spans: %d)", tid, len(spans))
+		}
+	}
+}
+
+func TestShouldTraceRequest(t *testing.T) {
+	tests := []struct {
+		path string
+		want bool
+	}{
+		{"/healthz", false},
+		{"/readyz", false},
+		{"/metrics", false},
+		{"/server/request", false},
+		{"/server/requeststream", false},
+		{"/server/response", false},
+		{"/client/robot/api/v1/pods", true},
+		{"/pkg.Service/Method", true},
+	}
+	for _, tc := range tests {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		if got := shouldTraceRequest(req); got != tc.want {
+			t.Errorf("shouldTraceRequest(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestGRPCErrorSetsSpanStatus(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSyncer(exporter),
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+	)
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	s := NewServer(Config{TracerProvider: tp})
+	s.b.req["robot"] = &backendState{reqChan: make(chan *pb.HttpRequest), lastActivity: time.Now()}
+
+	req := httptest.NewRequest(http.MethodPost, "/pkg.Svc/Fail", strings.NewReader("payload"))
+	req.Header.Set("X-Server-Name", "robot")
+	req.Header.Set("Content-Type", "application/grpc")
+	rec := httptest.NewRecorder()
+
+	var wg sync.WaitGroup
+	wg.Go(func() { s.Handler().ServeHTTP(rec, req) })
+
+	relayReq, err := s.b.GetRequest(t.Context(), "robot", "/")
+	if err != nil {
+		t.Fatalf("GetRequest() failed: %v", err)
+	}
+	_ = s.b.SendResponse(&pb.HttpResponse{
+		Id:         relayReq.Id,
+		StatusCode: proto.Int32(http.StatusOK),
+		Header: []*pb.HttpHeader{
+			{Name: proto.String("Content-Type"), Value: proto.String("application/grpc")},
+			{Name: proto.String("Grpc-Status"), Value: proto.String("12")},
+			{Name: proto.String("Grpc-Message"), Value: proto.String("method%20unimplemented")},
+		},
+		Eof: proto.Bool(true),
+	})
+	wg.Wait()
+
+	if err := tp.ForceFlush(t.Context()); err != nil {
+		t.Fatalf("ForceFlush() failed: %v", err)
+	}
+
+	wantSpans := map[string]bool{
+		"/pkg.Svc/Fail": false,
+		"Received user client request /pkg.Svc/Fail": false,
+	}
+	for _, sp := range exporter.GetSpans() {
+		if _, tracked := wantSpans[sp.Name]; !tracked {
+			continue
+		}
+		wantSpans[sp.Name] = true
+		if sp.Status.Code != codes.Error || sp.Status.Description != "method unimplemented" {
+			t.Errorf("span %q status = (%v, %q), want (Error, %q)", sp.Name, sp.Status.Code, sp.Status.Description, "method unimplemented")
+		}
+		var gotCode int64 = -1
+		for _, a := range sp.Attributes {
+			if a.Key == attribute.Key("rpc.grpc.status_code") {
+				gotCode = a.Value.AsInt64()
+			}
+		}
+		if gotCode != 12 {
+			t.Errorf("span %q rpc.grpc.status_code = %d, want 12", sp.Name, gotCode)
+		}
+	}
+	for name, seen := range wantSpans {
+		if !seen {
+			t.Errorf("expected span %q to be recorded", name)
+		}
+	}
+}
+
+func TestServerNameSpanAttribute(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		headerName string
+		headerVal  string
+		wantServer string
+	}{
+		{
+			name:       "http client path",
+			path:       "/client/robot-http/api/v1/nodes",
+			wantServer: "robot-http",
+		},
+		{
+			name:       "grpc X-Server-Name header",
+			path:       "/pkg.Svc/Method",
+			headerName: "X-Server-Name",
+			headerVal:  "robot-grpc",
+			wantServer: "robot-grpc",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			exporter := tracetest.NewInMemoryExporter()
+			tp := sdktrace.NewTracerProvider(
+				sdktrace.WithSyncer(exporter),
+				sdktrace.WithSampler(sdktrace.AlwaysSample()),
+			)
+			t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+			s := NewServer(Config{TracerProvider: tp})
+			s.b.req[tc.wantServer] = &backendState{reqChan: make(chan *pb.HttpRequest), lastActivity: time.Now()}
+
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader("payload"))
+			if tc.headerName != "" {
+				req.Header.Set(tc.headerName, tc.headerVal)
+			}
+			rec := httptest.NewRecorder()
+
+			var wg sync.WaitGroup
+			wg.Go(func() { s.Handler().ServeHTTP(rec, req) })
+
+			relayReq, err := s.b.GetRequest(t.Context(), tc.wantServer, "/")
+			if err != nil {
+				t.Fatalf("GetRequest() failed: %v", err)
+			}
+			_ = s.b.SendResponse(&pb.HttpResponse{
+				Id:         relayReq.Id,
+				StatusCode: proto.Int32(http.StatusOK),
+				Body:       []byte("ok"),
+				Eof:        proto.Bool(true),
+			})
+			wg.Wait()
+
+			if err := tp.ForceFlush(t.Context()); err != nil {
+				t.Fatalf("ForceFlush() failed: %v", err)
+			}
+
+			wantSpans := map[string]bool{
+				tc.path: false,
+				"Received user client request " + tc.path: false,
+			}
+			for _, sp := range exporter.GetSpans() {
+				if _, tracked := wantSpans[sp.Name]; !tracked {
+					continue
+				}
+				wantSpans[sp.Name] = true
+				var gotServer string
+				for _, a := range sp.Attributes {
+					if a.Key == attribute.Key("relay.server_name") {
+						gotServer = a.Value.AsString()
+					}
+				}
+				if gotServer != tc.wantServer {
+					t.Errorf("span %q relay.server_name = %q, want %q", sp.Name, gotServer, tc.wantServer)
+				}
+			}
+			for name, seen := range wantSpans {
+				if !seen {
+					t.Errorf("expected span %q to be recorded", name)
+				}
+			}
+		})
+	}
+}
+
+func TestShutdownDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const delay = time.Minute
+		ln := bufconn.Listen(64 << 10)
+		ctx, shutdown := context.WithCancel(t.Context())
+		defer shutdown()
+
+		s := NewServer(Config{ShutdownDelay: delay})
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			s.StartOnListener(ctx, ln)
+		}()
+
+		hc := &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return ln.DialContext(ctx)
+			},
+			DisableKeepAlives: true,
+		}}
+		get := func(path string) int {
+			t.Helper()
+			resp, err := hc.Get("http://relay" + path)
+			if err != nil {
+				t.Fatalf("GET %s failed: %v", path, err)
+			}
+			resp.Body.Close()
+			return resp.StatusCode
+		}
+
+		if got := get("/healthz"); got != http.StatusOK {
+			t.Fatalf("GET /healthz before shutdown = %d, want 200", got)
+		}
+
+		shutdown()
+		start := time.Now()
+
+		// Just before the delay ends, the server still serves.
+		time.Sleep(delay - time.Nanosecond)
+		if got := get("/healthz"); got != http.StatusOK {
+			t.Errorf("GET /healthz during shutdown delay = %d, want 200", got)
+		}
+
+		<-stopped
+		if got, limit := time.Since(start), delay+time.Second; got > limit {
+			t.Errorf("server stopped %v after shutdown, want at most %v", got, limit)
+		}
+	})
 }
