@@ -80,18 +80,25 @@ func TestYamuxOverCoderWebSocketNetConn(t *testing.T) {
 	}
 
 	payload := strings.Repeat("hello-yamux-websocket-", 4096)
+	writeErr := make(chan error, 1)
 	go func() {
-		_, _ = io.WriteString(stream, payload)
+		_, err := io.WriteString(stream, payload)
+		writeErr <- err
 	}()
 
 	got := make([]byte, len(payload))
 	if _, err := io.ReadFull(stream, got); err != nil {
 		t.Fatalf("io.ReadFull(stream) failed: %v", err)
 	}
+	if err := <-writeErr; err != nil {
+		t.Fatalf("io.WriteString(stream) failed: %v", err)
+	}
 	if string(got) != payload {
 		t.Fatal("the echoed payload differs from the payload that was sent")
 	}
-	_ = stream.Close()
+	if err := stream.Close(); err != nil {
+		t.Fatalf("stream.Close() failed: %v", err)
+	}
 
 	if err := <-serverErr; err != nil {
 		t.Fatalf("server handler failed: %v", err)

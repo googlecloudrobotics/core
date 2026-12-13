@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,21 +40,19 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 )
 
 var (
 	ErrRequestPathTooShort     = errors.New("request path too short")
 	ErrMissingServerNameHeader = errors.New("missing required header")
-
-	tracer = otel.Tracer("github.com/googlecloudrobotics/core/src/go/cmd/http-relay-server/server")
 )
 
 const (
+	tracerName   = "github.com/googlecloudrobotics/core/src/go/cmd/http-relay-server/server"
 	clientPrefix = "/client/"
 	// Time to wait for requests to complete before calling panic(). This should
 	// be less that the kubelet's timeout (30s by default) so that we can print
@@ -81,18 +80,22 @@ type Config struct {
 	InactiveRequestTimeout time.Duration
 	// InactiveBackendTimeout is the timeout for inactive backends.
 	InactiveBackendTimeout time.Duration
-	// WSWire lets relay clients connect over a WebSocket yamux tunnel. Without
-	// it they fall back to HTTP polling.
-	WSWire bool
-	// MeterProvider records the metrics of the WebSocket tunnels. Without it
-	// they are not recorded.
-	MeterProvider metric.MeterProvider
+	// TracerProvider optionally overrides the global OpenTelemetry TracerProvider.
+	TracerProvider trace.TracerProvider
+	// ShutdownDelay keeps the HTTP listener accepting requests briefly after
+	// cancellation starts. This covers load-balancer endpoint propagation.
+	// With EnableTunnel, /server/ws returns 503 meanwhile.
+	ShutdownDelay time.Duration
+	// EnableTunnel lets relay clients connect over a WebSocket yamux tunnel.
+	// Without it they fall back to HTTP polling.
+	EnableTunnel bool
 }
 
 type Server struct {
-	conf Config
-	b    *broker
-	ws   *wsRelay
+	conf   Config
+	b      *broker
+	tracer trace.Tracer
+	tunnel *tunnelServer
 }
 
 func NewServer(conf Config) *Server {
@@ -108,10 +111,15 @@ func NewServer(conf Config) *Server {
 	if conf.InactiveBackendTimeout == 0 {
 		conf.InactiveBackendTimeout = DefaultInactiveBackendTimeout
 	}
+	tracer := otel.Tracer(tracerName)
+	if conf.TracerProvider != nil {
+		tracer = conf.TracerProvider.Tracer(tracerName)
+	}
 	s := &Server{
-		conf: conf,
-		b:    newBroker(),
-		ws:   newWSRelay(conf.MeterProvider),
+		conf:   conf,
+		b:      newBroker(),
+		tracer: tracer,
+		tunnel: newTunnelServer(),
 	}
 	return s
 }
@@ -309,7 +317,7 @@ func (s *Server) bidirectionalStream(backendCtx backendContext, w http.ResponseW
 }
 
 func (s *Server) readRequestBody(ctx context.Context, r *http.Request) ([]byte, error) {
-	_, span := tracer.Start(ctx, "Read request body")
+	_, span := s.tracer.Start(ctx, "Read request body")
 	defer span.End()
 	return io.ReadAll(r.Body)
 }
@@ -336,7 +344,7 @@ func (s *Server) createBackendRequest(backendCtx backendContext, r *http.Request
 }
 
 func (s *Server) relayRequest(ctx context.Context, backendCtx backendContext, request *pb.HttpRequest) (<-chan *pb.HttpResponse, error) {
-	_, span := tracer.Start(ctx, "Schedule request for pickup")
+	_, span := s.tracer.Start(ctx, "Schedule request for pickup")
 	defer span.End()
 
 	backendRespChan, err := s.b.RelayRequest(backendCtx.ServerName, request)
@@ -347,7 +355,7 @@ func (s *Server) relayRequest(ctx context.Context, backendCtx backendContext, re
 }
 
 func (s *Server) waitForFirstResponseAndHandleSwitching(ctx context.Context, backendCtx backendContext, w http.ResponseWriter, backendRespChan <-chan *pb.HttpResponse) ([]*pb.HttpHeader, <-chan *responseChunk, bool) {
-	_, span := tracer.Start(ctx, "Waiting for first response")
+	_, span := s.tracer.Start(ctx, "Waiting for first response")
 	defer span.End()
 
 	header, status, responseChunksChan := s.responseFilter(backendCtx, backendRespChan)
@@ -373,12 +381,12 @@ func (s *Server) waitForFirstResponseAndHandleSwitching(ctx context.Context, bac
 // This function is used to handle requests by the user-client.
 // This is e.g. a browser request.
 func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
-	ctx, span := tracer.Start(r.Context(), "Received user client request "+r.URL.Path)
+	ctx, span := s.tracer.Start(r.Context(), "Received user client request "+r.URL.Path)
 	// Embedding the span in the request ensures that the server side spans are correctly
 	// nested.
 	// Note: We are overwriting the previous one with the current one which is not a
 	// problem since we have already read the previous one.
-	telemetry.HTTPPropagator.Inject(ctx, propagation.HeaderCarrier(r.Header))
+	telemetry.RelayPropagator.Inject(ctx, propagation.HeaderCarrier(r.Header))
 	// We can actually defer span.end() since this function will wait until a response from
 	// a server is being received.
 	defer span.End()
@@ -393,9 +401,13 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	serverNameAttr := attribute.String("relay.server_name", backendCtx.ServerName)
+	span.SetAttributes(serverNameAttr)
+	trace.SpanFromContext(r.Context()).SetAttributes(serverNameAttr)
 
-	if sess := s.ws.session(backendCtx.ServerName); sess != nil {
-		s.ws.serveHTTP(ctx, w, r, *backendCtx, sess)
+	if sess := s.tunnel.session(backendCtx.ServerName); sess != nil {
+		s.tunnel.proxyRequest(ctx, w, r, *backendCtx, sess)
+		recordGRPCStatus(w.Header(), span, trace.SpanFromContext(r.Context()))
 		return
 	}
 
@@ -428,7 +440,7 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, forwardingResponseSpan := tracer.Start(ctx, "Forwarding backend response to user-client")
+	_, forwardingResponseSpan := s.tracer.Start(ctx, "Forwarding backend response to user-client")
 	defer forwardingResponseSpan.End()
 
 	// gRPC status trailers (e.g. Grpc-Status, Grpc-Message) must be
@@ -494,26 +506,52 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Record gRPC status on the relay spans because gRPC errors still travel
+	// over HTTP 200 OK (which otelhttp leaves as codes.Unset).
+	recordGRPCStatus(w.Header(), span, trace.SpanFromContext(r.Context()))
+
 	slog.Info("Wrote response chunk to request", slog.String("ID", backendCtx.Id), slog.Int("Bytes", numBytes))
+}
+
+func recordGRPCStatus(h http.Header, spans ...trace.Span) {
+	status := h.Get(http.TrailerPrefix + "Grpc-Status")
+	msgKey := http.TrailerPrefix + "Grpc-Message"
+	if status == "" {
+		status = h.Get("Grpc-Status")
+		msgKey = "Grpc-Message"
+	}
+	if status == "" {
+		return
+	}
+	code, err := strconv.Atoi(status)
+	if err != nil {
+		return
+	}
+	attr := attribute.Int("rpc.grpc.status_code", code)
+	for _, sp := range spans {
+		sp.SetAttributes(attr)
+	}
+	if code != 0 {
+		msg := h.Get(msgKey)
+		if unescaped, err := url.PathUnescape(msg); err == nil { // if NO error
+			msg = unescaped
+		}
+		for _, sp := range spans {
+			sp.SetStatus(codes.Error, msg)
+		}
+	}
 }
 
 // relay-client pulls a request
 func (s *Server) serverRequest(w http.ResponseWriter, r *http.Request) {
-	server := r.URL.Query().Get("server")
+	server := r.Header.Get("X-Server-Name")
 	if server == "" {
-		http.Error(w, "Missing server query parameter", http.StatusBadRequest)
-		return
+		// Fall back to the server query parameter for backwards compatibility with older clients.
+		server = r.URL.Query().Get("server")
 	}
-	if s.conf.WSWire {
-		w.Header().Set(httprelay.ServerIDHeader, s.ws.id)
-		if id := r.Header.Get(httprelay.ServerIDHeader); id != "" && id != s.ws.id {
-			// The relay client's tunnel is connected to another instance, e.g.
-			// because a load balancer moved the relay client here. Answer at
-			// once, so that it does not take a full poll until the relay
-			// client sees that and opens the tunnel again.
-			http.Error(w, "WebSocket tunnel is connected to another relay server instance", http.StatusRequestTimeout)
-			return
-		}
+	if server == "" {
+		http.Error(w, "Missing X-Server-Name header or server query parameter", http.StatusBadRequest)
+		return
 	}
 	slog.Info("Relay client connected", slog.String("ServerName", server))
 
@@ -544,6 +582,10 @@ func (s *Server) serverRequestStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Missing id query parameter", http.StatusBadRequest)
 		return
 	}
+	if r.URL.Query().Get("server") == "" {
+		backendName := strings.SplitN(id, ":", 2)[0]
+		brokerRequestsMissingServerParam.WithLabelValues("server_requeststream", backendName).Inc()
+	}
 	data, ok := s.b.GetRequestStream(id)
 	if !ok {
 		// Using the 410 Gone error tells the relay client that this request
@@ -573,6 +615,10 @@ func (s *Server) serverResponse(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if r.URL.Query().Get("server") == "" {
+		backendName := strings.SplitN(br.GetId(), ":", 2)[0]
+		brokerRequestsMissingServerParam.WithLabelValues("server_response", backendName).Inc()
+	}
 
 	// Send the response to the actual user-client using our broker.
 	if err := s.b.SendResponse(br); err != nil {
@@ -588,9 +634,9 @@ func (s *Server) serverResponse(w http.ResponseWriter, r *http.Request) {
 	slog.Info("Relay client sent response", slog.String("ID", *br.Id))
 }
 
-// HasWSSession reports whether server currently has an active WebSocket tunnel.
-func (s *Server) HasWSSession(server string) bool {
-	return s.ws.session(server) != nil
+// HasTunnel reports whether server currently has an active WebSocket tunnel.
+func (s *Server) HasTunnel(server string) bool {
+	return s.tunnel.session(server) != nil
 }
 
 func (s *Server) Start(ctx context.Context) {
@@ -603,31 +649,44 @@ func (s *Server) Start(ctx context.Context) {
 	s.StartOnListener(ctx, ln)
 }
 
+// shouldTraceRequest filters out health/metrics probes and internal relay
+// control-plane endpoints (such as idle 30s /server/request long-polls) so
+// they do not emit noisy unlinked root traces.
+func shouldTraceRequest(r *http.Request) bool {
+	if !telemetry.IgnoreHealthAndMetrics(r) {
+		return false
+	}
+	return !strings.HasPrefix(r.URL.Path, "/server/")
+}
+
 func (s *Server) Handler() http.Handler {
+	serverMux := http.NewServeMux()
+	serverMux.HandleFunc("/server/request", s.serverRequest)
+	serverMux.HandleFunc("/server/requeststream", s.serverRequestStream)
+	serverMux.HandleFunc("/server/response", s.serverResponse)
+	if s.conf.EnableTunnel {
+		serverMux.HandleFunc(httprelay.TunnelPath, s.tunnel.serveTunnel)
+	}
+
 	h := http.NewServeMux()
 	h.HandleFunc("/healthz", s.health)
 	h.HandleFunc("/", s.userClientRequest)
-	h.HandleFunc("/server/request", s.serverRequest)
-	h.HandleFunc("/server/requeststream", s.serverRequestStream)
-	h.HandleFunc("/server/response", s.serverResponse)
-	if s.conf.WSWire {
-		h.HandleFunc(httprelay.WSPath, s.ws.handleConnect)
-	} else {
-		h.HandleFunc(httprelay.WSPath, func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, "WebSocket relay disabled", http.StatusNotFound)
-		})
-	}
+	// Reserve /server/ for relay-client endpoints so unknown paths return 404
+	// instead of falling through to userClientRequest.
+	h.Handle("/server/", serverMux)
 	h.Handle("/metrics", promhttp.Handler())
 
-	h2s := &http2.Server{}
-	h2h := h2c.NewHandler(h, h2s)
-	return otelhttp.NewHandler(h2h, "",
-		otelhttp.WithPropagators(telemetry.HTTPPropagator),
-		otelhttp.WithFilter(telemetry.IgnoreHealthAndMetrics),
+	opts := []otelhttp.Option{
+		otelhttp.WithPropagators(telemetry.RelayPropagator),
+		otelhttp.WithFilter(shouldTraceRequest),
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			return r.URL.Path
 		}),
-	)
+	}
+	if s.conf.TracerProvider != nil {
+		opts = append(opts, otelhttp.WithTracerProvider(s.conf.TracerProvider))
+	}
+	return otelhttp.NewHandler(h, "", opts...)
 }
 
 // StartReaper periodically reaps inactive requests and backends until ctx is cancelled.
@@ -647,20 +706,29 @@ func (s *Server) StartReaper(ctx context.Context) {
 }
 
 func (s *Server) StartOnListener(ctx context.Context, ln net.Listener) {
-	s.ws.stopping = ctx
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	serveCtx, stopServing := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopServing()
 	h1s := &http.Server{
-		Handler: s.Handler(),
+		Protocols: protocols,
+		Handler:   s.Handler(),
 		BaseContext: func(l net.Listener) context.Context {
-			return ctx
+			return serveCtx
 		},
 	}
 	// Wait for the server to terminate, either because it failed to create a
 	// listener, or because the context was cancelled.
 	g, gCtx := errgroup.WithContext(ctx)
-	slog.Info("Relay server listening", slog.Int("Port", ln.Addr().(*net.TCPAddr).Port))
+	var port int
+	if addr, ok := ln.Addr().(*net.TCPAddr); ok {
+		port = addr.Port
+	}
+	slog.Info("Relay server listening", slog.Int("Port", port))
 
 	g.Go(func() error {
-		s.StartReaper(gCtx)
+		s.StartReaper(serveCtx)
 		return nil
 	})
 
@@ -673,16 +741,20 @@ func (s *Server) StartOnListener(ctx context.Context, ln net.Listener) {
 	})
 	g.Go(func() error {
 		<-gCtx.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), cleanShutdownTimeout)
+		s.tunnel.startDrain()
+		if ctx.Err() != nil && s.conf.ShutdownDelay > 0 {
+			slog.Info("Delaying HTTP listener shutdown for endpoint drain", slog.Duration("Remaining", s.conf.ShutdownDelay))
+			time.Sleep(s.conf.ShutdownDelay)
+		}
+		stopServing()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cleanShutdownTimeout)
 		defer cancel()
-		return h1s.Shutdown(ctx)
-	})
-	g.Go(func() error {
-		<-gCtx.Done()
-		// Shutdown does not wait for all connections that can have requests
-		// on tunnels, e.g. not for HTTP/2 ones.
-		s.ws.shutdown()
-		return nil
+
+		g.Go(func() error {
+			s.tunnel.wait()
+			return nil
+		})
+		return h1s.Shutdown(shutdownCtx)
 	})
 
 	if err := g.Wait(); err != nil {

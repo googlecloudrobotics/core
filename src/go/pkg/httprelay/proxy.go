@@ -14,7 +14,10 @@
 
 package httprelay
 
-import "net/http/httputil"
+import (
+	"net/http/httputil"
+	"slices"
+)
 
 // forwardedHeaders are removed from a request by httputil.ReverseProxy before
 // it calls Rewrite.
@@ -32,7 +35,7 @@ var forwardedHeaders = []string{
 func PreserveRequest(pr *httputil.ProxyRequest) {
 	for _, h := range forwardedHeaders {
 		if v, ok := pr.In.Header[h]; ok {
-			pr.Out.Header[h] = v
+			pr.Out.Header[h] = slices.Clone(v)
 		}
 	}
 	pr.Out.URL.RawQuery = pr.In.URL.RawQuery

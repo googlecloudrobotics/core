@@ -7,6 +7,8 @@ prometheus:
 use_gateway: "false"
 
 kubernetes_relay_server:
+  # If enabled, supports legacy relay clients when scaling server at the cost of additional overhead.
+  enableRelayScalingCompat: false
   # Setting replicas > 1 requires use_gateway="true" (Envoy Gateway consistent hashing).
   replicas: 1
   resources:

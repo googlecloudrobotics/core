@@ -15,6 +15,7 @@
 package telemetry
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"testing"
@@ -25,6 +26,27 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 )
+
+func mustSpanContext(t *testing.T, traceIDHex, spanIDHex string, sampled bool) trace.SpanContext {
+	t.Helper()
+	traceID, err := trace.TraceIDFromHex(traceIDHex)
+	if err != nil {
+		t.Fatalf("trace.TraceIDFromHex(%q) failed: %v", traceIDHex, err)
+	}
+	spanID, err := trace.SpanIDFromHex(spanIDHex)
+	if err != nil {
+		t.Fatalf("trace.SpanIDFromHex(%q) failed: %v", spanIDHex, err)
+	}
+	var flags trace.TraceFlags
+	if sampled {
+		flags = trace.FlagsSampled
+	}
+	return trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     spanID,
+		TraceFlags: flags,
+	})
+}
 
 func TestHTTPPropagator_InjectAndExtract(t *testing.T) {
 	traceID, err := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
@@ -66,42 +88,208 @@ func TestHTTPPropagator_InjectAndExtract(t *testing.T) {
 }
 
 func TestGRPCPropagator_InjectAndExtract(t *testing.T) {
-	traceID, err := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
-	if err != nil {
-		t.Fatalf("trace.TraceIDFromHex() failed: %v", err)
-	}
-	spanID, err := trace.SpanIDFromHex("00f067aa0ba902b7")
-	if err != nil {
-		t.Fatalf("trace.SpanIDFromHex() failed: %v", err)
-	}
-	sc := trace.NewSpanContext(trace.SpanContextConfig{
-		TraceID:    traceID,
-		SpanID:     spanID,
-		TraceFlags: trace.FlagsSampled,
-	})
+	sc := mustSpanContext(t, "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", true)
 	ctx := trace.ContextWithRemoteSpanContext(t.Context(), sc)
 
-	header := http.Header{}
-	GRPCPropagator.Inject(ctx, propagation.HeaderCarrier(header))
+	// GRPCPropagator is used by otelgrpc on decoded gRPC metadata.MD (where
+	// grpc-go base64-encodes/decodes *-bin keys at the transport boundary).
+	md := propagation.MapCarrier{}
+	GRPCPropagator.Inject(ctx, md)
 
-	wantTraceparent := fmt.Sprintf("00-%s-%s-01", traceID, spanID)
-	if got := header.Get("traceparent"); got != wantTraceparent {
+	wantTraceparent := fmt.Sprintf("00-%s-%s-01", sc.TraceID(), sc.SpanID())
+	if got := md.Get("traceparent"); got != wantTraceparent {
 		t.Errorf("GRPCPropagator.Inject traceparent mismatch: got %q, want %q", got, wantTraceparent)
 	}
 
-	if header.Get("grpc-trace-bin") == "" {
+	if md.Get("grpc-trace-bin") == "" {
 		t.Errorf("GRPCPropagator.Inject grpc-trace-bin missing or empty")
 	}
 
-	extractedCtx := GRPCPropagator.Extract(t.Context(), propagation.HeaderCarrier(header))
+	extractedCtx := GRPCPropagator.Extract(t.Context(), md)
 	extractedSC := trace.SpanContextFromContext(extractedCtx)
 
-	if extractedSC.TraceID() != traceID {
-		t.Errorf("GRPCPropagator.Extract TraceID mismatch: got %v, want %v", extractedSC.TraceID(), traceID)
+	if extractedSC.TraceID() != sc.TraceID() {
+		t.Errorf("GRPCPropagator.Extract TraceID mismatch: got %v, want %v", extractedSC.TraceID(), sc.TraceID())
 	}
-	if extractedSC.SpanID() != spanID {
-		t.Errorf("GRPCPropagator.Extract SpanID mismatch: got %v, want %v", extractedSC.SpanID(), spanID)
+	if extractedSC.SpanID() != sc.SpanID() {
+		t.Errorf("GRPCPropagator.Extract SpanID mismatch: got %v, want %v", extractedSC.SpanID(), sc.SpanID())
 	}
+}
+
+func TestPropagators_TraceparentTakesPrecedence(t *testing.T) {
+	w3cSC := mustSpanContext(t, "11111111111111111111111111111111", "1111111111111111", true)
+	legacySC := mustSpanContext(t, "22222222222222222222222222222222", "2222222222222222", true)
+
+	t.Run("HTTPPropagator prefers traceparent over B3", func(t *testing.T) {
+		header := http.Header{}
+		HTTPPropagator.Inject(trace.ContextWithRemoteSpanContext(t.Context(), legacySC), propagation.HeaderCarrier(header))
+		propagation.TraceContext{}.Inject(trace.ContextWithRemoteSpanContext(t.Context(), w3cSC), propagation.HeaderCarrier(header))
+
+		got := trace.SpanContextFromContext(HTTPPropagator.Extract(t.Context(), propagation.HeaderCarrier(header)))
+		if got.TraceID() != w3cSC.TraceID() || got.SpanID() != w3cSC.SpanID() {
+			t.Errorf("HTTPPropagator.Extract = (%v, %v), want (%v, %v)", got.TraceID(), got.SpanID(), w3cSC.TraceID(), w3cSC.SpanID())
+		}
+	})
+
+	t.Run("GRPCPropagator prefers traceparent over grpc-trace-bin", func(t *testing.T) {
+		md := propagation.MapCarrier{}
+		GRPCPropagator.Inject(trace.ContextWithRemoteSpanContext(t.Context(), legacySC), md)
+		propagation.TraceContext{}.Inject(trace.ContextWithRemoteSpanContext(t.Context(), w3cSC), md)
+
+		got := trace.SpanContextFromContext(GRPCPropagator.Extract(t.Context(), md))
+		if got.TraceID() != w3cSC.TraceID() || got.SpanID() != w3cSC.SpanID() {
+			t.Errorf("GRPCPropagator.Extract = (%v, %v), want (%v, %v)", got.TraceID(), got.SpanID(), w3cSC.TraceID(), w3cSC.SpanID())
+		}
+	})
+}
+
+func TestIsGRPCContentType(t *testing.T) {
+	tests := []struct {
+		ct   string
+		want bool
+	}{
+		{"application/grpc", true},
+		{"application/grpc+proto", true},
+		{"application/grpc; charset=utf-8", true},
+		{" APPLICATION/GRPC+JSON ", true},
+		{"application/grpc-web", false},
+		{"application/json", false},
+		{"text/plain", false},
+		{"", false},
+	}
+	for _, tc := range tests {
+		if got := IsGRPCContentType(tc.ct); got != tc.want {
+			t.Errorf("IsGRPCContentType(%q) = %v, want %v", tc.ct, got, tc.want)
+		}
+	}
+}
+
+func TestRelayPropagator_GRPCTraceBinBase64RoundTrip(t *testing.T) {
+	sc := mustSpanContext(t, "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", true)
+	ctx := trace.ContextWithRemoteSpanContext(t.Context(), sc)
+
+	header := http.Header{"Content-Type": []string{"application/grpc+proto"}}
+	RelayPropagator.Inject(ctx, propagation.HeaderCarrier(header))
+
+	rawB64 := header.Get("grpc-trace-bin")
+	if rawB64 == "" {
+		t.Fatal("RelayPropagator.Inject did not set grpc-trace-bin for gRPC request")
+	}
+	decoded, err := base64.RawStdEncoding.DecodeString(rawB64)
+	if err != nil {
+		t.Fatalf("grpc-trace-bin %q is not valid unpadded base64: %v", rawB64, err)
+	}
+	if len(decoded) != 29 || decoded[0] != 0 || decoded[1] != 0 {
+		t.Fatalf("decoded grpc-trace-bin has unexpected format (len=%d, prefix=%x)", len(decoded), decoded[:min(2, len(decoded))])
+	}
+
+	// Extract from unpadded base64 grpc-trace-bin alone.
+	unpaddedOnly := http.Header{"Grpc-Trace-Bin": []string{rawB64}}
+	got := trace.SpanContextFromContext(RelayPropagator.Extract(t.Context(), propagation.HeaderCarrier(unpaddedOnly)))
+	if got.TraceID() != sc.TraceID() || got.SpanID() != sc.SpanID() || !got.IsSampled() || !got.IsRemote() {
+		t.Errorf("unpadded Extract = %+v, want TraceID=%v SpanID=%v Sampled=true Remote=true", got, sc.TraceID(), sc.SpanID())
+	}
+
+	// Extract from padded base64 grpc-trace-bin alone.
+	paddedOnly := http.Header{"Grpc-Trace-Bin": []string{base64.StdEncoding.EncodeToString(decoded)}}
+	got = trace.SpanContextFromContext(RelayPropagator.Extract(t.Context(), propagation.HeaderCarrier(paddedOnly)))
+	if got.TraceID() != sc.TraceID() || got.SpanID() != sc.SpanID() || !got.IsSampled() {
+		t.Errorf("padded Extract = %+v, want TraceID=%v SpanID=%v Sampled=true", got, sc.TraceID(), sc.SpanID())
+	}
+
+	// Invalid base64 is safely ignored without failing extraction.
+	invalidOnly := http.Header{"Grpc-Trace-Bin": []string{"!!!not-base64!!!"}}
+	if got := trace.SpanContextFromContext(RelayPropagator.Extract(t.Context(), propagation.HeaderCarrier(invalidOnly))); got.IsValid() {
+		t.Errorf("invalid base64 unexpectedly extracted valid SpanContext: %+v", got)
+	}
+}
+
+func TestRelayPropagator_Precedence(t *testing.T) {
+	ts, err := trace.ParseTraceState("vendor=abc")
+	if err != nil {
+		t.Fatalf("ParseTraceState() failed: %v", err)
+	}
+	w3cSC := mustSpanContext(t, "11111111111111111111111111111111", "1111111111111111", true).WithTraceState(ts)
+	binSC := mustSpanContext(t, "22222222222222222222222222222222", "2222222222222222", true)
+	b3SC := mustSpanContext(t, "33333333333333333333333333333333", "3333333333333333", true)
+
+	// Build a carrier containing all three formats with distinct IDs.
+	binHeader := http.Header{"Content-Type": []string{"application/grpc"}}
+	RelayPropagator.Inject(trace.ContextWithRemoteSpanContext(t.Context(), binSC), propagation.HeaderCarrier(binHeader))
+
+	header := http.Header{}
+	HTTPPropagator.Inject(trace.ContextWithRemoteSpanContext(t.Context(), b3SC), propagation.HeaderCarrier(header))
+	header.Set("Grpc-Trace-Bin", binHeader.Get("Grpc-Trace-Bin"))
+	propagation.TraceContext{}.Inject(trace.ContextWithRemoteSpanContext(t.Context(), w3cSC), propagation.HeaderCarrier(header))
+
+	// traceparent > grpc-trace-bin > B3 (and preserves tracestate).
+	got := trace.SpanContextFromContext(RelayPropagator.Extract(t.Context(), propagation.HeaderCarrier(header)))
+	if got.TraceID() != w3cSC.TraceID() || got.SpanID() != w3cSC.SpanID() || got.TraceState().String() != "vendor=abc" {
+		t.Errorf("all-three Extract = (%v, %v, %q), want (%v, %v, %q)",
+			got.TraceID(), got.SpanID(), got.TraceState().String(), w3cSC.TraceID(), w3cSC.SpanID(), "vendor=abc")
+	}
+
+	// Without traceparent, grpc-trace-bin > B3.
+	header.Del("Traceparent")
+	got = trace.SpanContextFromContext(RelayPropagator.Extract(t.Context(), propagation.HeaderCarrier(header)))
+	if got.TraceID() != binSC.TraceID() || got.SpanID() != binSC.SpanID() {
+		t.Errorf("bin-vs-b3 Extract = (%v, %v), want (%v, %v)", got.TraceID(), got.SpanID(), binSC.TraceID(), binSC.SpanID())
+	}
+}
+
+func TestRelayPropagator_ConditionalGRPCBinAndNoopGuard(t *testing.T) {
+	sc := mustSpanContext(t, "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", true)
+	ctx := trace.ContextWithRemoteSpanContext(t.Context(), sc)
+
+	t.Run("plain HTTP does not inject grpc-trace-bin", func(t *testing.T) {
+		header := http.Header{"Content-Type": []string{"application/json"}}
+		RelayPropagator.Inject(ctx, propagation.HeaderCarrier(header))
+		if header.Get("traceparent") == "" {
+			t.Error("expected traceparent to be set")
+		}
+		if got := header.Get("grpc-trace-bin"); got != "" {
+			t.Errorf("plain HTTP request unexpectedly got grpc-trace-bin=%q", got)
+		}
+	})
+
+	t.Run("existing grpc-trace-bin is rewritten even without gRPC content-type", func(t *testing.T) {
+		header := http.Header{"Grpc-Trace-Bin": []string{"stale"}}
+		RelayPropagator.Inject(ctx, propagation.HeaderCarrier(header))
+		got := trace.SpanContextFromContext(RelayPropagator.Extract(t.Context(), propagation.HeaderCarrier(http.Header{
+			"Grpc-Trace-Bin": []string{header.Get("Grpc-Trace-Bin")},
+		})))
+		if got.TraceID() != sc.TraceID() || got.SpanID() != sc.SpanID() {
+			t.Errorf("rewritten grpc-trace-bin decoded to (%v, %v), want (%v, %v)", got.TraceID(), got.SpanID(), sc.TraceID(), sc.SpanID())
+		}
+	})
+
+	t.Run("invalid SpanContext is a complete no-op", func(t *testing.T) {
+		header := http.Header{"Content-Type": []string{"application/grpc"}}
+		RelayPropagator.Inject(t.Context(), propagation.HeaderCarrier(header))
+		if len(header) != 1 || header.Get("X-B3-Sampled") != "" || header.Get("traceparent") != "" || header.Get("grpc-trace-bin") != "" {
+			t.Errorf("Inject with invalid SpanContext mutated headers: %v", header)
+		}
+	})
+
+	t.Run("stale single-header b3 is cleared on inject", func(t *testing.T) {
+		header := http.Header{
+			"B3":                []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-1"},
+			"X-B3-Parentspanid": []string{"cccccccccccccccc"},
+		}
+		RelayPropagator.Inject(ctx, propagation.HeaderCarrier(header))
+		if got := header.Get("b3"); got != "" {
+			t.Errorf("stale single-header b3 was not deleted: %q", got)
+		}
+		if got := header.Get("X-B3-ParentSpanId"); got != "" {
+			t.Errorf("stale X-B3-ParentSpanId was not deleted: %q", got)
+		}
+		// Even stripping traceparent, B3 extraction must see the updated SpanID.
+		header.Del("Traceparent")
+		got := trace.SpanContextFromContext(RelayPropagator.Extract(t.Context(), propagation.HeaderCarrier(header)))
+		if got.TraceID() != sc.TraceID() || got.SpanID() != sc.SpanID() {
+			t.Errorf("B3 after Inject extracted (%v, %v), want (%v, %v)", got.TraceID(), got.SpanID(), sc.TraceID(), sc.SpanID())
+		}
+	})
 }
 
 func TestIgnoreHealthAndMetrics(t *testing.T) {
