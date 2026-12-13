@@ -1,4 +1,5 @@
 load("@rules_helm//helm:defs.bzl", "helm_template")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:app.bzl", "app")
 load("//bazel:app_chart.bzl", "app_chart")
 
@@ -17,6 +18,9 @@ helm_template(
 
 app_chart(
     name = "victoriametrics-cloudmetrics-cloud",
+    extra_templates = [
+        "cloud/_helpers.tpl",
+    ],
     extra_values = ["values-cloud.yaml"],
     files = [
         ":victoriametrics-cloudmetrics-chart.cloud",
@@ -30,4 +34,14 @@ app(
         ":victoriametrics-cloudmetrics-cloud",
     ],
     visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "render_test",
+    size = "small",
+    srcs = ["render_test.sh"],
+    data = [
+        ":victoriametrics-cloudmetrics-cloud",
+        "//bazel:helm",
+    ],
 )

@@ -86,15 +86,13 @@ func WaitForClient(t testing.TB, relayPort int, serverName string) {
 	}
 }
 
-// startRelay starts a relay server on the given listener and a relay client with the given config.
-func startRelay(t testing.TB, ctx context.Context, relayLn net.Listener, config client.ClientConfig) {
+// startRelay starts a relay server on the given listener and a relay client with the given configs.
+func startRelay(t testing.TB, ctx context.Context, relayLn net.Listener, serverConfig server.Config, clientConfig client.ClientConfig) {
 	t.Helper()
-	relayServer := server.NewServer(server.Config{
-		BlockSize: 10 * 1024,
-	})
+	relayServer := server.NewServer(serverConfig)
 	go relayServer.StartOnListener(ctx, relayLn)
 
-	relayClient := client.NewClient(config)
+	relayClient := client.NewClient(clientConfig)
 	go relayClient.Start(ctx)
 }
 
@@ -113,20 +111,31 @@ type InMemoryRelayEnv struct {
 
 type SetupRelayOptions struct {
 	SetupHTTPClients func(relayHTTPClient, backendHTTPClient *http.Client)
-	// WSWire connects relay client and relay server over the WebSocket tunnel
-	// as well. Tests that use it have to run in WSSyncTest.
-	WSWire bool
+	// EnableTunnel connects relay client and relay server over the WebSocket
+	// tunnel as well. Tests that use it have to run in TunnelSyncTest.
+	EnableTunnel bool
 }
 
-// WSSyncTest is synctest.Test for tests that use the WebSocket tunnel. yamux
-// keeps its timers in a package-level sync.Pool, and a timer of one bubble
-// must not be used in another one. Two garbage collections empty the pool.
-func WSSyncTest(t *testing.T, f func(t *testing.T)) {
+// TunnelSyncTest runs f inside a synctest bubble and clears yamux's global
+// timerPool before and after.
+//
+// hashicorp/yamux keeps a package-level sync.Pool of time.Timer values. A timer
+// created inside one synctest bubble belongs to that bubble; reusing it in
+// another bubble or outside a bubble panics, and reusing a non-bubble timer
+// inside a bubble uses the real clock instead of the fake clock. Two runtime.GC
+// calls are needed to clear a sync.Pool because the first moves entries to the
+// pool's victim cache and the second drops them.
+//
+// Callers must not use t.Parallel(), because the shared timerPool cannot be
+// isolated between concurrent tests.
+func TunnelSyncTest(t *testing.T, f func(t *testing.T)) {
 	t.Helper()
-	defer func() {
+	clearPool := func() {
 		runtime.GC()
 		runtime.GC()
-	}()
+	}
+	clearPool()
+	defer clearPool()
 	synctest.Test(t, f)
 }
 
@@ -136,8 +145,8 @@ func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler
 	t.Helper()
 
 	relayServer := server.NewServer(server.Config{
-		BlockSize: 10 * 1024,
-		WSWire:    opts.WSWire,
+		BlockSize:    10 * 1024,
+		EnableTunnel: opts.EnableTunnel,
 	})
 	relayTS := httptest.NewTestServer(t, relayServer.Handler())
 	backendTS := httptest.NewTestServer(t, backendHandler)
@@ -152,13 +161,12 @@ func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler
 		opts.SetupHTTPClients(relayHTTPClient, &backendHTTPClient)
 	}
 
-	config.WSWire = opts.WSWire
-	if opts.WSWire {
+	config.EnableTunnel = opts.EnableTunnel
+	if opts.EnableTunnel {
 		config.RelayScheme = "http"
 		config.RelayAddress = strings.TrimPrefix(relayTS.URL, "http://")
 		config.BackendScheme = "http"
 		config.BackendAddress = strings.TrimPrefix(backendTS.URL, "http://")
-		config.DisableAuthForRemote = true
 	}
 
 	relayClient := client.NewClient(config)
@@ -193,6 +201,13 @@ func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler
 // It returns the environment, a listener for the backend server, and a cleanup function.
 func SetupRelay(t testing.TB, config client.ClientConfig) (*RelayEnv, net.Listener, func()) {
 	t.Helper()
+	return SetupRelayWithServerConfig(t, server.Config{BlockSize: 10 * 1024}, config)
+}
+
+// SetupRelayWithServerConfig creates a new relay environment with explicit
+// server and client configurations.
+func SetupRelayWithServerConfig(t testing.TB, serverConfig server.Config, config client.ClientConfig) (*RelayEnv, net.Listener, func()) {
+	t.Helper()
 
 	backendLn, backendPort := listenAndPort(t)
 	relayLn, relayPort := listenAndPort(t)
@@ -201,7 +216,7 @@ func SetupRelay(t testing.TB, config client.ClientConfig) (*RelayEnv, net.Listen
 	config.BackendAddress = fmt.Sprintf("127.0.0.1:%d", backendPort)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	startRelay(t, ctx, relayLn, config)
+	startRelay(t, ctx, relayLn, serverConfig, config)
 	waitForRelay(t, relayPort)
 
 	cleanup := func() {

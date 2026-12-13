@@ -16,6 +16,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +27,10 @@ import (
 
 	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
 
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -75,8 +80,11 @@ func TestLocalProxy(t *testing.T) {
 					if req.Method != "GET" || req.URL.Path != "/server/request" {
 						t.Errorf("Relay Req 1: expected GET /server/request, got %s %s", req.Method, req.URL.Path)
 					}
-					if req.URL.Query().Get("server") != "foo" {
-						t.Errorf("Relay Req 1: expected query server=foo, got %q", req.URL.RawQuery)
+					if got := req.URL.Query().Get("server"); got != "foo" {
+						t.Errorf("Relay Req 1: expected query server=foo, got %q", got)
+					}
+					if got := req.Header.Get("X-Server-Name"); got != "foo" {
+						t.Errorf("Relay Req 1: expected header X-Server-Name=foo, got %q", got)
 					}
 					return &http.Response{
 						StatusCode: 200,
@@ -86,8 +94,8 @@ func TestLocalProxy(t *testing.T) {
 					if req.Method != "POST" || req.URL.Path != "/server/response" {
 						t.Errorf("Relay Req 2: expected POST /server/response, got %s %s", req.Method, req.URL.Path)
 					}
-					if req.URL.Query().Get("server") != "foo" {
-						t.Errorf("Relay Req 2: expected query server=foo, got %q", req.URL.RawQuery)
+					if got := req.Header.Get("X-Server-Name"); got != "foo" {
+						t.Errorf("Relay Req 2: expected header X-Server-Name=foo, got %q", got)
 					}
 					body, _ := io.ReadAll(req.Body)
 					if !bytes.Equal(body, respPayload) {
@@ -245,6 +253,99 @@ func TestBackendError(t *testing.T) {
 	})
 }
 
+func TestOwnTunnelRequestIsRefused(t *testing.T) {
+	tests := []struct {
+		name       string
+		url        string
+		serverName string
+		// wantBackendRequests is how many requests reach the backend.
+		wantBackendRequests int
+		wantStatus          int32
+	}{
+		{
+			name:       "own_tunnel_request",
+			url:        "http://invalid/server/ws",
+			serverName: "foo",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:                "other_server_name",
+			url:                 "http://invalid/server/ws",
+			serverName:          "bar",
+			wantBackendRequests: 1,
+			wantStatus:          http.StatusOK,
+		},
+		{
+			name:                "other_path",
+			url:                 "http://invalid/server/wss",
+			serverName:          "foo",
+			wantBackendRequests: 1,
+			wantStatus:          http.StatusOK,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reqPayload, err := proto.Marshal(&pb.HttpRequest{
+					Id:     proto.String("15"),
+					Method: proto.String("GET"),
+					Url:    proto.String(tc.url),
+					Header: []*pb.HttpHeader{{
+						Name:  proto.String(serverNameHeader),
+						Value: proto.String(tc.serverName),
+					}},
+				})
+				if err != nil {
+					t.Fatalf("proto.Marshal() failed: %v", err)
+				}
+
+				relayRequests := 0
+				var gotStatus int32
+				relayClient := &http.Client{Transport: &mockTransport{
+					roundTrip: func(req *http.Request) (*http.Response, error) {
+						relayRequests++
+						if relayRequests == 1 {
+							return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(reqPayload))}, nil
+						}
+						body, err := io.ReadAll(req.Body)
+						if err != nil {
+							t.Errorf("io.ReadAll() of %s %q failed: %v", req.Method, req.URL.Path, err)
+						}
+						resp := &pb.HttpResponse{}
+						if err := proto.Unmarshal(body, resp); err != nil {
+							t.Errorf("proto.Unmarshal() of %s %q failed: %v", req.Method, req.URL.Path, err)
+						}
+						gotStatus = resp.GetStatusCode()
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+					},
+				}}
+				backendRequests := 0
+				backendClient := &http.Client{Transport: &mockTransport{
+					roundTrip: func(req *http.Request) (*http.Response, error) {
+						backendRequests++
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+					},
+				}}
+
+				cfg := DefaultClientConfig()
+				cfg.ServerName = "foo"
+				c := NewClient(cfg)
+				if err := c.localProxy(t.Context(), relayClient, backendClient); err != nil {
+					t.Errorf("localProxy(%q, %s=%q) = %v, want nil", tc.url, serverNameHeader, tc.serverName, err)
+				}
+				synctest.Wait()
+
+				if backendRequests != tc.wantBackendRequests {
+					t.Errorf("localProxy(%q, %s=%q) sent %d requests to backend, want %d", tc.url, serverNameHeader, tc.serverName, backendRequests, tc.wantBackendRequests)
+				}
+				if gotStatus != tc.wantStatus {
+					t.Errorf("localProxy(%q, %s=%q) posted status %d, want %d", tc.url, serverNameHeader, tc.serverName, gotStatus, tc.wantStatus)
+				}
+			})
+		})
+	}
+}
+
 func TestServerTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		relayRequests := 0
@@ -357,8 +458,8 @@ func TestStreamToBackend(t *testing.T) {
 			if got := req.URL.Query().Get("id"); got != "15" {
 				t.Errorf("Relay Req %d: expected query id=15, got %q", relayRequests, req.URL.RawQuery)
 			}
-			if got := req.URL.Query().Get("server"); got != "foo" {
-				t.Errorf("Relay Req %d: expected query server=foo, got %q", relayRequests, req.URL.RawQuery)
+			if got := req.Header.Get("X-Server-Name"); got != "foo" {
+				t.Errorf("Relay Req %d: expected header X-Server-Name=foo, got %q", relayRequests, got)
 			}
 			switch relayRequests {
 			case 1:
@@ -395,5 +496,105 @@ func TestStreamToBackend(t *testing.T) {
 	}
 	if !backendWriter.closed {
 		t.Errorf("Expected backendWriter to be closed")
+	}
+}
+
+func TestHandleRequestSpanHierarchy(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSyncer(exporter),
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.NeverSample())),
+	)
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	cfg := DefaultClientConfig()
+	cfg.ServerName = "foo"
+	cfg.MaxChunkSize = 4
+	cfg.BlockSize = 4
+	cfg.TracerProvider = tp
+	c := NewClient(cfg)
+
+	var postCount int
+	relayClient := &http.Client{
+		Transport: &mockTransport{
+			roundTrip: func(req *http.Request) (*http.Response, error) {
+				postCount++
+				_, _ = io.ReadAll(req.Body)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("ok")),
+				}, nil
+			},
+		},
+	}
+	backendClient := &http.Client{
+		Transport: &mockTransport{
+			roundTrip: func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/grpc"}},
+					Body:       io.NopCloser(strings.NewReader("chunk1-chunk2-chunk3")),
+				}, nil
+			},
+		},
+	}
+
+	const parentTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const parentSpanID = "00f067aa0ba902b7"
+	pbreq := &pb.HttpRequest{
+		Id:     proto.String("foo:1"),
+		Method: proto.String(http.MethodPost),
+		Url:    proto.String("http://invalid/pkg.Svc/Stream"),
+		Header: []*pb.HttpHeader{
+			{Name: proto.String("Content-Type"), Value: proto.String("application/grpc")},
+			{Name: proto.String("Traceparent"), Value: proto.String("00-" + parentTraceID + "-" + parentSpanID + "-01")},
+		},
+	}
+
+	c.handleRequest(t.Context(), relayClient, backendClient, pbreq)
+	if err := tp.ForceFlush(t.Context()); err != nil {
+		t.Fatalf("ForceFlush() failed: %v", err)
+	}
+	if postCount < 2 {
+		t.Fatalf("expected chunked response (>1 posts), got %d", postCount)
+	}
+
+	byName := map[string]tracetest.SpanStub{}
+	var forwardSpans int
+	for _, sp := range exporter.GetSpans() {
+		if sp.Name == "Forwarding response to relay" {
+			forwardSpans++
+		}
+		byName[sp.Name] = sp
+	}
+	if forwardSpans != 1 {
+		t.Fatalf("got %d 'Forwarding response to relay' spans across %d chunks, want 1", forwardSpans, postCount)
+	}
+
+	recvSpan, ok := byName["Recv./pkg.Svc/Stream"]
+	if !ok {
+		t.Fatalf("missing Recv./pkg.Svc/Stream span; got %v", byName)
+	}
+	if recvSpan.SpanKind != trace.SpanKindServer {
+		t.Errorf("Recv span kind = %v, want SpanKindServer", recvSpan.SpanKind)
+	}
+	if recvSpan.SpanContext.TraceID().String() != parentTraceID || recvSpan.Parent.SpanID().String() != parentSpanID {
+		t.Errorf("Recv span trace/parent = (%s, %s), want (%s, %s)",
+			recvSpan.SpanContext.TraceID(), recvSpan.Parent.SpanID(), parentTraceID, parentSpanID)
+	}
+
+	fwdSpan := byName["Forwarding response to relay"]
+	if fwdSpan.Parent.SpanID() != recvSpan.SpanContext.SpanID() {
+		t.Errorf("Forwarding response span parent = %s, want Recv span %s (not ended channel span)",
+			fwdSpan.Parent.SpanID(), recvSpan.SpanContext.SpanID())
+	}
+	var gotBytes int64
+	for _, a := range fwdSpan.Attributes {
+		if a.Key == attribute.Key("relay.bytes") {
+			gotBytes = a.Value.AsInt64()
+		}
+	}
+	if gotBytes != int64(len("chunk1-chunk2-chunk3")) {
+		t.Errorf("relay.bytes = %d, want %d", gotBytes, len("chunk1-chunk2-chunk3"))
 	}
 }

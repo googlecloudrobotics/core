@@ -29,7 +29,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -39,27 +38,31 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
 	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
 	"github.com/googlecloudrobotics/ilog"
 
 	"github.com/cenkalti/backoff/v4"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/net/http2"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
 	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
 )
+
+const tracerName = "github.com/googlecloudrobotics/core/src/go/cmd/http-relay-client/client"
 
 var (
 	ErrTimeout        = errors.New(http.StatusText(http.StatusRequestTimeout))
 	ErrForbidden      = errors.New(http.StatusText(http.StatusForbidden))
 	debugLogs    bool = false
-	tracer            = otel.Tracer("github.com/googlecloudrobotics/core/src/go/cmd/http-relay-client/client")
 )
 
 // This is a package internal variable which we define to be able to overwrite
@@ -96,7 +99,13 @@ type ClientConfig struct {
 
 	DisableHttp2 bool
 	ForceHttp2   bool
-	WSWire       bool
+	// EnableTunnel keeps a WebSocket tunnel to the relay server open alongside
+	// HTTP polling. A relay server that supports the tunnel uses it instead of
+	// polling.
+	EnableTunnel bool
+
+	// TracerProvider optionally overrides the global OpenTelemetry TracerProvider.
+	TracerProvider trace.TracerProvider
 }
 
 type RelayServerError struct {
@@ -147,20 +156,26 @@ func DefaultClientConfig() ClientConfig {
 
 		DisableHttp2: false,
 		ForceHttp2:   false,
-		WSWire:       true,
+		EnableTunnel: false,
 	}
 }
 
 type Client struct {
 	config ClientConfig
 	wg     sync.WaitGroup
-	ws     *wsRelay
+	tracer trace.Tracer
+	tunnel *tunnelClient
 }
 
 func NewClient(config ClientConfig) *Client {
-	c := &Client{}
-	c.config = config
-	return c
+	tracer := otel.Tracer(tracerName)
+	if config.TracerProvider != nil {
+		tracer = config.TracerProvider.Tracer(tracerName)
+	}
+	return &Client{
+		config: config,
+		tracer: tracer,
+	}
 }
 
 func (c *Client) Start(ctx context.Context) {
@@ -212,23 +227,23 @@ func (c *Client) Start(ctx context.Context) {
 
 	var transport http.RoundTripper
 	if c.config.ForceHttp2 {
-		h2transport := &http2.Transport{}
-		h2transport.TLSClientConfig = tlsConfig
-
 		if c.config.DisableHttp2 {
 			slog.Error("Cannot use --force_http2 together with --disable_http2")
 			os.Exit(1)
 		}
 
+		h2transport := http.DefaultTransport.(*http.Transport).Clone()
+		h2transport.MaxIdleConns = c.config.MaxIdleConnsPerHost
+		h2transport.MaxIdleConnsPerHost = c.config.MaxIdleConnsPerHost
+		h2transport.TLSClientConfig = tlsConfig
+		protocols := new(http.Protocols)
 		if c.config.BackendScheme == "http" {
 			// Enable HTTP/2 Cleartext (H2C) for gRPC backends.
-			h2transport.AllowHTTP = true
-			h2transport.DialTLS = func(network, addr string, cfg *tls.Config) (net.Conn, error) {
-				// Pretend we are dialing a TLS endpoint.
-				// Note, we ignore the passed tls.Config
-				return net.Dial(network, addr)
-			}
+			protocols.SetUnencryptedHTTP2(true)
+		} else {
+			protocols.SetHTTP2(true)
 		}
+		h2transport.Protocols = protocols
 
 		transport = h2transport
 	} else {
@@ -249,6 +264,16 @@ func (c *Client) Start(ctx context.Context) {
 		transport = h1transport
 	}
 
+	transportOpts := []otelhttp.Option{
+		otelhttp.WithPropagators(telemetry.RelayPropagator),
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+			return r.URL.Path
+		}),
+	}
+	if c.config.TracerProvider != nil {
+		transportOpts = append(transportOpts, otelhttp.WithTracerProvider(c.config.TracerProvider))
+	}
+
 	// TODO(https://github.com/golang/go/issues/31391): reimplement timeouts if possible
 	// (see also https://github.com/golang/go/issues/30876)
 	local := &http.Client{
@@ -256,36 +281,30 @@ func (c *Client) Start(ctx context.Context) {
 			// Don't follow redirects: instead, pass them through the relay untouched.
 			return http.ErrUseLastResponse
 		},
-		Transport: otelhttp.NewTransport(
-			transport,
-			otelhttp.WithPropagators(telemetry.HTTPPropagator),
-			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-				return r.URL.Path
-			}),
-		),
+		Transport: otelhttp.NewTransport(transport, transportOpts...),
 	}
 
-	if c.config.WSWire {
-		wsClient, err := newWSHTTPClient(ctx, c.config)
+	if c.config.EnableTunnel {
+		tunnelHTTPClient, err := newTunnelHTTPClient(ctx, c.config)
 		if err != nil {
-			slog.Error("unable to set up credentials for the WebSocket tunnel to the relay-server", ilog.Err(err))
+			slog.Error("unable to set up credentials for the WebSocket tunnel to the relay server", ilog.Err(err))
 			os.Exit(1)
 		}
-		c.ws = newWSRelay(c.config, wsClient, local.Transport)
+		c.tunnel = newTunnelClient(c.config, tunnelHTTPClient, local.Transport)
 	}
 
 	c.StartWithClients(ctx, remote, local)
 }
 
 func (c *Client) StartWithClients(ctx context.Context, remote, local *http.Client) {
-	if c.ws == nil && c.config.WSWire {
+	if c.tunnel == nil && c.config.EnableTunnel {
 		// Start sets a client that speaks HTTP/1.1. A caller that brings its
 		// own clients has to make sure that remote does.
-		c.ws = newWSRelay(c.config, remote, local.Transport)
+		c.tunnel = newTunnelClient(c.config, remote, local.Transport)
 	}
-	if c.ws != nil {
+	if c.tunnel != nil {
 		c.wg.Go(func() {
-			c.ws.run(ctx)
+			c.tunnel.run(ctx)
 		})
 	}
 	for i := 0; i < c.config.NumPendingRequests; i++ {
@@ -309,26 +328,13 @@ func (c *Client) getRequest(ctx context.Context, remote *http.Client, relayURL s
 	if err != nil {
 		return nil, err
 	}
-
-	// See httprelay.ServerIDHeader.
-	var tunnelServerID string
-	if c.ws != nil {
-		tunnelServerID = c.ws.tunnelServerID()
-	}
-	if tunnelServerID != "" {
-		req.Header.Set(httprelay.ServerIDHeader, tunnelServerID)
-	}
+	req.Header.Set("X-Server-Name", c.config.ServerName)
 
 	resp, err := remote.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-
-	if id := resp.Header.Get(httprelay.ServerIDHeader); tunnelServerID != "" && id != "" && id != tunnelServerID {
-		c.ws.serverMoved(tunnelServerID)
-	}
-
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
@@ -413,16 +419,15 @@ func (c *Client) createBackendRequest(breq *pb.HttpRequest) (*http.Request, erro
 // It returns both a new pb.HttpResponse as well as the related http.Response so
 // that the caller can access e.g. http trailers once the response body has
 // been read.
-func makeBackendRequest(ctx context.Context, local *http.Client, req *http.Request, id string) (*pb.HttpResponse, *http.Response, error) {
-	backendCtx, backendSpan := tracer.Start(ctx, "Sent."+req.URL.Path)
-	resp, err := local.Do(req.WithContext(backendCtx))
+func (c *Client) makeBackendRequest(ctx context.Context, local *http.Client, req *http.Request, id string) (*pb.HttpResponse, *http.Response, error) {
+	// otelhttp.Transport creates a SpanKindClient span covering the full
+	// backend request and streaming response body lifetime until EOF/Close.
+	resp, err := local.Do(req.WithContext(ctx))
 	if err != nil {
-		backendSpan.End()
 		return nil, nil, err
 	}
-	backendSpan.End()
 
-	_, backendResp := tracer.Start(ctx, "Creating response (proto marshaling)")
+	_, backendResp := c.tracer.Start(ctx, "Creating response (proto marshaling)")
 	defer backendResp.End()
 
 	if debugLogs {
@@ -456,13 +461,19 @@ func (c *Client) postResponse(remote *http.Client, br *pb.HttpResponse) error {
 	}
 
 	responseUrl := url.URL{
-		Scheme:   c.config.RelayScheme,
-		Host:     c.config.RelayAddress,
-		Path:     c.config.RelayPrefix + "/server/response",
-		RawQuery: url.Values{"server": {c.config.ServerName}}.Encode(),
+		Scheme: c.config.RelayScheme,
+		Host:   c.config.RelayAddress,
+		Path:   c.config.RelayPrefix + "/server/response",
 	}
 
-	resp, err := remote.Post(responseUrl.String(), "application/vnd.google.protobuf;proto=cloudrobotics.http_relay.v1alpha1.HttpResponse", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, responseUrl.String(), bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("couldn't create response request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/vnd.google.protobuf;proto=cloudrobotics.http_relay.v1alpha1.HttpResponse")
+	req.Header.Set("X-Server-Name", c.config.ServerName)
+
+	resp, err := remote.Do(req)
 	if err != nil {
 		return fmt.Errorf("couldn't post response to relay server: %v", err)
 	}
@@ -572,9 +583,15 @@ func (c *Client) buildResponses(in <-chan []byte, resp *pb.HttpResponse, out cha
 // This is not strictly necessary, but avoids kubectl hanging in such cases. As
 // this is best-effort, errors posting the response are logged and ignored.
 func (c *Client) postErrorResponse(remote *http.Client, id string, message string) {
+	c.postTextResponse(remote, id, http.StatusInternalServerError, message)
+}
+
+// postTextResponse answers the client's request with a status and a plain-text
+// body. Errors posting the response are logged and ignored.
+func (c *Client) postTextResponse(remote *http.Client, id string, status int, message string) {
 	resp := &pb.HttpResponse{
 		Id:         proto.String(id),
-		StatusCode: proto.Int32(http.StatusInternalServerError),
+		StatusCode: proto.Int32(int32(status)),
 		Header: []*pb.HttpHeader{{
 			Name:  proto.String("Content-Type"),
 			Value: proto.String("text/plain"),
@@ -603,12 +620,20 @@ func (c *Client) streamToBackend(remote *http.Client, id string, backendWriter i
 		Scheme:   c.config.RelayScheme,
 		Host:     c.config.RelayAddress,
 		Path:     c.config.RelayPrefix + "/server/requeststream",
-		RawQuery: url.Values{"id": {id}, "server": {c.config.ServerName}}.Encode(),
+		RawQuery: url.Values{"id": {id}}.Encode(),
 	}).String()
 	for {
 		// Get data from the "request stream", then copy it to the backend.
 		// We use a Post with empty body to avoid caching.
-		resp, err := remote.Post(streamURL, "text/plain", http.NoBody)
+		req, err := http.NewRequest(http.MethodPost, streamURL, http.NoBody)
+		if err != nil {
+			slog.Error("Failed to create request stream request",
+				slog.String("ID", id), ilog.Err(err))
+			return
+		}
+		req.Header.Set("Content-Type", "text/plain")
+		req.Header.Set("X-Server-Name", c.config.ServerName)
+		resp, err := remote.Do(req)
 		if err != nil {
 			// TODO(rodrigoq): detect transient failure and retry w/ backoff?
 			// e.g. "server status Request Timeout: No request received within timeout"
@@ -648,26 +673,52 @@ func (c *Client) streamToBackend(remote *http.Client, id string, backendWriter i
 	}
 }
 
+// isOwnTunnelRequest reports whether a polled request is the attempt of a relay
+// client with this server name to open the WebSocket tunnel.
+func (c *Client) isOwnTunnelRequest(req *pb.HttpRequest) bool {
+	u, err := url.Parse(req.GetUrl())
+	if err != nil || u.Path != httprelay.TunnelPath {
+		return false
+	}
+	for _, h := range req.GetHeader() {
+		if h.GetName() == serverNameHeader && h.GetValue() == c.config.ServerName {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) handleRequest(ctx context.Context, remote *http.Client, local *http.Client, pbreq *pb.HttpRequest) {
 	ts := time.Now()
 	id := *pbreq.Id
+	if c.isOwnTunnelRequest(pbreq) {
+		// A relay server from before the WebSocket tunnel has no handler for
+		// the tunnel path. It takes the attempt to open the tunnel for a user
+		// request to the backend that X-Server-Name names, which is this
+		// client, and hands it out on a poll. Refuse it here instead of
+		// sending it to the backend.
+		c.postTextResponse(remote, id, http.StatusNotFound, "the relay server has no WebSocket tunnel")
+		return
+	}
 	req, err := c.createBackendRequest(pbreq)
 	if err != nil {
 		c.postErrorResponse(remote, id, fmt.Sprintf("Failed to create request for backend: %v", err))
 		return
 	}
 	// Measure edge processing time.
-	extractedCtx := telemetry.HTTPPropagator.Extract(ctx, propagation.HeaderCarrier(req.Header))
-	ctx, span := tracer.Start(extractedCtx, "Recv."+req.URL.Path)
+	extractedCtx := telemetry.RelayPropagator.Extract(ctx, propagation.HeaderCarrier(req.Header))
+	ctx, span := c.tracer.Start(extractedCtx, "Recv."+req.URL.Path, trace.WithSpanKind(trace.SpanKindServer))
 	defer span.End()
 
 	backendCtx, cancelBackend := context.WithCancel(ctx)
 	defer cancelBackend()
 
-	resp, hresp, err := makeBackendRequest(backendCtx, local, req, id)
+	resp, hresp, err := c.makeBackendRequest(backendCtx, local, req, id)
 	if err != nil {
 		// Even if we couldn't handle the backend request, send an
 		// answer to the relay that signals the error.
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		errorMessage := fmt.Sprintf("Backend request failed with error: %v", err)
 		slog.Error("BackendRequest",
 			slog.String("ID", id), slog.String("Message", errorMessage))
@@ -694,7 +745,7 @@ func (c *Client) handleRequest(ctx context.Context, remote *http.Client, local *
 		defer hresp.Body.Close()
 	}
 
-	ctx, respChSpan := tracer.Start(ctx, "Building (chunked) response channel")
+	_, respChSpan := c.tracer.Start(ctx, "Building (chunked) response channel")
 
 	bodyChannel := make(chan []byte)
 	responseChannel := make(chan *pb.HttpResponse)
@@ -714,9 +765,25 @@ func (c *Client) handleRequest(ctx context.Context, remote *http.Client, local *
 		Clock:               backoff.SystemClock,
 	}
 
+	_, forwardSpan := c.tracer.Start(ctx, "Forwarding response to relay")
+	var chunks, keepalives, totalBytes int64
+	defer func() {
+		forwardSpan.SetAttributes(
+			attribute.Int64("relay.chunks", chunks),
+			attribute.Int64("relay.bytes", totalBytes),
+			attribute.Int64("relay.keepalives", keepalives),
+		)
+		forwardSpan.End()
+	}()
+
 	// This call here blocks until all data from the bodyChannel has been read.
 	for resp := range responseChannel {
-		_, respCh := tracer.Start(ctx, "Sending response from channel")
+		if len(resp.Body) == 0 && resp.StatusCode == nil && !resp.GetEof() {
+			keepalives++
+		} else {
+			chunks++
+			totalBytes += int64(len(resp.Body))
+		}
 
 		// Q(hauke): do we really need exponential backoff in the relay?
 		exponentialBackoff.Reset()
@@ -755,6 +822,8 @@ func (c *Client) handleRequest(ctx context.Context, remote *http.Client, local *
 		// A missing chunk will cause clients to receive corrupted data, in most cases it is better
 		// to close the connection to avoid that.
 		if err != nil {
+			forwardSpan.RecordError(err)
+			forwardSpan.SetStatus(codes.Error, err.Error())
 			slog.Error("Closing backend connection",
 				slog.String("ID", *resp.Id), ilog.Err(err))
 			if hresp.StatusCode == http.StatusSwitchingProtocols {
@@ -770,10 +839,8 @@ func (c *Client) handleRequest(ctx context.Context, remote *http.Client, local *
 			// Drain the response channel to avoid blocking buildResponses.
 			for range responseChannel {
 			}
-			respCh.End()
 			break
 		}
-		respCh.End()
 	}
 }
 
