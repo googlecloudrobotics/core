@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
@@ -38,6 +39,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -1176,4 +1178,54 @@ func TestServerNameSpanAttribute(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestShutdownDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const delay = time.Minute
+		ln := bufconn.Listen(64 << 10)
+		ctx, shutdown := context.WithCancel(t.Context())
+		defer shutdown()
+
+		s := NewServer(Config{ShutdownDelay: delay})
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			s.StartOnListener(ctx, ln)
+		}()
+
+		hc := &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return ln.DialContext(ctx)
+			},
+			DisableKeepAlives: true,
+		}}
+		get := func(path string) int {
+			t.Helper()
+			resp, err := hc.Get("http://relay" + path)
+			if err != nil {
+				t.Fatalf("GET %s failed: %v", path, err)
+			}
+			resp.Body.Close()
+			return resp.StatusCode
+		}
+
+		if got := get("/healthz"); got != http.StatusOK {
+			t.Fatalf("GET /healthz before shutdown = %d, want 200", got)
+		}
+
+		shutdown()
+		start := time.Now()
+
+		// Just before the delay ends, the server still serves.
+		time.Sleep(delay - time.Nanosecond)
+		if got := get("/healthz"); got != http.StatusOK {
+			t.Errorf("GET /healthz during shutdown delay = %d, want 200", got)
+		}
+
+		<-stopped
+		if got, limit := time.Since(start), delay+time.Second; got > limit {
+			t.Errorf("server stopped %v after shutdown, want at most %v", got, limit)
+		}
+	})
 }

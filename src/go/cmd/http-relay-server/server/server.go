@@ -81,6 +81,9 @@ type Config struct {
 	InactiveBackendTimeout time.Duration
 	// TracerProvider optionally overrides the global OpenTelemetry TracerProvider.
 	TracerProvider trace.TracerProvider
+	// ShutdownDelay keeps the HTTP listener accepting requests briefly after
+	// cancellation starts. This covers load-balancer endpoint propagation.
+	ShutdownDelay time.Duration
 }
 
 type Server struct {
@@ -671,20 +674,26 @@ func (s *Server) StartOnListener(ctx context.Context, ln net.Listener) {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
+	serveCtx, stopServing := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopServing()
 	h1s := &http.Server{
 		Protocols: protocols,
 		Handler:   s.Handler(),
 		BaseContext: func(l net.Listener) context.Context {
-			return ctx
+			return serveCtx
 		},
 	}
 	// Wait for the server to terminate, either because it failed to create a
 	// listener, or because the context was cancelled.
 	g, gCtx := errgroup.WithContext(ctx)
-	slog.Info("Relay server listening", slog.Int("Port", ln.Addr().(*net.TCPAddr).Port))
+	var port int
+	if addr, ok := ln.Addr().(*net.TCPAddr); ok {
+		port = addr.Port
+	}
+	slog.Info("Relay server listening", slog.Int("Port", port))
 
 	g.Go(func() error {
-		s.StartReaper(gCtx)
+		s.StartReaper(serveCtx)
 		return nil
 	})
 
@@ -697,9 +706,14 @@ func (s *Server) StartOnListener(ctx context.Context, ln net.Listener) {
 	})
 	g.Go(func() error {
 		<-gCtx.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), cleanShutdownTimeout)
+		if ctx.Err() != nil && s.conf.ShutdownDelay > 0 {
+			slog.Info("Delaying HTTP listener shutdown for endpoint drain", slog.Duration("Remaining", s.conf.ShutdownDelay))
+			time.Sleep(s.conf.ShutdownDelay)
+		}
+		stopServing()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cleanShutdownTimeout)
 		defer cancel()
-		return h1s.Shutdown(ctx)
+		return h1s.Shutdown(shutdownCtx)
 	})
 
 	if err := g.Wait(); err != nil {
