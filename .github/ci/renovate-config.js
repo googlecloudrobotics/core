@@ -26,6 +26,7 @@ export default {
     '^third_party/cert-manager/update\\.sh$',
     '^third_party/envoy-gateway/update\\.sh$',
     '^third_party/kube-prometheus-stack/update\\.sh$',
+    '^third_party/victoria-metrics-k8s-stack/update\\.sh$',
   ],
   enabledManagers: [
     'bazel-module',
@@ -114,6 +115,21 @@ export default {
       depNameTemplate: 'kube-prometheus-stack',
     },
     {
+      // The victoria-metrics-k8s-stack chart is vendored as a .tgz along with
+      // its CRDs, which update.sh fetches and extracts in the postUpgradeTask
+      // below.
+      customType: 'regex',
+      managerFilePatterns: [
+        'third_party/victoria-metrics-k8s-stack/BUILD.bazel',
+      ],
+      matchStrings: [
+        'VICTORIA_METRICS_K8S_STACK_VERSION = "(?<currentValue>[^"]+)"',
+      ],
+      datasourceTemplate: 'helm',
+      registryUrlTemplate: 'https://victoriametrics.github.io/helm-charts',
+      depNameTemplate: 'victoria-metrics-k8s-stack',
+    },
+    {
       customType: 'regex',
       managerFilePatterns: [
         'src/app_charts/base/cloud/nginx-ingress-controller-shield.yaml',
@@ -195,6 +211,20 @@ export default {
         fileFilters: [
           'third_party/kube-prometheus-stack/*.tgz',
           'third_party/kube-prometheus-stack/*.yaml',
+        ],
+        executionMode: 'update',
+      },
+    },
+    {
+      matchManagers: ['custom.regex'],
+      matchDatasources: ['helm'],
+      matchDepNames: ['victoria-metrics-k8s-stack'],
+      postUpgradeTasks: {
+        installTools: { helm: {} },
+        commands: ['third_party/victoria-metrics-k8s-stack/update.sh'],
+        fileFilters: [
+          'third_party/victoria-metrics-k8s-stack/*.tgz',
+          'third_party/victoria-metrics-k8s-stack/*.yaml',
         ],
         executionMode: 'update',
       },
