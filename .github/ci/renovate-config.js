@@ -25,6 +25,7 @@ export default {
     '^python3 -m pip install pyyaml$',
     '^third_party/cert-manager/update\\.sh$',
     '^third_party/envoy-gateway/update\\.sh$',
+    '^third_party/kube-prometheus-stack/update\\.sh$',
   ],
   enabledManagers: [
     'bazel-module',
@@ -100,6 +101,19 @@ export default {
       depNameTemplate: 'envoyproxy/gateway',
     },
     {
+      // The kube-prometheus-stack chart is vendored as a .tgz along with its
+      // CRDs, which update.sh fetches and extracts in the postUpgradeTask below.
+      customType: 'regex',
+      managerFilePatterns: ['third_party/kube-prometheus-stack/BUILD.bazel'],
+      matchStrings: [
+        'KUBE_PROMETHEUS_STACK_VERSION = "(?<currentValue>[^"]+)"',
+      ],
+      datasourceTemplate: 'helm',
+      registryUrlTemplate:
+        'https://prometheus-community.github.io/helm-charts',
+      depNameTemplate: 'kube-prometheus-stack',
+    },
+    {
       customType: 'regex',
       managerFilePatterns: [
         'src/app_charts/base/cloud/nginx-ingress-controller-shield.yaml',
@@ -167,6 +181,20 @@ export default {
           'third_party/envoy-gateway/dashboards/*.json',
           'third_party/gateway-api/gatewayapi-crds.yaml',
           'third_party/gateway-api/update.sh',
+        ],
+        executionMode: 'update',
+      },
+    },
+    {
+      matchManagers: ['custom.regex'],
+      matchDatasources: ['helm'],
+      matchDepNames: ['kube-prometheus-stack'],
+      postUpgradeTasks: {
+        installTools: { helm: {} },
+        commands: ['third_party/kube-prometheus-stack/update.sh'],
+        fileFilters: [
+          'third_party/kube-prometheus-stack/*.tgz',
+          'third_party/kube-prometheus-stack/*.yaml',
         ],
         executionMode: 'update',
       },
