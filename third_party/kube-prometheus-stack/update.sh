@@ -1,77 +1,67 @@
 #!/bin/bash
+# Fetches the kube-prometheus-stack chart for the version in BUILD.bazel,
+# replacing the previously vendored chart and regenerating 00-crds.yaml and
+# 01-crds.yaml from the chart's bundled CRDs.
+#
+# Usage: third_party/kube-prometheus-stack/update.sh [VERSION]
+#
+# If VERSION is given, KUBE_PROMETHEUS_STACK_VERSION in BUILD.bazel is updated
+# first. Renovate updates BUILD.bazel itself and then runs this script without
+# arguments, see .github/ci/renovate-config.js.
+
 set -euo pipefail
 
-SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
-REPO_ROOT=$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)
-cd "${SCRIPT_DIR}"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BUILD="${DIR}/BUILD.bazel"
 
-CHART_NAME="kube-prometheus-stack"
-REPO_NAME="prometheus-community"
+if [[ $# -gt 1 ]]; then
+  echo "Usage: $0 [VERSION]" >&2
+  exit 1
+elif [[ $# -eq 1 ]]; then
+  if [[ -z "$1" ]]; then
+    echo "VERSION must not be empty" >&2
+    exit 1
+  fi
+  sed -i "s/^KUBE_PROMETHEUS_STACK_VERSION = \".*\"$/KUBE_PROMETHEUS_STACK_VERSION = \"$1\"/" "${BUILD}"
+fi
 
-echo "Updating Helm repositories..."
-helm repo add "${REPO_NAME}" https://prometheus-community.github.io/helm-charts
-helm repo update "${REPO_NAME}"
-
-# Determine current chart version
-PROM_OLD=$(ls ${CHART_NAME}-*.tgz 2>/dev/null | head -n 1 | sed -E "s/${CHART_NAME}-(.*)\.tgz/\1/" || true)
-echo "Current ${CHART_NAME} version: ${PROM_OLD:-none}"
-
-# Determine latest available chart and app version
-PROM_NEW=$(helm search repo "${REPO_NAME}/${CHART_NAME}" -o json | python3 -c "import sys, json; print(json.load(sys.stdin)[0]['version'])")
-APP_VER=$(helm search repo "${REPO_NAME}/${CHART_NAME}" -o json | python3 -c "import sys, json; print(json.load(sys.stdin)[0]['app_version'])")
-
-if [[ -z "${PROM_NEW}" ]]; then
-  echo "Error: Failed to determine latest version of ${CHART_NAME}." >&2
+version="$(sed -n 's/^KUBE_PROMETHEUS_STACK_VERSION = "\(.*\)"$/\1/p' "${BUILD}")"
+if [[ -z "${version}" ]]; then
+  echo "KUBE_PROMETHEUS_STACK_VERSION not found in ${BUILD}" >&2
   exit 1
 fi
 
-echo "Latest ${CHART_NAME} version: ${PROM_NEW} (appVersion: ${APP_VER})"
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "${tmpdir}"' EXIT
 
-if [[ "${PROM_OLD}" == "${PROM_NEW}" ]]; then
-  echo "${CHART_NAME} is already up to date (${PROM_NEW})."
-  exit 0
+helm pull kube-prometheus-stack \
+  --repo https://prometheus-community.github.io/helm-charts \
+  --version "${version}" \
+  -d "${tmpdir}"
+
+tgz="${tmpdir}/kube-prometheus-stack-${version}.tgz"
+if [[ ! -f "${tgz}" ]]; then
+  echo "Expected chart archive not found: ${tgz}" >&2
+  exit 1
 fi
 
-echo "Fetching ${REPO_NAME}/${CHART_NAME} version ${PROM_NEW}..."
-helm fetch "${REPO_NAME}/${CHART_NAME}" --version="${PROM_NEW}"
+extract_crd() {
+  local crd="$1"
+  tar -xzOf "${tgz}" "kube-prometheus-stack/charts/crds/crds/crd-${crd}.yaml" \
+    | sed '1{/^# https:\/\/raw\.githubusercontent\.com\//d;}'
+}
 
-# Update git tracking and references across the repository if replacing an older chart
-if [[ -f "${CHART_NAME}-${PROM_NEW}.tgz" ]]; then
-  git add "${CHART_NAME}-${PROM_NEW}.tgz"
-fi
+extract_crd probes > "${tmpdir}/00-crds.yaml"
 
-if [[ -n "${PROM_OLD}" && "${PROM_OLD}" != "${PROM_NEW}" && -f "${CHART_NAME}-${PROM_OLD}.tgz" ]]; then
-  git rm "${CHART_NAME}-${PROM_OLD}.tgz"
-
-  echo "Updating references from ${PROM_OLD} to ${PROM_NEW} across repository..."
-  FILES_TO_UPDATE=$(git grep -l "${CHART_NAME}-${PROM_OLD}.tgz" "${REPO_ROOT}" 2>/dev/null || true)
-  if [[ -n "${FILES_TO_UPDATE}" ]]; then
-    echo "${FILES_TO_UPDATE}" | xargs -r sed -i "s/${CHART_NAME}-${PROM_OLD}\.tgz/${CHART_NAME}-${PROM_NEW}\.tgz/g"
-    echo "${FILES_TO_UPDATE}" | xargs -r git add
-  fi
-fi
-
-# Update CRDs using appVersion (strip leading 'v' and keep X.Y for release branch)
-if [[ -n "${APP_VER}" ]]; then
-  CRD_VER=$(echo "${APP_VER#v}" | cut -d. -f1,2)
-  echo "Updating CRDs to Prometheus Operator release-${CRD_VER}..."
-  BASEURL="https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/release-${CRD_VER}/example/prometheus-operator-crd/monitoring.coreos.com"
-
-  OUT="00-crds.yaml"
-  curl -fsSL "${BASEURL}_probes.yaml" > "${OUT}"
-  git add "${OUT}"
-
-  OUT="01-crds.yaml"
-  echo '{{ if eq .Values.app_management "true" }}' > "${OUT}"
-  for CRD in alertmanagerconfigs alertmanagers prometheuses prometheusrules podmonitors scrapeconfigs servicemonitors thanosrulers; do
-    curl -fsSL "${BASEURL}_${CRD}.yaml" >> "${OUT}"
+{
+  echo '{{ if eq .Values.app_management "true" }}'
+  for crd in alertmanagerconfigs alertmanagers prometheuses prometheusrules podmonitors scrapeconfigs servicemonitors thanosrulers; do
+    extract_crd "${crd}"
   done
-  echo '{{ end }}' >> "${OUT}"
-  git add "${OUT}"
-fi
+  echo '{{ end }}'
+} > "${tmpdir}/01-crds.yaml"
 
-if ! git diff --cached --quiet 2>/dev/null; then
-  git commit -m "Update ${CHART_NAME} from ${PROM_OLD:-unknown} to ${PROM_NEW} (appVersion ${APP_VER})"
-fi
-
-echo "Update complete."
+rm -f "${DIR}"/kube-prometheus-stack-*.tgz
+mv "${tgz}" "${DIR}/kube-prometheus-stack-${version}.tgz"
+mv "${tmpdir}/00-crds.yaml" "${DIR}/00-crds.yaml"
+mv "${tmpdir}/01-crds.yaml" "${DIR}/01-crds.yaml"
