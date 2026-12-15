@@ -599,6 +599,9 @@ func (s *Synk) populateNamespaces(
 	// ServerGroupsAndResources) and reduces the frequency of the "stale
 	// GroupVersion discovery" warning.
 	s.discovery.Invalidate()
+	// The mapper keeps its own copy of the discovery data and only rebuilds
+	// it while the cache is invalid, so reset it together with the cache.
+	s.resetMapper()
 	_, list, err := s.discovery.ServerGroupsAndResources()
 	span.End()
 
