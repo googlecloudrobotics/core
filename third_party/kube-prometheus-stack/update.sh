@@ -12,56 +12,34 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BUILD="${DIR}/BUILD.bazel"
+# shellcheck source=third_party/helm_common.sh
+source "${DIR}/../helm_common.sh"
 
-if [[ $# -gt 1 ]]; then
-  echo "Usage: $0 [VERSION]" >&2
-  exit 1
-elif [[ $# -eq 1 ]]; then
-  if [[ -z "$1" ]]; then
-    echo "VERSION must not be empty" >&2
-    exit 1
-  fi
-  sed -i "s/^KUBE_PROMETHEUS_STACK_VERSION = \".*\"$/KUBE_PROMETHEUS_STACK_VERSION = \"$1\"/" "${BUILD}"
-fi
+extract_crds() {
+  local tgz="$1"
+  local out_dir="$2"
 
-version="$(sed -n 's/^KUBE_PROMETHEUS_STACK_VERSION = "\(.*\)"$/\1/p' "${BUILD}")"
-if [[ -z "${version}" ]]; then
-  echo "KUBE_PROMETHEUS_STACK_VERSION not found in ${BUILD}" >&2
-  exit 1
-fi
+  extract_crd() {
+    local crd="$1"
+    tar -xzOf "${tgz}" "kube-prometheus-stack/charts/crds/crds/crd-${crd}.yaml" \
+      | sed '1{/^# https:\/\/raw\.githubusercontent\.com\//d;}'
+  }
 
-tmpdir="$(mktemp -d)"
-trap 'rm -rf "${tmpdir}"' EXIT
+  extract_crd probes > "${out_dir}/00-crds.yaml"
 
-helm pull kube-prometheus-stack \
-  --repo https://prometheus-community.github.io/helm-charts \
-  --version "${version}" \
-  -d "${tmpdir}"
-
-tgz="${tmpdir}/kube-prometheus-stack-${version}.tgz"
-if [[ ! -f "${tgz}" ]]; then
-  echo "Expected chart archive not found: ${tgz}" >&2
-  exit 1
-fi
-
-extract_crd() {
-  local crd="$1"
-  tar -xzOf "${tgz}" "kube-prometheus-stack/charts/crds/crds/crd-${crd}.yaml" \
-    | sed '1{/^# https:\/\/raw\.githubusercontent\.com\//d;}'
+  {
+    echo '{{ if eq .Values.app_management "true" }}'
+    for crd in alertmanagerconfigs alertmanagers prometheuses prometheusrules podmonitors scrapeconfigs servicemonitors thanosrulers; do
+      extract_crd "${crd}"
+    done
+    echo '{{ end }}'
+  } > "${out_dir}/01-crds.yaml"
 }
 
-extract_crd probes > "${tmpdir}/00-crds.yaml"
-
-{
-  echo '{{ if eq .Values.app_management "true" }}'
-  for crd in alertmanagerconfigs alertmanagers prometheuses prometheusrules podmonitors scrapeconfigs servicemonitors thanosrulers; do
-    extract_crd "${crd}"
-  done
-  echo '{{ end }}'
-} > "${tmpdir}/01-crds.yaml"
-
-rm -f "${DIR}"/kube-prometheus-stack-*.tgz
-mv "${tgz}" "${DIR}/kube-prometheus-stack-${version}.tgz"
-mv "${tmpdir}/00-crds.yaml" "${DIR}/00-crds.yaml"
-mv "${tmpdir}/01-crds.yaml" "${DIR}/01-crds.yaml"
+helm_update_chart \
+  --dir "${DIR}" \
+  --version-var KUBE_PROMETHEUS_STACK_VERSION \
+  --chart kube-prometheus-stack \
+  --repo https://prometheus-community.github.io/helm-charts \
+  --post-pull extract_crds \
+  -- "$@"
