@@ -35,6 +35,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
 	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
@@ -83,13 +84,18 @@ type Config struct {
 	TracerProvider trace.TracerProvider
 	// ShutdownDelay keeps the HTTP listener accepting requests briefly after
 	// cancellation starts. This covers load-balancer endpoint propagation.
+	// With EnableTunnel, /server/ws returns 503 meanwhile.
 	ShutdownDelay time.Duration
+	// EnableTunnel lets relay clients connect over a WebSocket yamux tunnel.
+	// Without it they fall back to HTTP polling.
+	EnableTunnel bool
 }
 
 type Server struct {
 	conf   Config
 	b      *broker
 	tracer trace.Tracer
+	tunnel *tunnelServer
 }
 
 func NewServer(conf Config) *Server {
@@ -113,6 +119,7 @@ func NewServer(conf Config) *Server {
 		conf:   conf,
 		b:      newBroker(),
 		tracer: tracer,
+		tunnel: newTunnelServer(),
 	}
 	return s
 }
@@ -398,6 +405,12 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 	span.SetAttributes(serverNameAttr)
 	trace.SpanFromContext(r.Context()).SetAttributes(serverNameAttr)
 
+	if sess := s.tunnel.session(backendCtx.ServerName); sess != nil {
+		s.tunnel.proxyRequest(ctx, w, r, *backendCtx, sess)
+		recordGRPCStatus(w.Header(), span, trace.SpanFromContext(r.Context()))
+		return
+	}
+
 	body, err := s.readRequestBody(ctx, r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -495,24 +508,38 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Record gRPC status on the relay spans because gRPC errors still travel
 	// over HTTP 200 OK (which otelhttp leaves as codes.Unset).
-	if grpcStatusStr := w.Header().Get(http.TrailerPrefix + "Grpc-Status"); grpcStatusStr != "" {
-		if code, err := strconv.Atoi(grpcStatusStr); err == nil {
-			attr := attribute.Int("rpc.grpc.status_code", code)
-			serverSpan := trace.SpanFromContext(r.Context())
-			span.SetAttributes(attr)
-			serverSpan.SetAttributes(attr)
-			if code != 0 {
-				msg := w.Header().Get(http.TrailerPrefix + "Grpc-Message")
-				if unescaped, err := url.PathUnescape(msg); err == nil {
-					msg = unescaped
-				}
-				span.SetStatus(codes.Error, msg)
-				serverSpan.SetStatus(codes.Error, msg)
-			}
-		}
-	}
+	recordGRPCStatus(w.Header(), span, trace.SpanFromContext(r.Context()))
 
 	slog.Info("Wrote response chunk to request", slog.String("ID", backendCtx.Id), slog.Int("Bytes", numBytes))
+}
+
+func recordGRPCStatus(h http.Header, spans ...trace.Span) {
+	status := h.Get(http.TrailerPrefix + "Grpc-Status")
+	msgKey := http.TrailerPrefix + "Grpc-Message"
+	if status == "" {
+		status = h.Get("Grpc-Status")
+		msgKey = "Grpc-Message"
+	}
+	if status == "" {
+		return
+	}
+	code, err := strconv.Atoi(status)
+	if err != nil {
+		return
+	}
+	attr := attribute.Int("rpc.grpc.status_code", code)
+	for _, sp := range spans {
+		sp.SetAttributes(attr)
+	}
+	if code != 0 {
+		msg := h.Get(msgKey)
+		if unescaped, err := url.PathUnescape(msg); err == nil { // if NO error
+			msg = unescaped
+		}
+		for _, sp := range spans {
+			sp.SetStatus(codes.Error, msg)
+		}
+	}
 }
 
 // relay-client pulls a request
@@ -607,6 +634,11 @@ func (s *Server) serverResponse(w http.ResponseWriter, r *http.Request) {
 	slog.Info("Relay client sent response", slog.String("ID", *br.Id))
 }
 
+// HasTunnel reports whether server currently has an active WebSocket tunnel.
+func (s *Server) HasTunnel(server string) bool {
+	return s.tunnel.session(server) != nil
+}
+
 func (s *Server) Start(ctx context.Context) {
 	addr := fmt.Sprintf(":%d", s.conf.Port)
 	ln, err := net.Listen("tcp", addr)
@@ -624,21 +656,24 @@ func shouldTraceRequest(r *http.Request) bool {
 	if !telemetry.IgnoreHealthAndMetrics(r) {
 		return false
 	}
-	switch r.URL.Path {
-	case "/server/request", "/server/requeststream", "/server/response":
-		return false
-	default:
-		return true
-	}
+	return !strings.HasPrefix(r.URL.Path, "/server/")
 }
 
 func (s *Server) Handler() http.Handler {
+	serverMux := http.NewServeMux()
+	serverMux.HandleFunc("/server/request", s.serverRequest)
+	serverMux.HandleFunc("/server/requeststream", s.serverRequestStream)
+	serverMux.HandleFunc("/server/response", s.serverResponse)
+	if s.conf.EnableTunnel {
+		serverMux.HandleFunc(httprelay.TunnelPath, s.tunnel.serveTunnel)
+	}
+
 	h := http.NewServeMux()
 	h.HandleFunc("/healthz", s.health)
 	h.HandleFunc("/", s.userClientRequest)
-	h.HandleFunc("/server/request", s.serverRequest)
-	h.HandleFunc("/server/requeststream", s.serverRequestStream)
-	h.HandleFunc("/server/response", s.serverResponse)
+	// Reserve /server/ for relay-client endpoints so unknown paths return 404
+	// instead of falling through to userClientRequest.
+	h.Handle("/server/", serverMux)
 	h.Handle("/metrics", promhttp.Handler())
 
 	opts := []otelhttp.Option{
@@ -706,6 +741,7 @@ func (s *Server) StartOnListener(ctx context.Context, ln net.Listener) {
 	})
 	g.Go(func() error {
 		<-gCtx.Done()
+		s.tunnel.startDrain()
 		if ctx.Err() != nil && s.conf.ShutdownDelay > 0 {
 			slog.Info("Delaying HTTP listener shutdown for endpoint drain", slog.Duration("Remaining", s.conf.ShutdownDelay))
 			time.Sleep(s.conf.ShutdownDelay)
@@ -713,6 +749,11 @@ func (s *Server) StartOnListener(ctx context.Context, ln net.Listener) {
 		stopServing()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cleanShutdownTimeout)
 		defer cancel()
+
+		g.Go(func() error {
+			s.tunnel.wait()
+			return nil
+		})
 		return h1s.Shutdown(shutdownCtx)
 	})
 

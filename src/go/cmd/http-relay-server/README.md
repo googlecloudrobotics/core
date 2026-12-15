@@ -31,7 +31,8 @@ flowchart LR
 The relay-server is multiplexing: It allows multiple relay-clients to
 connect under unique names, each handling requests for a subpath of `/client`.
 Alternatively (e.g. for gRPC connections) the backend can be selected by
-omitting the client prefix and passing an `X-Server-Name` header.
+omitting the client prefix and passing an `X-Server-Name` header. Paths under
+`/server/` are reserved for relay-client endpoints.
 
 ### Sequence of operations
 
@@ -88,6 +89,41 @@ sequenceDiagram
 
 The relay-client side implementation is in `../http-relay-client`.
 
+### WebSocket tunnel
+
+With polling, the relay-server reads the whole request body before the
+relay-client sees the request. Requests that keep their body open while they
+read the response (client-streaming and interactive bidirectional gRPC) do not
+work that way.
+
+With `--enable_tunnel` the relay-server also accepts one persistent WebSocket per
+relay-client on `/server/ws` (identified by the `X-Server-Name` header). Both
+sides multiplex streams over it with
+[yamux](https://github.com/hashicorp/yamux). The relay-server opens one
+stream per user-client request and proxies the request over it as HTTP/1.1, so
+request and response bodies are streamed in both directions.
+
+The relay-client keeps polling as well. For each request, the relay-server uses
+the tunnel if the backend has one and polling otherwise, so relay-clients and
+relay-servers with and without the tunnel work together.
+
+Polling is stateful: the relay-server keeps each request and its response in
+memory, and the relay-client fetches and delivers them in separate HTTP
+requests that it sends again when they fail. The tunnel is a pipe: what is in
+flight when the connection is lost is gone, and nothing is sent again.
+
+When the relay-server shuts down, it keeps serving for `--shutdown_delay` and
+answers `/server/ws` with `503` meanwhile, so that relay-clients open their
+tunnel to another instance. After that it closes the tunnels, which cuts off
+the requests that are still open on them. Requests that are open with polling
+fail as well: the relay-client cannot deliver their responses anymore once the
+relay-server has stopped accepting connections.
+
+Proxies between relay-client and relay-server must allow WebSocket upgrades on
+`/server/ws` and connections that stay open. A proxy that limits the lifetime
+of a connection cuts the tunnel, with the effect described above, each time the
+limit is reached.
+
 ## Tested capabilities
 
 The http-relay-server was originally designed as a way to use kubectl against remote clusters.
@@ -100,15 +136,17 @@ It has been tested with the following traffic:
 - SPDY from kubectl (via HTTP 101 Switching Protocols) for `kubectl exec`
 - Unidirectional gRPC (HTTP2 cleartext and HTTP trailers)
 
-Streaming gRPC does not work in general as it tries to read the entire request body before forwarding the response.
+With polling, streaming gRPC does not work in general as it tries to read the entire request body before forwarding the response.
 In limited cases (where the client closes the request body before reading the response body) it may work.
+With `--enable_tunnel`, streaming gRPC (server, client, and interactive bidirectional) is streamed over the WebSocket tunnel.
 
 ## Flags
 
 - `--port`: Port number to listen on (default: 80).
 - `--block_size`: Size of i/o buffer in bytes (default: 10240).
 - `--inactive_request_timeout`: Timeout for inactive requests (default: 60s). In particular, this sets a limit on how long the backend can wait before writing headers and the response status.
-- `--shutdown_delay`: How long to keep accepting HTTP requests after SIGTERM, so that load balancers can stop sending new ones (default: 2s).
+- `--shutdown_delay`: How long to keep accepting HTTP requests after SIGTERM, so that load balancers can stop sending new ones (default: 2s). With `--enable_tunnel`, `/server/ws` returns `503` meanwhile.
+- `--enable_tunnel`: Accept WebSocket tunnels from relay clients (default: false). If false, relay clients fall back to polling. See [WebSocket tunnel](#websocket-tunnel).
 
 ## Configuration
 
