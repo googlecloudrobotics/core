@@ -703,8 +703,8 @@
         },
         {
           "importpath": "google.golang.org/genproto/googleapis/bytestream",
-          "sum": "h1:1rCb7UcLgaXHxOmqxuvVtMlfaN0JVCJjBNLBgcd5054=",
-          "version": "v0.0.0-20261118221215-c8830f628b3f"
+          "sum": "h1:WG9k+5zbF4YKUi+xgOdAxbhbRwAinkPlFjss4EsR1ig=",
+          "version": "v0.0.0-20261202194610-22e8acf14972"
         }
       ],
       "required_mod_files_v1": [
@@ -810,8 +810,8 @@
         },
         {
           "importpath": "go.opentelemetry.io/contrib/propagators/opencensus",
-          "sha256": "595ceb264f43f788ec6cbd0e5d80340f423340461ce963055e6fbafead5791d8",
-          "version": "v0.72.0"
+          "sha256": "ce3168d08fd87c0b57ac5003f1a2b9496ea87e3266a93ddfee8f3caf256f2f0d",
+          "version": "v0.73.0"
         },
         {
           "importpath": "go.opentelemetry.io/contrib/zpages",
@@ -875,8 +875,8 @@
         },
         {
           "importpath": "google.golang.org/api",
-          "sha256": "721a11b0cdf73380808a15cde83397fbd36f8a70274ca56ceb3eb4f2b3f34493",
-          "version": "v0.317.0"
+          "sha256": "7672512ce7245d3c9e3e8529b4be1cb18745f6761d129f1d6396b58d0c10cfac",
+          "version": "v0.318.0"
         },
         {
           "importpath": "google.golang.org/genproto/googleapis/rpc",
@@ -930,8 +930,8 @@
         },
         {
           "importpath": "oras.land/oras-go/v2",
-          "sha256": "8826f088ccf78312a92e68bbdc928152795638cc41eb5ceba6f89a456806fead",
-          "version": "v2.6.2"
+          "sha256": "cf3c8f34830bd1405ceb9866d9dbe677acc36be2f891a35a921ef5f91630bcef",
+          "version": "v2.7.1"
         },
         {
           "importpath": "sigs.k8s.io/controller-runtime",
@@ -965,8 +965,8 @@
         },
         {
           "importpath": "cloud.google.com/go/auth",
-          "sha256": "137e1419806f7df5aa3c1e3b8a15dc3086df61723ad1282c862e8cc7fc4d1978",
-          "version": "v0.24.4"
+          "sha256": "7ff2ccf28347a43c55aa222a6e28b8cf9d7bc58154fff79a33d3177b4005ce3c",
+          "version": "v0.24.5"
         },
         {
           "importpath": "cloud.google.com/go/auth/oauth2adapt",
@@ -1265,13 +1265,13 @@
         },
         {
           "importpath": "github.com/googleapis/enterprise-certificate-proxy",
-          "sha256": "a1fd812d68a395cd7d44936d54e454950bb39e0607a0f00161241f145f893985",
-          "version": "v0.3.25"
+          "sha256": "b51cb45c5505046470c202a3c93ebd2bc2cc2508ce9f68d3d63444be582d1fcc",
+          "version": "v0.3.26"
         },
         {
           "importpath": "github.com/googleapis/gax-go/v2",
-          "sha256": "e74f6344e1a348a27662ee541663be59d524e867ed28eeedb2959b021da7f048",
-          "version": "v2.27.0"
+          "sha256": "6740a9091739597e91b47ee527b61b8aa79be37ff66a96195c6ed60075b495e4",
+          "version": "v2.27.1"
         },
         {
           "importpath": "github.com/gosuri/uitable",
@@ -1505,8 +1505,8 @@
         },
         {
           "importpath": "go.opentelemetry.io/otel/bridge/opencensus",
-          "sha256": "9c079b05ad29086f55c40eb1ec57fc3decc62ce3dbe0244c27685a0ee3766dc0",
-          "version": "v1.47.0"
+          "sha256": "81af48a363f6b326e675b9b780fc349f96a295dd2b92740a132d95381e267b45",
+          "version": "v1.48.0"
         },
         {
           "importpath": "go.opentelemetry.io/otel/exporters/otlp/otlptrace",
@@ -1570,8 +1570,8 @@
         },
         {
           "importpath": "google.golang.org/genproto",
-          "sha256": "51cc249beaefb05c109b5796e8355192b6a10cd1474cac820038073a252721cb",
-          "version": "v0.0.0-20261012220534-4341edf3f941"
+          "sha256": "878363b14e03fd389a1eb44b85a9daf21bf6ce1f7cb7613e7e1eabae2784e9a7",
+          "version": "v0.0.0-20261123191846-1e707ab9fbc2"
         },
         {
           "importpath": "google.golang.org/genproto/googleapis/api",
@@ -2220,8 +2220,8 @@
         },
         {
           "importpath": "cloud.google.com/go/logging",
-          "sha256": "08082ca074bccf195984956d823f940a7eb39bb167a9804e31accdf84a406ce4",
-          "version": "v1.20.0"
+          "sha256": "8339308876e3a5a08b9be5afbc3d954ce0eaab3fabd5a83d63c982aea16e15a8",
+          "version": "v1.21.1"
         },
         {
           "importpath": "cloud.google.com/go/longrunning",
