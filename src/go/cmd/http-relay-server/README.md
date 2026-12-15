@@ -108,6 +108,7 @@ In limited cases (where the client closes the request body before reading the re
 - `--port`: Port number to listen on (default: 80).
 - `--block_size`: Size of i/o buffer in bytes (default: 10240).
 - `--inactive_request_timeout`: Timeout for inactive requests (default: 60s). In particular, this sets a limit on how long the backend can wait before writing headers and the response status.
+- `--shutdown_delay`: How long to keep accepting HTTP requests after SIGTERM, so that load balancers can stop sending new ones (default: 2s).
 
 ## Configuration
 
