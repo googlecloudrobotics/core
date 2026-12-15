@@ -23,6 +23,7 @@ export default {
   allowedCommands: [
     '^bazel mod deps --lockfile_mode=update$',
     '^python3 -m pip install pyyaml$',
+    '^src/app_charts/base/fluent-bit-helm\\.sh$',
     '^third_party/cert-manager/update\\.sh$',
     '^third_party/envoy-gateway/update\\.sh$',
     '^third_party/kube-prometheus-stack/update\\.sh$',
@@ -130,6 +131,16 @@ export default {
       depNameTemplate: 'victoria-metrics-k8s-stack',
     },
     {
+      // Fluent Bit manifests are rendered from the upstream Helm chart by
+      // fluent-bit-helm.sh in the postUpgradeTask below.
+      customType: 'regex',
+      managerFilePatterns: ['src/app_charts/base/fluent-bit-helm.sh'],
+      matchStrings: ['TEMPLATE_VERSION="(?<currentValue>[^"]+)"'],
+      datasourceTemplate: 'helm',
+      registryUrlTemplate: 'https://fluent.github.io/helm-charts',
+      depNameTemplate: 'fluent-bit',
+    },
+    {
       customType: 'regex',
       managerFilePatterns: [
         'src/app_charts/base/cloud/nginx-ingress-controller-shield.yaml',
@@ -226,6 +237,17 @@ export default {
           'third_party/victoria-metrics-k8s-stack/*.tgz',
           'third_party/victoria-metrics-k8s-stack/*.yaml',
         ],
+        executionMode: 'update',
+      },
+    },
+    {
+      matchManagers: ['custom.regex'],
+      matchDatasources: ['helm'],
+      matchDepNames: ['fluent-bit'],
+      postUpgradeTasks: {
+        installTools: { helm: {} },
+        commands: ['src/app_charts/base/fluent-bit-helm.sh'],
+        fileFilters: ['src/app_charts/base/robot/fluent-bit.yaml'],
         executionMode: 'update',
       },
     },
