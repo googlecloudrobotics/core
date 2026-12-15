@@ -46,6 +46,7 @@ go_test(
         ":go_default_library",
         "//src/go/cmd/http-relay-client/client:go_default_library",
         "//src/go/cmd/http-relay-server/server:go_default_library",
+        "//src/go/pkg/httprelay:go_default_library",
         "//src/go/pkg/telemetry:go_default_library",
         "@io_opentelemetry_go_contrib_instrumentation_google_golang_org_grpc_otelgrpc//:go_default_library",
         "@io_opentelemetry_go_contrib_propagators_opencensus//:go_default_library",

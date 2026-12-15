@@ -253,6 +253,99 @@ func TestBackendError(t *testing.T) {
 	})
 }
 
+func TestOwnTunnelRequestIsRefused(t *testing.T) {
+	tests := []struct {
+		name       string
+		url        string
+		serverName string
+		// wantBackendRequests is how many requests reach the backend.
+		wantBackendRequests int
+		wantStatus          int32
+	}{
+		{
+			name:       "own_tunnel_request",
+			url:        "http://invalid/server/ws",
+			serverName: "foo",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:                "other_server_name",
+			url:                 "http://invalid/server/ws",
+			serverName:          "bar",
+			wantBackendRequests: 1,
+			wantStatus:          http.StatusOK,
+		},
+		{
+			name:                "other_path",
+			url:                 "http://invalid/server/wss",
+			serverName:          "foo",
+			wantBackendRequests: 1,
+			wantStatus:          http.StatusOK,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reqPayload, err := proto.Marshal(&pb.HttpRequest{
+					Id:     proto.String("15"),
+					Method: proto.String("GET"),
+					Url:    proto.String(tc.url),
+					Header: []*pb.HttpHeader{{
+						Name:  proto.String(serverNameHeader),
+						Value: proto.String(tc.serverName),
+					}},
+				})
+				if err != nil {
+					t.Fatalf("proto.Marshal() failed: %v", err)
+				}
+
+				relayRequests := 0
+				var gotStatus int32
+				relayClient := &http.Client{Transport: &mockTransport{
+					roundTrip: func(req *http.Request) (*http.Response, error) {
+						relayRequests++
+						if relayRequests == 1 {
+							return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(reqPayload))}, nil
+						}
+						body, err := io.ReadAll(req.Body)
+						if err != nil {
+							t.Errorf("io.ReadAll() of %s %q failed: %v", req.Method, req.URL.Path, err)
+						}
+						resp := &pb.HttpResponse{}
+						if err := proto.Unmarshal(body, resp); err != nil {
+							t.Errorf("proto.Unmarshal() of %s %q failed: %v", req.Method, req.URL.Path, err)
+						}
+						gotStatus = resp.GetStatusCode()
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+					},
+				}}
+				backendRequests := 0
+				backendClient := &http.Client{Transport: &mockTransport{
+					roundTrip: func(req *http.Request) (*http.Response, error) {
+						backendRequests++
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+					},
+				}}
+
+				cfg := DefaultClientConfig()
+				cfg.ServerName = "foo"
+				c := NewClient(cfg)
+				if err := c.localProxy(t.Context(), relayClient, backendClient); err != nil {
+					t.Errorf("localProxy(%q, %s=%q) = %v, want nil", tc.url, serverNameHeader, tc.serverName, err)
+				}
+				synctest.Wait()
+
+				if backendRequests != tc.wantBackendRequests {
+					t.Errorf("localProxy(%q, %s=%q) sent %d requests to backend, want %d", tc.url, serverNameHeader, tc.serverName, backendRequests, tc.wantBackendRequests)
+				}
+				if gotStatus != tc.wantStatus {
+					t.Errorf("localProxy(%q, %s=%q) posted status %d, want %d", tc.url, serverNameHeader, tc.serverName, gotStatus, tc.wantStatus)
+				}
+			})
+		})
+	}
+}
+
 func TestServerTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		relayRequests := 0

@@ -38,6 +38,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
 	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
 	"github.com/googlecloudrobotics/ilog"
 
@@ -98,6 +99,10 @@ type ClientConfig struct {
 
 	DisableHttp2 bool
 	ForceHttp2   bool
+	// EnableTunnel keeps a WebSocket tunnel to the relay server open alongside
+	// HTTP polling. A relay server that supports the tunnel uses it instead of
+	// polling.
+	EnableTunnel bool
 
 	// TracerProvider optionally overrides the global OpenTelemetry TracerProvider.
 	TracerProvider trace.TracerProvider
@@ -151,6 +156,7 @@ func DefaultClientConfig() ClientConfig {
 
 		DisableHttp2: false,
 		ForceHttp2:   false,
+		EnableTunnel: false,
 	}
 }
 
@@ -158,6 +164,7 @@ type Client struct {
 	config ClientConfig
 	wg     sync.WaitGroup
 	tracer trace.Tracer
+	tunnel *tunnelClient
 }
 
 func NewClient(config ClientConfig) *Client {
@@ -277,10 +284,29 @@ func (c *Client) Start(ctx context.Context) {
 		Transport: otelhttp.NewTransport(transport, transportOpts...),
 	}
 
+	if c.config.EnableTunnel {
+		tunnelHTTPClient, err := newTunnelHTTPClient(ctx, c.config)
+		if err != nil {
+			slog.Error("unable to set up credentials for the WebSocket tunnel to the relay server", ilog.Err(err))
+			os.Exit(1)
+		}
+		c.tunnel = newTunnelClient(c.config, tunnelHTTPClient, local.Transport)
+	}
+
 	c.StartWithClients(ctx, remote, local)
 }
 
 func (c *Client) StartWithClients(ctx context.Context, remote, local *http.Client) {
+	if c.tunnel == nil && c.config.EnableTunnel {
+		// Start sets a client that speaks HTTP/1.1. A caller that brings its
+		// own clients has to make sure that remote does.
+		c.tunnel = newTunnelClient(c.config, remote, local.Transport)
+	}
+	if c.tunnel != nil {
+		c.wg.Go(func() {
+			c.tunnel.run(ctx)
+		})
+	}
 	for i := 0; i < c.config.NumPendingRequests; i++ {
 		c.wg.Go(func() {
 			c.localProxyWorker(ctx, remote, local)
@@ -557,9 +583,15 @@ func (c *Client) buildResponses(in <-chan []byte, resp *pb.HttpResponse, out cha
 // This is not strictly necessary, but avoids kubectl hanging in such cases. As
 // this is best-effort, errors posting the response are logged and ignored.
 func (c *Client) postErrorResponse(remote *http.Client, id string, message string) {
+	c.postTextResponse(remote, id, http.StatusInternalServerError, message)
+}
+
+// postTextResponse answers the client's request with a status and a plain-text
+// body. Errors posting the response are logged and ignored.
+func (c *Client) postTextResponse(remote *http.Client, id string, status int, message string) {
 	resp := &pb.HttpResponse{
 		Id:         proto.String(id),
-		StatusCode: proto.Int32(http.StatusInternalServerError),
+		StatusCode: proto.Int32(int32(status)),
 		Header: []*pb.HttpHeader{{
 			Name:  proto.String("Content-Type"),
 			Value: proto.String("text/plain"),
@@ -641,9 +673,33 @@ func (c *Client) streamToBackend(remote *http.Client, id string, backendWriter i
 	}
 }
 
+// isOwnTunnelRequest reports whether a polled request is the attempt of a relay
+// client with this server name to open the WebSocket tunnel.
+func (c *Client) isOwnTunnelRequest(req *pb.HttpRequest) bool {
+	u, err := url.Parse(req.GetUrl())
+	if err != nil || u.Path != httprelay.TunnelPath {
+		return false
+	}
+	for _, h := range req.GetHeader() {
+		if h.GetName() == serverNameHeader && h.GetValue() == c.config.ServerName {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) handleRequest(ctx context.Context, remote *http.Client, local *http.Client, pbreq *pb.HttpRequest) {
 	ts := time.Now()
 	id := *pbreq.Id
+	if c.isOwnTunnelRequest(pbreq) {
+		// A relay server from before the WebSocket tunnel has no handler for
+		// the tunnel path. It takes the attempt to open the tunnel for a user
+		// request to the backend that X-Server-Name names, which is this
+		// client, and hands it out on a poll. Refuse it here instead of
+		// sending it to the backend.
+		c.postTextResponse(remote, id, http.StatusNotFound, "the relay server has no WebSocket tunnel")
+		return
+	}
 	req, err := c.createBackendRequest(pbreq)
 	if err != nil {
 		c.postErrorResponse(remote, id, fmt.Sprintf("Failed to create request for backend: %v", err))
