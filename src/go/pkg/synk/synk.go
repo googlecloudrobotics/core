@@ -212,7 +212,7 @@ func (s *Synk) Init(ctx context.Context) error {
 				return err
 			}
 			if !ok {
-				s.discovery.Invalidate()
+				s.invalidateDiscovery()
 				return fmt.Errorf("CRD %q is not available", u.GetName())
 			}
 			return nil
@@ -377,8 +377,7 @@ func (s *Synk) applyAll(
 					if ok, err := s.crdAvailable(crd); err != nil {
 						return backoff.Permanent(err)
 					} else if !ok {
-						s.discovery.Invalidate()
-						s.resetMapper()
+						s.invalidateDiscovery()
 						return fmt.Errorf("crd not yet available: %q", crd.GetName())
 					}
 				}
@@ -598,10 +597,7 @@ func (s *Synk) populateNamespaces(
 	// Invalidate is cheap (no noticeable effect on the duration of
 	// ServerGroupsAndResources) and reduces the frequency of the "stale
 	// GroupVersion discovery" warning.
-	s.discovery.Invalidate()
-	// The mapper keeps its own copy of the discovery data and only rebuilds
-	// it while the cache is invalid, so reset it together with the cache.
-	s.resetMapper()
+	s.invalidateDiscovery()
 	_, list, err := s.discovery.ServerGroupsAndResources()
 	span.End()
 
@@ -1289,8 +1285,16 @@ func (s *Synk) applyOne(
 	return apps.ResourceActionReplace, nil
 }
 
+// invalidateDiscovery drops the cached discovery data and the REST mapper built
+// from it. The mapper keeps its own copy of that data and only rebuilds it
+// while the cache is invalid, so the two must always be reset together.
+func (s *Synk) invalidateDiscovery() {
+	s.discovery.Invalidate()
+	s.resetMapper()
+}
+
 // crdAvailable checks if all versions of the given CRD are present in the
-// server's discovery information. Callers must use s.Discovery.Invalidate()
+// server's discovery information. Callers must use s.invalidateDiscovery()
 // to clear the discovery cache before calling this method to check against the
 // latest server state.
 func (s *Synk) crdAvailable(ucrd *unstructured.Unstructured) (bool, error) {
