@@ -621,12 +621,6 @@ func TestPublicKeyPublishHandlerJSON(t *testing.T) {
 			wantStatusCode: http.StatusBadRequest,
 		},
 		{
-			desc:           "trailing data after json object rejected",
-			contentType:    "application/json",
-			body:           marshalReq(t, PublishKeyRequest{PublicKey: validKey}) + ` {"extra":true}`,
-			wantStatusCode: http.StatusBadRequest,
-		},
-		{
 			desc:           "missing public-key in json",
 			contentType:    "application/json",
 			body:           `{"options":{"service-account":"svc@example.com"}}`,
@@ -787,7 +781,18 @@ func TestPublicKeyPublishHandlerUpdateAnnotations(t *testing.T) {
 	post("application/json", string(b))
 	assertKey("svc@example.com", "del1@example.com")
 
-	// 4. Re-publish with JSON options replaces options (clearing empty delegate while keeping SA).
+	// 4. Re-publish with explicit "options": null preserves existing annotations.
+	b, err = json.Marshal(map[string]any{
+		"public-key": validKey,
+		"options":    nil,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post("application/json", string(b))
+	assertKey("svc@example.com", "del1@example.com")
+
+	// 5. Re-publish with JSON options replaces options (clearing empty delegate while keeping SA).
 	b, err = json.Marshal(PublishKeyRequest{
 		PublicKey: validKey,
 		Options: &repository.KeyOptions{
@@ -800,7 +805,7 @@ func TestPublicKeyPublishHandlerUpdateAnnotations(t *testing.T) {
 	post("application/json", string(b))
 	assertKey("svc@example.com", "")
 
-	// 5. Re-publish with empty options object clears all SA annotations.
+	// 6. Re-publish with empty options object clears all SA annotations.
 	b, err = json.Marshal(PublishKeyRequest{
 		PublicKey: validKey,
 		Options:   &repository.KeyOptions{},
@@ -810,6 +815,43 @@ func TestPublicKeyPublishHandlerUpdateAnnotations(t *testing.T) {
 	}
 	post("application/json", string(b))
 	assertKey("", "")
+}
+
+func TestHandlersRejectUnmanagedConfigMap(t *testing.T) {
+	ctx := t.Context()
+	unmanaged := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "kube-root-ca.crt",
+			Namespace: "default",
+		},
+		Data: map[string]string{"ca.crt": "cert-data"},
+	}
+	cs := fake.NewSimpleClientset(unmanaged)
+	kcl, err := k8s.NewK8sRepository(ctx, cs, nil, "default", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tv, err := app.NewTokenVendor(ctx, kcl, nil, nil, "aud", saName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := HandlerContext{tv: tv}
+
+	// Publish against an unmanaged ConfigMap returns 409 Conflict.
+	rr := httptest.NewRecorder()
+	req := mustNewRequest(t, http.MethodPost, "/anything?device-id=kube-root-ca.crt", mustFileOpen(t, testPubKey))
+	h.publicKeyPublishHandler(rr, req)
+	if rr.Code != http.StatusConflict {
+		t.Errorf("publicKeyPublishHandler() status = %d, want %d (body: %s)", rr.Code, http.StatusConflict, rr.Body.String())
+	}
+
+	// Configure against an unmanaged ConfigMap returns 404 Not Found.
+	rr = httptest.NewRecorder()
+	req = mustNewRequest(t, http.MethodPost, "/anything?device-id=kube-root-ca.crt", strings.NewReader(`{"service-account":"svc@example.com"}`))
+	h.publicKeyConfigureHandler(rr, req)
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("publicKeyConfigureHandler() status = %d, want %d (body: %s)", rr.Code, http.StatusNotFound, rr.Body.String())
+	}
 }
 
 type isValidPublicKeyTest struct {

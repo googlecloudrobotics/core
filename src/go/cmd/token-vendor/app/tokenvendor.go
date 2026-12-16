@@ -65,12 +65,6 @@ func (tv *TokenVendor) PublishPublicKey(ctx context.Context, deviceID, publicKey
 		attribute.String("device.id", deviceID),
 		attribute.String("robot.name", opts.RobotName),
 	}
-	if opts.KeyOptions != nil {
-		attrs = append(attrs,
-			attribute.String("service_account", opts.KeyOptions.ServiceAccount),
-			attribute.String("service_account_delegate", opts.KeyOptions.ServiceAccountDelegate),
-		)
-	}
 	ctx, span := tracer.Start(ctx, "PublishPublicKey",
 		trace.WithAttributes(attrs...),
 	)
@@ -82,6 +76,10 @@ func (tv *TokenVendor) PublishPublicKey(ctx context.Context, deviceID, publicKey
 			span.SetStatus(codes.Error, err.Error())
 			return err
 		}
+		span.SetAttributes(
+			attribute.String("service_account", opts.KeyOptions.ServiceAccount),
+			attribute.String("service_account_delegate", opts.KeyOptions.ServiceAccountDelegate),
+		)
 	}
 	slog.Info("Publishing public Key", slog.String("DeviceID", deviceID), slog.String("RobotName", opts.RobotName))
 	if err := tv.repo.PublishKey(ctx, deviceID, publicKey, opts); err != nil {

@@ -131,24 +131,25 @@ func (h *HandlerContext) publicKeyConfigureHandler(w http.ResponseWriter, r *htt
 		api.ErrResponse(r.Context(), w, http.StatusBadRequest, "invalid device id", slog.String("DeviceID", deviceID))
 		return
 	}
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		api.ErrResponse(r.Context(), w, http.StatusInternalServerError, "failed to read request body", ilog.Err(err), slog.String("DeviceID", deviceID))
-		return
-	}
 
+	// Limit the size here.
+	// The size should be dominated by the public key.
+	// Even if we consider extension for PQC algorithms, the key sizes should be <8KiB
+	// 64KiB gives us plenty of headroom to grow / encode inefficiently
+	body := http.MaxBytesReader(w, r.Body, 64*1024)
 	var opts repository.KeyOptions
-	if err := json.Unmarshal([]byte(body), &opts); err != nil {
+	if err := json.NewDecoder(body).Decode(&opts); err != nil {
 		api.ErrResponse(r.Context(), w, http.StatusBadRequest, "invalid body", ilog.Err(err), slog.String("DeviceID", deviceID))
 		return
 	}
 
 	if err := h.tv.ConfigurePublicKey(r.Context(), deviceID, opts); err != nil {
-		if errors.Is(err, app.ErrInvalidKeyOptions) {
+		switch {
+		case errors.Is(err, app.ErrInvalidKeyOptions):
 			api.ErrResponse(r.Context(), w, http.StatusBadRequest, "invalid key options", ilog.Err(err), slog.String("DeviceID", deviceID))
-		} else if errors.Is(err, repository.ErrNotFound) {
+		case errors.Is(err, repository.ErrNotFound):
 			api.ErrResponse(r.Context(), w, http.StatusNotFound, "request to repository failed", ilog.Err(err), slog.String("DeviceID", deviceID))
-		} else {
+		default:
 			api.ErrResponse(r.Context(), w, http.StatusInternalServerError, "request to repository failed", ilog.Err(err), slog.String("DeviceID", deviceID))
 		}
 	}
@@ -201,16 +202,20 @@ func (h *HandlerContext) publicKeyReadHandler(w http.ResponseWriter, r *http.Req
 // key, so that the key is deleted along with the Robot. Defaults to device-id
 // without the "robot-" prefix.
 // Request body:
+//
 //   - By default (empty or non-JSON Content-Type, e.g. application/x-pem-file):
 //     a single PEM-encoded public key.
+//
 //   - When Content-Type is application/json:
-//     json {
+//
+//     Body: json {
 //     public-key: str, PEM-encoded public key (required)
 //     options: optional KeyOptions object matching public-key.configure {
 //     service-account: str, defaults to robot-service@<gcp-project>.iam.gserviceaccount.com
 //     service-account-delegate: str, optional intermediate delegate
 //     }
 //     }
+//
 //     When options is omitted or null, existing key options are preserved on update.
 //
 // Response code: 200 if publish succeeded
@@ -265,10 +270,6 @@ func (h *HandlerContext) publicKeyPublishHandler(w http.ResponseWriter, r *http.
 			api.ErrResponse(r.Context(), w, http.StatusBadRequest, "invalid json body", ilog.Err(err), slog.String("DeviceID", deviceID))
 			return
 		}
-		if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-			api.ErrResponse(r.Context(), w, http.StatusBadRequest, "invalid json body: unexpected trailing data", slog.String("DeviceID", deviceID))
-			return
-		}
 		publicKey = req.PublicKey
 		publishOpts.KeyOptions = req.Options
 	} else {
@@ -280,11 +281,14 @@ func (h *HandlerContext) publicKeyPublishHandler(w http.ResponseWriter, r *http.
 	}
 	// publish the key
 	if err := h.tv.PublishPublicKey(r.Context(), deviceID, publicKey, publishOpts); err != nil {
-		if errors.Is(err, app.ErrInvalidKeyOptions) {
+		switch {
+		case errors.Is(err, app.ErrInvalidKeyOptions):
 			api.ErrResponse(r.Context(), w, http.StatusBadRequest, "invalid key options", ilog.Err(err), slog.String("DeviceID", deviceID))
-			return
+		case errors.Is(err, repository.ErrConflict):
+			api.ErrResponse(r.Context(), w, http.StatusConflict, "publish key conflict", ilog.Err(err), slog.String("DeviceID", deviceID))
+		default:
+			api.ErrResponse(r.Context(), w, http.StatusInternalServerError, "publish key failed", ilog.Err(err), slog.String("DeviceID", deviceID))
 		}
-		api.ErrResponse(r.Context(), w, http.StatusInternalServerError, "publish key failed", ilog.Err(err), slog.String("DeviceID", deviceID))
 		return
 	}
 }

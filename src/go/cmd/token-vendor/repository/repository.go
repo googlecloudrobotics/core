@@ -23,6 +23,9 @@ import (
 var (
 	// ErrNotFound indicates that the requested key is not known.
 	ErrNotFound = errors.New("key not found")
+	// ErrConflict indicates that a resource with the same device identifier
+	// already exists and is not managed by the token vendor.
+	ErrConflict = errors.New("device id conflicts with an unmanaged resource")
 )
 
 // Key holds data + metadata of a public key entry

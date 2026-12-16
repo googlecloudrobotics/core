@@ -16,7 +16,6 @@ package k8s
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -26,7 +25,6 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
@@ -372,6 +370,12 @@ func (k *K8sRepository) LookupKey(ctx context.Context, deviceID string) (*reposi
 // If the Robot CR doesn't exist yet, the owner is set once it's created.
 func (k *K8sRepository) PublishKey(ctx context.Context, deviceID, publicKey string, opts repository.PublishOptions) error {
 	slog.DebugContext(ctx, "publishing key", slog.String("DeviceID", deviceID), slog.String("RobotName", opts.RobotName))
+	if _, exists, err := k.cmInformer.GetStore().GetByKey(k.ns + "/" + deviceID); err == nil && exists {
+		err := k.updateKey(ctx, deviceID, publicKey, opts)
+		if err == nil || !kerrors.IsNotFound(err) {
+			return err
+		}
+	}
 	robotName := opts.RobotName
 	if robotName == "" {
 		robotName = robotNameFromDeviceID(deviceID)
@@ -392,42 +396,38 @@ func (k *K8sRepository) PublishKey(ctx context.Context, deviceID, publicKey stri
 	if !kerrors.IsAlreadyExists(err) { // any error not AlreadyExist
 		return fmt.Errorf("failed to create device configmap %q/%q: %w", k.ns, deviceID, err)
 	}
-	return k.updateKey(ctx, deviceID, publicKey, opts, ownerRef)
+	return k.updateKey(ctx, deviceID, publicKey, opts)
 }
 
-// updateKey patches an existing device configmap in place using a JSON Merge
-// Patch so unrelated data, labels, and annotations are preserved. Existing
-// ownerReferences are left untouched unless opts.RobotName is explicitly set.
-func (k *K8sRepository) updateKey(ctx context.Context, deviceID, publicKey string, opts repository.PublishOptions, ownerRef *metav1.OwnerReference) error {
-	labels := map[string]string{
-		managedByLabel: managedByValue,
+// updateKey fetches an existing device configmap, verifies it is managed by
+// token-vendor, and updates it in place so unrelated fields and unmentioned
+// annotations are preserved.
+func (k *K8sRepository) updateKey(ctx context.Context, deviceID, publicKey string, opts repository.PublishOptions) error {
+	existing, err := k.kcl.CoreV1().ConfigMaps(k.ns).Get(ctx, deviceID, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("configmap %q/%q exists but failed to retrieve it: %w", k.ns, deviceID, err)
 	}
-	metadata := map[string]any{
-		"labels": labels,
+	if !isManagedConfigMap(existing) {
+		return fmt.Errorf("configmap %q/%q is not managed by %s: %w", k.ns, deviceID, managedByValue, repository.ErrConflict)
 	}
+	if existing.Data == nil {
+		existing.Data = make(map[string]string)
+	}
+	existing.Data[pubKey] = publicKey
+	oldRobotName := robotNameForConfigMap(existing)
 	if opts.RobotName != "" {
-		labels[robotNameLabel] = opts.RobotName
-		if ownerRef != nil {
-			metadata["ownerReferences"] = []metav1.OwnerReference{*ownerRef}
-		} else {
-			metadata["ownerReferences"] = nil
-		}
+		existing.Labels[robotNameLabel] = opts.RobotName
 	}
-	if opts.KeyOptions != nil {
-		metadata["annotations"] = keyOptionsMergePatch(opts.KeyOptions)
+	newRobotName := robotNameForConfigMap(existing)
+	if newOwnerRef := k.matchingRobotOwnerRef(ctx, newRobotName); newOwnerRef != nil {
+		existing.OwnerReferences = []metav1.OwnerReference{*newOwnerRef}
+	} else if newRobotName != oldRobotName {
+		existing.OwnerReferences = nil
 	}
-	patchBytes, err := json.Marshal(map[string]any{
-		"metadata": metadata,
-		"data": map[string]string{
-			pubKey: publicKey,
-		},
-	})
+	applyKeyOptions(existing, opts.KeyOptions)
+	updated, err := k.kcl.CoreV1().ConfigMaps(k.ns).Update(ctx, existing, metav1.UpdateOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to marshal patch for configmap %q/%q: %w", k.ns, deviceID, err)
-	}
-	updated, err := k.kcl.CoreV1().ConfigMaps(k.ns).Patch(ctx, deviceID, types.MergePatchType, patchBytes, metav1.PatchOptions{})
-	if err != nil {
-		return fmt.Errorf("configmap %q/%q exists but failed to patch it: %w", k.ns, deviceID, err)
+		return fmt.Errorf("configmap %q/%q exists but failed to update it: %w", k.ns, deviceID, err)
 	}
 	// Update the informer store so that LookupKey can be used immediately.
 	if err := k.cmInformer.GetStore().Update(updated); err != nil {
@@ -437,20 +437,20 @@ func (k *K8sRepository) updateKey(ctx context.Context, deviceID, publicKey strin
 }
 
 func (k *K8sRepository) ConfigureKey(ctx context.Context, deviceID string, opts repository.KeyOptions) error {
-	patchBytes, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{
-			"annotations": keyOptionsMergePatch(&opts),
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("failed to marshal patch for configmap %q/%q: %w", k.ns, deviceID, err)
-	}
-	updated, err := k.kcl.CoreV1().ConfigMaps(k.ns).Patch(ctx, deviceID, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+	cm, err := k.kcl.CoreV1().ConfigMaps(k.ns).Get(ctx, deviceID, metav1.GetOptions{})
 	if err != nil {
 		if kerrors.IsNotFound(err) {
-			return fmt.Errorf("failed to patch configmap %q/%q: %w", k.ns, deviceID, repository.ErrNotFound)
+			return fmt.Errorf("failed to retrieve configmap %q/%q: %w", k.ns, deviceID, repository.ErrNotFound)
 		}
-		return fmt.Errorf("failed to patch configmap %q/%q: %w", k.ns, deviceID, err)
+		return fmt.Errorf("failed to retrieve configmap %q/%q: %w", k.ns, deviceID, err)
+	}
+	if !isManagedConfigMap(cm) {
+		return fmt.Errorf("configmap %q/%q is not managed by %s: %w", k.ns, deviceID, managedByValue, repository.ErrNotFound)
+	}
+	applyKeyOptions(cm, &opts)
+	updated, err := k.kcl.CoreV1().ConfigMaps(k.ns).Update(ctx, cm, metav1.UpdateOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to update configmap %q/%q: %w", k.ns, deviceID, err)
 	}
 	// Update the informer store so that LookupKey can be used immediately.
 	if err := k.cmInformer.GetStore().Update(updated); err != nil {
@@ -459,20 +459,8 @@ func (k *K8sRepository) ConfigureKey(ctx context.Context, deviceID string, opts 
 	return nil
 }
 
-// keyOptionsMergePatch returns an RFC 7396 merge patch map for service account
-// annotations. Empty values are encoded as JSON null so MergePatch deletes them
-// without affecting unrelated annotations.
-func keyOptionsMergePatch(opts *repository.KeyOptions) map[string]any {
-	setOrNull := func(v string) any {
-		if v == "" {
-			return nil
-		}
-		return v
-	}
-	return map[string]any{
-		serviceAccountAnnotation:         setOrNull(opts.ServiceAccount),
-		serviceAccountDelegateAnnotation: setOrNull(opts.ServiceAccountDelegate),
-	}
+func isManagedConfigMap(cm *corev1.ConfigMap) bool {
+	return cm.Labels[managedByLabel] == managedByValue
 }
 
 // createPubKeyDeviceConfig creates a new configmap for a device public key.
