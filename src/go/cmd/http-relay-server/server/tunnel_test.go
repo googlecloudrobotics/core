@@ -23,13 +23,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
-	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
+	relaypb "github.com/googlecloudrobotics/core/src/proto/http-relay"
 	"github.com/hashicorp/yamux"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -37,6 +42,66 @@ import (
 	"google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/util/wait"
 )
+
+type httpResult struct {
+	status int
+	body   string
+	err    error
+}
+
+// newHTTPClient returns an isolated HTTP client that bypasses environment proxy
+// settings and closes idle connections when the test ends.
+func newHTTPClient(t *testing.T) *http.Client {
+	t.Helper()
+	c := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(c.CloseIdleConnections)
+	return c
+}
+
+// doGET sends a GET request with optional headers and returns the status,
+// trimmed response body, or any transport/read error.
+func doGET(ctx context.Context, hc *http.Client, rawURL string, header http.Header) httpResult {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return httpResult{err: err}
+	}
+	if header != nil {
+		req.Header = header.Clone()
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return httpResult{err: err}
+	}
+	defer resp.Body.Close() // read-only response body
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return httpResult{err: err}
+	}
+	return httpResult{status: resp.StatusCode, body: strings.TrimSpace(string(body))}
+}
+
+// newPipeSession creates an open yamux client session over an in-memory pipe
+// and returns it with the peer end. The peer end stays open until cleanup so
+// yamux's read loop does not hit EOF and close the session early.
+func newPipeSession(t *testing.T, cfg *yamux.Config) (*yamux.Session, net.Conn) {
+	t.Helper()
+	if cfg == nil {
+		cfg = httprelay.YamuxConfig()
+	}
+	c1, c2 := net.Pipe()
+	t.Cleanup(func() {
+		_ = c2.Close() // best-effort teardown; may already be closed
+	})
+	sess, err := yamux.Client(c1, cfg)
+	if err != nil {
+		_ = c1.Close() // best-effort cleanup after failed session setup
+		t.Fatalf("yamux.Client() failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = sess.Close() // best-effort teardown; may already be closed
+	})
+	return sess, c2
+}
 
 // startTunnelServer starts a relay server with the WebSocket tunnel enabled. It
 // returns the server, its address and a channel that is closed when the server
@@ -70,30 +135,33 @@ func connectRelayClient(t *testing.T, s *Server, addr string, handler http.Handl
 	origServerSess := s.tunnel.session("bot")
 	wsURL := fmt.Sprintf("ws://%s%s", addr, httprelay.TunnelPath)
 	ws, _, err := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{
-		HTTPHeader: http.Header{"X-Server-Name": {"bot"}},
+		HTTPClient: newHTTPClient(t),
+		HTTPHeader: http.Header{serverNameHeader: {"bot"}},
 	})
 	if err != nil {
 		t.Fatalf("websocket.Dial(%q) failed: %v", wsURL, err)
 	}
 	sess, err := yamux.Server(websocket.NetConn(t.Context(), ws, websocket.MessageBinary), httprelay.YamuxConfig())
 	if err != nil {
+		_ = ws.CloseNow() // best-effort cleanup after failed session setup
 		t.Fatalf("yamux.Server() failed: %v", err)
 	}
-	t.Cleanup(func() { sess.Close() })
+	t.Cleanup(func() {
+		_ = sess.Close() // best-effort teardown; may already be closed
+	})
 
 	// Serve HTTP directly on the yamux session acting as a net.Listener.
 	backend := &http.Server{Handler: handler}
-	backendDone := make(chan struct{})
-	go func() {
-		defer close(backendDone)
-		backend.Serve(sess)
-	}()
+	var backendWG sync.WaitGroup
+	backendWG.Go(func() {
+		_ = backend.Serve(sess) // exits when backend or sess closes
+	})
 	t.Cleanup(func() {
-		backend.Close()
-		<-backendDone
+		_ = backend.Close() // best-effort teardown; may already be closed
+		backendWG.Wait()
 	})
 
-	if err := wait.PollUntilContextTimeout(t.Context(), 10*time.Millisecond, 2*time.Second, true, func(ctx context.Context) (bool, error) {
+	if err := wait.PollUntilContextTimeout(t.Context(), 10*time.Millisecond, 2*time.Second, true, func(context.Context) (bool, error) {
 		serverSess := s.tunnel.session("bot")
 		return serverSess != nil && serverSess != origServerSess, nil
 	}); err != nil {
@@ -103,49 +171,64 @@ func connectRelayClient(t *testing.T, s *Server, addr string, handler http.Handl
 	return sess
 }
 
-func TestTunnelRejectedWithoutServerNameHeader(t *testing.T) {
-	s := NewServer(Config{EnableTunnel: true})
-	req := httptest.NewRequest(http.MethodGet, httprelay.TunnelPath, nil)
-	rw := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rw, req)
-	if rw.Code != http.StatusBadRequest {
-		t.Errorf("GET %s without X-Server-Name header: status = %d, want %d", httprelay.TunnelPath, rw.Code, http.StatusBadRequest)
+func TestTunnelRejected(t *testing.T) {
+	tests := []struct {
+		name         string
+		enableTunnel bool
+		serverName   string
+		wantStatus   int
+	}{
+		{name: "missing_server_name", enableTunnel: true, wantStatus: http.StatusBadRequest},
+		{name: "tunnel_disabled", enableTunnel: false, serverName: "bot", wantStatus: http.StatusNotFound},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewServer(Config{EnableTunnel: tc.enableTunnel})
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, httprelay.TunnelPath, nil)
+			if tc.serverName != "" {
+				req.Header.Set(serverNameHeader, tc.serverName)
+			}
+			rw := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rw, req)
+			if rw.Code != tc.wantStatus {
+				t.Errorf("GET %s (enableTunnel=%v, server=%q) status = %d, want %d", httprelay.TunnelPath, tc.enableTunnel, tc.serverName, rw.Code, tc.wantStatus)
+			}
+		})
 	}
 }
 
-func TestTunnelConnectsWithServerNameHeader(t *testing.T) {
+func TestTunnelConnectAndDisconnect(t *testing.T) {
 	s, addr, _ := startTunnelServer(t.Context(), t)
 	wsURL := fmt.Sprintf("ws://%s%s", addr, httprelay.TunnelPath)
 	ws, _, err := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{
-		HTTPHeader: http.Header{"X-Server-Name": {"header-bot"}},
+		HTTPClient: newHTTPClient(t),
+		HTTPHeader: http.Header{serverNameHeader: {"bot"}},
 	})
 	if err != nil {
-		t.Fatalf("websocket.Dial(%q) with X-Server-Name failed: %v", wsURL, err)
+		t.Fatalf("websocket.Dial(%q) failed: %v", wsURL, err)
 	}
-	defer ws.CloseNow()
+	defer func() { _ = ws.CloseNow() }() // best-effort teardown; may already be closed
 
-	if err := wait.PollUntilContextTimeout(t.Context(), time.Millisecond, 2*time.Second, true, func(ctx context.Context) (bool, error) {
-		return s.HasTunnel("header-bot"), nil
+	if err := wait.PollUntilContextTimeout(t.Context(), 10*time.Millisecond, 2*time.Second, true, func(context.Context) (bool, error) {
+		return s.HasTunnel("bot"), nil
 	}); err != nil {
-		t.Errorf("waiting for tunnel registered via X-Server-Name header: %v", err)
+		t.Fatalf("HasTunnel(%q) did not become true after dial: %v", "bot", err)
 	}
-}
 
-func TestTunnelDisabledReturnsNotFound(t *testing.T) {
-	s := NewServer(Config{})
-	req := httptest.NewRequest(http.MethodGet, httprelay.TunnelPath, nil)
-	req.Header.Set("X-Server-Name", "bot")
-	rw := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rw, req)
-	if rw.Code != http.StatusNotFound {
-		t.Errorf("GET %s with EnableTunnel=false: status = %d, want %d", httprelay.TunnelPath, rw.Code, http.StatusNotFound)
+	if err := ws.CloseNow(); err != nil {
+		t.Fatalf("ws.CloseNow() failed: %v", err)
+	}
+	if err := wait.PollUntilContextTimeout(t.Context(), 10*time.Millisecond, 2*time.Second, true, func(context.Context) (bool, error) {
+		return !s.HasTunnel("bot"), nil
+	}); err != nil {
+		t.Errorf("HasTunnel(%q) did not become false after disconnect: %v", "bot", err)
 	}
 }
 
 func TestTunnelProxiesHTTPRequests(t *testing.T) {
 	s, addr, _ := startTunnelServer(t.Context(), t)
 	if s.HasTunnel("bot") {
-		t.Fatal("HasTunnel(\"bot\") = true before connect, want false")
+		t.Fatalf("HasTunnel(%q) = true before connect, want false", "bot")
 	}
 	connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
@@ -156,32 +239,35 @@ func TestTunnelProxiesHTTPRequests(t *testing.T) {
 		w.Header().Set("X-Backend-Uri", r.RequestURI)
 		w.Header().Set("X-Backend-Forwarded-For", r.Header.Get("X-Forwarded-For"))
 		w.WriteHeader(http.StatusAccepted)
-		fmt.Fprintf(w, "echo:%s", body)
+		_, _ = fmt.Fprintf(w, "echo:%s", body)
 	}))
 
-	targetURL := fmt.Sprintf("http://%s/client/bot/hello/world?a=b", addr)
+	const clientIP = "8.8.8.8"
+	targetURL := fmt.Sprintf("http://%s/client/bot/hello/world?a=1;b=2", addr)
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, targetURL, strings.NewReader("payload"))
 	if err != nil {
 		t.Fatalf("http.NewRequestWithContext(%q) failed: %v", targetURL, err)
 	}
-	req.Header.Set("X-Forwarded-For", "192.0.2.1")
-	resp, err := http.DefaultClient.Do(req)
+	req.Header.Set("X-Forwarded-For", clientIP)
+
+	resp, err := newHTTPClient(t).Do(req)
 	if err != nil {
 		t.Fatalf("POST %q failed: %v", targetURL, err)
 	}
-	defer resp.Body.Close()
+	defer resp.Body.Close() // read-only response body
+
 	gotBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		t.Fatalf("io.ReadAll(resp.Body) failed: %v", err)
+		t.Fatalf("io.ReadAll(POST %q) failed: %v", targetURL, err)
 	}
 	if resp.StatusCode != http.StatusAccepted {
 		t.Errorf("POST %q status = %d, want %d", targetURL, resp.StatusCode, http.StatusAccepted)
 	}
-	if got, want := resp.Header.Get("X-Backend-Uri"), "/hello/world?a=b"; got != want {
-		t.Errorf("backend request URI = %q, want %q", got, want)
+	if got, want := resp.Header.Get("X-Backend-Uri"), "/hello/world?a=1;b=2"; got != want {
+		t.Errorf("POST %q backend request URI = %q, want %q", targetURL, got, want)
 	}
-	if got, want := resp.Header.Get("X-Backend-Forwarded-For"), "192.0.2.1"; got != want {
-		t.Errorf("backend X-Forwarded-For = %q, want %q", got, want)
+	if got := resp.Header.Get("X-Backend-Forwarded-For"); got != clientIP {
+		t.Errorf("POST %q backend X-Forwarded-For = %q, want %q", targetURL, got, clientIP)
 	}
 	if got, want := string(gotBody), "echo:payload"; got != want {
 		t.Errorf("POST %q body = %q, want %q", targetURL, got, want)
@@ -201,27 +287,99 @@ func TestTunnelPreservesGRPCTrailersOnlyHeaders(t *testing.T) {
 		w.Header().Set("Grpc-Message", "unimplemented")
 	}))
 
-	conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithNoProxy())
 	if err != nil {
 		t.Fatalf("grpc.NewClient(%q) failed: %v", addr, err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }() // best-effort teardown
 
 	// If the relay server flushes HEADERS without END_STREAM (for example, when
 	// httputil.ReverseProxy.FlushInterval is -1) and follows with an empty DATA
 	// frame, grpc-go fails with codes.Internal instead of reading the
 	// Trailers-Only status from the initial HEADERS frame.
+	const method = "/pkg.Service/Method"
 	ctx := metadata.AppendToOutgoingContext(t.Context(), "x-server-name", "bot")
-	err = conn.Invoke(ctx, "/pkg.Service/Method", new(pb.HttpRequest), new(pb.HttpRequest))
+	err = conn.Invoke(ctx, method, new(relaypb.HttpRequest), new(relaypb.HttpRequest))
 	st, ok := status.FromError(err)
 	if !ok {
-		t.Fatalf("Invoke() error = %v, want gRPC status error", err)
+		t.Fatalf("Invoke(%q) error = %v, want gRPC status error", method, err)
 	}
 	if st.Code() != codes.Unimplemented {
-		t.Errorf("Invoke() status code = %v, want %v (message: %q)", st.Code(), codes.Unimplemented, st.Message())
+		t.Errorf("Invoke(%q) status code = %v, want %v (message: %q)", method, st.Code(), codes.Unimplemented, st.Message())
 	}
 	if st.Message() != "unimplemented" {
-		t.Errorf("Invoke() status message = %q, want %q", st.Message(), "unimplemented")
+		t.Errorf("Invoke(%q) status message = %q, want %q", method, st.Message(), "unimplemented")
+	}
+}
+
+func TestTunnelRecordsGRPCErrorOnSpan(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSyncer(exporter),
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+	)
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	ctx, shutdown := context.WithCancel(t.Context())
+	defer shutdown()
+	s, addr, stopped := startTunnelServerWithConfig(ctx, t, Config{EnableTunnel: true, TracerProvider: tp})
+	connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Grpc-Status", "12")
+		w.Header().Set("Grpc-Message", "method%20unimplemented")
+	}))
+
+	conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithNoProxy())
+	if err != nil {
+		t.Fatalf("grpc.NewClient(%q) failed: %v", addr, err)
+	}
+	const method = "/pkg.Service/Fail"
+	callCtx := metadata.AppendToOutgoingContext(t.Context(), "x-server-name", "bot")
+	err = conn.Invoke(callCtx, method, new(relaypb.HttpRequest), new(relaypb.HttpRequest))
+	if closeErr := conn.Close(); closeErr != nil {
+		t.Errorf("conn.Close() failed: %v", closeErr)
+	}
+	if got := status.Code(err); got != codes.Unimplemented {
+		t.Fatalf("Invoke(%q) status code = %v (err=%v), want %v", method, got, err, codes.Unimplemented)
+	}
+
+	// Stop the server so the outer otelhttp middleware finishes ending its span.
+	shutdown()
+	<-stopped
+	if err := tp.ForceFlush(t.Context()); err != nil {
+		t.Fatalf("tp.ForceFlush() failed: %v", err)
+	}
+
+	wantSpans := map[string]bool{
+		method:                                   false,
+		"Received user client request " + method: false,
+	}
+	for _, sp := range exporter.GetSpans() {
+		if _, tracked := wantSpans[sp.Name]; !tracked {
+			continue
+		}
+		wantSpans[sp.Name] = true
+		if sp.Status.Code != otelcodes.Error || sp.Status.Description != "method unimplemented" {
+			t.Errorf("span %q status = (%v, %q), want (Error, %q)", sp.Name, sp.Status.Code, sp.Status.Description, "method unimplemented")
+		}
+		gotCode := int64(-1)
+		for _, a := range sp.Attributes {
+			if a.Key == attribute.Key("rpc.grpc.status_code") {
+				gotCode = a.Value.AsInt64()
+			}
+		}
+		if gotCode != int64(codes.Unimplemented) {
+			t.Errorf("span %q rpc.grpc.status_code = %d, want %d", sp.Name, gotCode, codes.Unimplemented)
+		}
+	}
+	for name, seen := range wantSpans {
+		if !seen {
+			t.Errorf("span %q was not recorded", name)
+		}
 	}
 }
 
@@ -236,50 +394,44 @@ func TestTunnelShutdownDelay(t *testing.T) {
 			close(backendGotRequest)
 			select {
 			case <-finish:
-			case <-t.Context().Done():
+			case <-r.Context().Done():
 				return
 			}
 		}
-		w.Write([]byte("done"))
+		_, _ = io.WriteString(w, "done")
 	}))
-	get := func(path string, header http.Header) string {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("http://%s%s", addr, path), nil)
-		if err != nil {
-			return err.Error()
-		}
-		req.Header = header
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			return err.Error()
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return err.Error()
-		}
-		return fmt.Sprintf("%d %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
 
-	open := make(chan string, 1)
-	go func() { open <- get("/client/bot/open", nil) }()
+	hc := newHTTPClient(t)
+	openURL := fmt.Sprintf("http://%s/client/bot/open", addr)
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	open := make(chan httpResult, 1)
+	var reqWG sync.WaitGroup
+	reqWG.Go(func() { open <- doGET(reqCtx, hc, openURL, nil) })
+	t.Cleanup(func() {
+		cancelReq()
+		reqWG.Wait()
+	})
+
 	select {
 	case <-backendGotRequest:
 	case got := <-open:
-		t.Fatalf("GET of the open request ended with %q before it reached the backend", got)
+		t.Fatalf("GET %q ended with %+v before reaching the backend", openURL, got)
 	}
 	shutdown()
 	<-s.tunnel.draining
 
 	// During the delay the tunnel still serves, and no new tunnel is accepted.
-	if got, want := get("/client/bot/new", nil), "200 done"; got != want {
-		t.Errorf("GET of a new request during the shutdown delay = %q, want %q", got, want)
+	newURL := fmt.Sprintf("http://%s/client/bot/new", addr)
+	if got := doGET(t.Context(), hc, newURL, nil); got.err != nil || got.status != http.StatusOK || got.body != "done" {
+		t.Errorf("GET %q during shutdown delay = %+v, want status %d body %q", newURL, got, http.StatusOK, "done")
 	}
-	if got, want := get(httprelay.TunnelPath, http.Header{"X-Server-Name": {"late"}}), "503 Relay server is shutting down"; got != want {
-		t.Errorf("GET %s during the shutdown delay = %q, want %q", httprelay.TunnelPath, got, want)
+	tunnelURL := fmt.Sprintf("http://%s%s", addr, httprelay.TunnelPath)
+	if got := doGET(t.Context(), hc, tunnelURL, http.Header{serverNameHeader: {"late"}}); got.err != nil || got.status != http.StatusServiceUnavailable {
+		t.Errorf("GET %q during shutdown delay = %+v, want status %d", tunnelURL, got, http.StatusServiceUnavailable)
 	}
 	close(finish)
-	if got, want := <-open, "200 done"; got != want {
-		t.Errorf("GET of the request that was open at shutdown = %q, want %q", got, want)
+	if got := <-open; got.err != nil || got.status != http.StatusOK || got.body != "done" {
+		t.Errorf("GET %q open at shutdown = %+v, want status %d body %q", openURL, got, http.StatusOK, "done")
 	}
 }
 
@@ -293,35 +445,41 @@ func TestTunnelShutdownCutsOpenRequests(t *testing.T) {
 		<-r.Context().Done()
 	}))
 
-	type getResult struct {
-		status int
-		err    error
-	}
-	resCh := make(chan getResult, 1)
-	go func() {
-		resp, err := http.Get(fmt.Sprintf("http://%s/client/bot/never", addr))
-		if err != nil {
-			resCh <- getResult{err: err}
-			return
-		}
-		resp.Body.Close()
-		resCh <- getResult{status: resp.StatusCode}
-	}()
+	hc := newHTTPClient(t)
+	targetURL := fmt.Sprintf("http://%s/client/bot/never", addr)
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	resCh := make(chan httpResult, 1)
+	var reqWG sync.WaitGroup
+	reqWG.Go(func() { resCh <- doGET(reqCtx, hc, targetURL, nil) })
+	t.Cleanup(func() {
+		cancelReq()
+		reqWG.Wait()
+	})
+
 	select {
 	case <-backendGotRequest:
 	case got := <-resCh:
-		t.Fatalf("the open request ended with (status=%d, err=%v) before it reached the backend", got.status, got.err)
+		t.Fatalf("GET %q ended with %+v before reaching the backend", targetURL, got)
 	}
 	shutdown()
 
 	if got := <-resCh; got.err != nil || got.status != http.StatusBadGateway {
-		t.Errorf("GET of open request at shutdown = (status=%d, err=%v), want (%d, nil)", got.status, got.err, http.StatusBadGateway)
+		t.Errorf("GET %q at shutdown = %+v, want status %d", targetURL, got, http.StatusBadGateway)
 	}
-	for name, ch := range map[string]<-chan struct{}{"relay server": stopped, "relay client session": sess.CloseChan()} {
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelWait()
+	checks := []struct {
+		name string
+		ch   <-chan struct{}
+	}{
+		{name: "relay server", ch: stopped},
+		{name: "relay client session", ch: sess.CloseChan()},
+	}
+	for _, c := range checks {
 		select {
-		case <-ch:
-		case <-time.After(5 * time.Second):
-			t.Errorf("%s still running 5s after shutdown", name)
+		case <-c.ch:
+		case <-waitCtx.Done():
+			t.Errorf("%s still running 5s after shutdown", c.name)
 		}
 	}
 }
@@ -336,73 +494,64 @@ func TestTunnelShutdownClosesTunnels(t *testing.T) {
 	shutdown()
 	<-stopped
 	if !sess.IsClosed() {
-		t.Error("the tunnel is still open after the relay server stopped")
+		t.Error("sess.IsClosed() = false after server stopped, want true")
 	}
 }
 
 func TestTunnelRefusesSessionWhileDraining(t *testing.T) {
-	// Create an open yamux session over an in-memory pipe. c2 stays open until
-	// cleanup so yamux's read loop does not hit EOF and close the session early.
-	c1, c2 := net.Pipe()
-	defer c2.Close()
-	sess, err := yamux.Client(c1, httprelay.YamuxConfig())
-	if err != nil {
-		t.Fatalf("yamux.Client() failed: %v", err)
-	}
-	defer sess.Close()
+	sess, _ := newPipeSession(t, nil)
 
 	s := newTunnelServer()
 	s.startDrain()
 	if s.registerSession("bot", sess) {
-		t.Error("registerSession() = true while draining, want false")
+		t.Errorf("registerSession(%q) = true while draining, want false", "bot")
 	}
 	if got := s.session("bot"); got != nil {
-		t.Errorf("session(\"bot\") while draining = %p, want nil", got)
+		t.Errorf("session(%q) while draining = %p, want nil", "bot", got)
 	}
 }
 
 func TestTunnelKeepsNewestSessionWhenPreviousOneCloses(t *testing.T) {
-	newSession := func() *yamux.Session {
-		// Create an open yamux session over an in-memory pipe. c2 stays open until
-		// cleanup so yamux's read loop does not hit EOF and close the session early.
-		c1, c2 := net.Pipe()
-		t.Cleanup(func() { c2.Close() })
-		sess, err := yamux.Client(c1, httprelay.YamuxConfig())
-		if err != nil {
-			t.Fatalf("yamux.Client() failed: %v", err)
-		}
-		t.Cleanup(func() { sess.Close() })
-		return sess
-	}
-	previous, newest := newSession(), newSession()
+	previous, _ := newPipeSession(t, nil)
+	newest, _ := newPipeSession(t, nil)
 
 	s := newTunnelServer()
-	s.registerSession("bot", previous)
-	s.registerSession("bot", newest)
+	if !s.registerSession("bot", previous) {
+		t.Fatalf("registerSession(%q, previous) = false, want true", "bot")
+	}
+	if !s.registerSession("bot", newest) {
+		t.Fatalf("registerSession(%q, newest) = false, want true", "bot")
+	}
+	if previous.IsClosed() {
+		t.Error("previous.IsClosed() = true after replacement, want false")
+	}
 	s.unregisterSession("bot", previous)
 	if got := s.session("bot"); got != newest {
-		t.Errorf("session(\"bot\") after the previous session was unregistered = %p, want the newest session %p", got, newest)
+		t.Errorf("session(%q) after unregistering previous = %p, want %p", "bot", got, newest)
 	}
 	s.unregisterSession("bot", newest)
 	if got := s.session("bot"); got != nil {
-		t.Errorf("session(\"bot\") after the newest session was unregistered = %p, want nil", got)
+		t.Errorf("session(%q) after unregistering newest = %p, want nil", "bot", got)
+	}
+
+	if !s.registerSession("bot", newest) {
+		t.Fatalf("second registerSession(%q, newest) = false, want true", "bot")
+	}
+	if err := newest.Close(); err != nil {
+		t.Fatalf("newest.Close() failed: %v", err)
+	}
+	if got := s.session("bot"); got != nil {
+		t.Errorf("session(%q) after closing session = %p, want nil", "bot", got)
 	}
 }
 
 func TestTunnelClosesSessionWhenStreamCannotBeOpened(t *testing.T) {
 	// net.Pipe blocks writes until the peer reads, so yamux.Open times out
 	// with ErrConnectionWriteTimeout while leaving the session open.
-	c1, c2 := net.Pipe()
-	defer c2.Close()
-
 	cfg := httprelay.YamuxConfig()
 	cfg.EnableKeepAlive = false
 	cfg.ConnectionWriteTimeout = 20 * time.Millisecond
-	sess, err := yamux.Client(c1, cfg)
-	if err != nil {
-		t.Fatalf("yamux.Client() failed: %v", err)
-	}
-	defer sess.Close()
+	sess, _ := newPipeSession(t, cfg)
 
 	s := newTunnelServer()
 	ctx := context.WithValue(t.Context(), proxyTargetContextKey{}, proxyTarget{
@@ -413,46 +562,44 @@ func TestTunnelClosesSessionWhenStreamCannotBeOpened(t *testing.T) {
 	if _, err := s.dialStream(ctx, "", ""); !errors.Is(err, yamux.ErrConnectionWriteTimeout) {
 		t.Fatalf("dialStream() error = %v, want %v", err, yamux.ErrConnectionWriteTimeout)
 	}
-
-	select {
-	case <-sess.CloseChan():
-	case <-time.After(5 * time.Second):
-		t.Fatal("relay client session still open 5s after dialStream failed")
+	if !sess.IsClosed() {
+		t.Error("sess.IsClosed() = false after dialStream() failed, want true")
 	}
 }
 
 func TestTunnelRequestCancelledWhileStreamOpens(t *testing.T) {
 	// net.Pipe blocks writes until the peer reads, so yamux.Open times out
 	// when the peer does not read all of its first frame.
-	c1, c2 := net.Pipe()
-	defer c2.Close()
-
 	cfg := httprelay.YamuxConfig()
 	cfg.EnableKeepAlive = false
 	cfg.ConnectionWriteTimeout = time.Second
-	sess, err := yamux.Client(c1, cfg)
-	if err != nil {
-		t.Fatalf("yamux.Client() failed: %v", err)
-	}
-	defer sess.Close()
+	sess, peer := newPipeSession(t, cfg)
 
 	// The user client gives up as soon as the stream is being opened.
 	ctx, cancel := context.WithCancel(t.Context())
-	go func() {
-		c2.Read(make([]byte, 1))
-		cancel()
-	}()
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if _, err := peer.Read(make([]byte, 1)); err == nil {
+			cancel()
+		}
+	})
+	t.Cleanup(func() {
+		_ = peer.Close() // unblock peer.Read if it has not returned yet
+		wg.Wait()
+	})
+
 	s := newTunnelServer()
 	rw := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/client/bot/slow", nil)
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/client/bot/slow", nil)
 	s.proxyRequest(ctx, rw, req, backendContext{ServerName: "bot", Path: "/slow"}, sess)
 	if rw.Code != http.StatusBadGateway {
-		t.Errorf("status of the cancelled request = %d, want %d", rw.Code, http.StatusBadGateway)
+		t.Errorf("proxyRequest(%q) status = %d, want %d", "/client/bot/slow", rw.Code, http.StatusBadGateway)
 	}
 	// A request that ignores the cancellation ends only when the stream
 	// cannot be opened, which closes the session first.
 	if sess.IsClosed() {
-		t.Error("proxyRequest() returned after the stream could not be opened, want it to return when the request is cancelled")
+		t.Error("sess.IsClosed() = true when proxyRequest() returned, want false")
 	}
 
 	// The transport still waits for the stream after the request has ended,
@@ -460,7 +607,7 @@ func TestTunnelRequestCancelledWhileStreamOpens(t *testing.T) {
 	select {
 	case <-sess.CloseChan():
 	case <-time.After(5 * time.Second):
-		t.Fatal("relay client session still open 5s after the stream could not be opened")
+		t.Error("relay client session still open 5s after the stream could not be opened")
 	}
 }
 
@@ -469,34 +616,32 @@ func TestTunnelGoAwayKeepsOpenRequests(t *testing.T) {
 	backendGotRequest := make(chan struct{})
 	finish := make(chan struct{})
 	sess := connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(backendGotRequest)
-		select {
-		case <-finish:
-		case <-t.Context().Done():
-			return
+		if r.URL.Path == "/open" {
+			close(backendGotRequest)
+			select {
+			case <-finish:
+			case <-r.Context().Done():
+				return
+			}
 		}
-		w.Write([]byte("done"))
+		_, _ = io.WriteString(w, "done")
 	}))
 
-	result := make(chan string, 1)
-	go func() {
-		resp, err := http.Get(fmt.Sprintf("http://%s/client/bot/open", addr))
-		if err != nil {
-			result <- err.Error()
-			return
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			result <- fmt.Sprintf("io.ReadAll(resp.Body) failed: %v", err)
-			return
-		}
-		result <- fmt.Sprintf("%d %s", resp.StatusCode, body)
-	}()
+	hc := newHTTPClient(t)
+	openURL := fmt.Sprintf("http://%s/client/bot/open", addr)
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	result := make(chan httpResult, 1)
+	var reqWG sync.WaitGroup
+	reqWG.Go(func() { result <- doGET(reqCtx, hc, openURL, nil) })
+	t.Cleanup(func() {
+		cancelReq()
+		reqWG.Wait()
+	})
+
 	select {
 	case <-backendGotRequest:
 	case got := <-result:
-		t.Fatalf("the open request ended with %q before it reached the backend", got)
+		t.Fatalf("GET %q ended with %+v before reaching the backend", openURL, got)
 	}
 
 	// A relay client that shuts down takes no new requests and lets the open
@@ -509,21 +654,16 @@ func TestTunnelGoAwayKeepsOpenRequests(t *testing.T) {
 		t.Fatalf("Ping() failed: %v", err)
 	}
 
-	targetURL := fmt.Sprintf("http://%s/client/bot/new", addr)
-	resp, err := http.Get(targetURL)
-	if err != nil {
-		t.Fatalf("GET %q failed: %v", targetURL, err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Errorf("GET %q after GoAway: status = %d, want %d", targetURL, resp.StatusCode, http.StatusBadGateway)
+	newURL := fmt.Sprintf("http://%s/client/bot/new", addr)
+	if got := doGET(t.Context(), hc, newURL, nil); got.err != nil || got.status != http.StatusBadGateway {
+		t.Errorf("GET %q after GoAway = %+v, want status %d", newURL, got, http.StatusBadGateway)
 	}
 	if s.HasTunnel("bot") {
-		t.Error("HasTunnel(\"bot\") = true after a request failed with GoAway, want false")
+		t.Errorf("HasTunnel(%q) = true after a request failed with GoAway, want false", "bot")
 	}
 
 	close(finish)
-	if got, want := <-result, "200 done"; got != want {
-		t.Errorf("the request that was open at GoAway ended with %q, want %q", got, want)
+	if got := <-result; got.err != nil || got.status != http.StatusOK || got.body != "done" {
+		t.Errorf("GET %q open at GoAway = %+v, want status %d body %q", openURL, got, http.StatusOK, "done")
 	}
 }
