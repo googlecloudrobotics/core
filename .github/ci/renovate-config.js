@@ -24,6 +24,7 @@ export default {
     '^bazel mod deps --lockfile_mode=update$',
     '^python3 -m pip install pyyaml$',
     '^src/app_charts/base/fluent-bit-helm\\.sh$',
+    '^src/app_charts/prometheus/update_prometheus_adapter\\.sh$',
     '^third_party/cert-manager/update\\.sh$',
     '^third_party/envoy-gateway/update\\.sh$',
     '^third_party/kube-prometheus-stack/update\\.sh$',
@@ -141,6 +142,17 @@ export default {
       depNameTemplate: 'fluent-bit',
     },
     {
+      // Prometheus Adapter manifests are downloaded and adapted by
+      // update_prometheus_adapter.sh in the postUpgradeTask below.
+      customType: 'regex',
+      managerFilePatterns: [
+        'src/app_charts/prometheus/update_prometheus_adapter.sh',
+      ],
+      matchStrings: ['PROMETHEUS_ADAPTER_VERSION="(?<currentValue>[^"]+)"'],
+      datasourceTemplate: 'github-releases',
+      depNameTemplate: 'kubernetes-sigs/prometheus-adapter',
+    },
+    {
       customType: 'regex',
       managerFilePatterns: [
         'src/app_charts/base/cloud/nginx-ingress-controller-shield.yaml',
@@ -248,6 +260,16 @@ export default {
         installTools: { helm: {} },
         commands: ['src/app_charts/base/fluent-bit-helm.sh'],
         fileFilters: ['src/app_charts/base/robot/fluent-bit.yaml'],
+        executionMode: 'update',
+      },
+    },
+    {
+      matchManagers: ['custom.regex'],
+      matchDatasources: ['github-releases'],
+      matchDepNames: ['kubernetes-sigs/prometheus-adapter'],
+      postUpgradeTasks: {
+        commands: ['src/app_charts/prometheus/update_prometheus_adapter.sh'],
+        fileFilters: ['src/app_charts/prometheus/robot/prometheus-adapter.yaml'],
         executionMode: 'update',
       },
     },
