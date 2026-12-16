@@ -41,6 +41,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
@@ -52,8 +53,8 @@ var (
 )
 
 const (
-	tracerName   = "github.com/googlecloudrobotics/core/src/go/cmd/http-relay-server/server"
-	clientPrefix = "/client/"
+	otelScopeName = "github.com/googlecloudrobotics/core/src/go/cmd/http-relay-server/server"
+	clientPrefix  = "/client/"
 	// Time to wait for requests to complete before calling panic(). This should
 	// be less that the kubelet's timeout (30s by default) so that we can print
 	// a stack trace and debug what is still running.
@@ -106,6 +107,9 @@ type Config struct {
 	// waits for never-seen relay clients when TunnelWaitTimeout > 0
 	// (<= 0 disables startup waiting).
 	TunnelStartupWaitWindow time.Duration
+	// MeterProvider optionally overrides the global OpenTelemetry MeterProvider
+	// for HTTP request and WebSocket tunnel metrics.
+	MeterProvider metric.MeterProvider
 }
 
 type Server struct {
@@ -128,9 +132,12 @@ func NewServer(conf Config) *Server {
 	if conf.InactiveBackendTimeout == 0 {
 		conf.InactiveBackendTimeout = DefaultInactiveBackendTimeout
 	}
-	tracer := otel.Tracer(tracerName)
+	tracer := otel.Tracer(otelScopeName)
 	if conf.TracerProvider != nil {
-		tracer = conf.TracerProvider.Tracer(tracerName)
+		tracer = conf.TracerProvider.Tracer(otelScopeName)
+	}
+	if conf.MeterProvider == nil {
+		conf.MeterProvider = otel.GetMeterProvider()
 	}
 	s := &Server{
 		conf:   conf,
@@ -422,8 +429,10 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 	span.SetAttributes(serverNameAttr)
 	trace.SpanFromContext(r.Context()).SetAttributes(serverNameAttr)
 
+	labeler, _ := otelhttp.LabelerFromContext(r.Context())
 	if s.conf.EnableTunnel {
 		if ts := s.tunnel.acquireOrWaitSession(ctx, backendCtx.ServerName); ts != nil {
+			labeler.Add(attribute.String("relay.wire", "tunnel"))
 			defer ts.release()
 			s.tunnel.proxyRequest(ctx, w, r, *backendCtx, ts)
 			recordGRPCStatus(w.Header(), span, trace.SpanFromContext(r.Context()))
@@ -434,6 +443,7 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	labeler.Add(attribute.String("relay.wire", "polling"))
 
 	body, err := s.readRequestBody(ctx, r)
 	if err != nil {
@@ -706,6 +716,10 @@ func (s *Server) Handler() http.Handler {
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			return r.URL.Path
 		}),
+		otelhttp.WithMeterProvider(s.conf.MeterProvider),
+		// Replace the untrusted Host header in server.address/server.port
+		// metric attributes. Port 80 is omitted for HTTP.
+		otelhttp.WithServerName("http-relay-server:80"),
 	}
 	if s.conf.TracerProvider != nil {
 		opts = append(opts, otelhttp.WithTracerProvider(s.conf.TracerProvider))

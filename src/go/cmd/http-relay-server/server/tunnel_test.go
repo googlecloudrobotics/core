@@ -35,6 +35,8 @@ import (
 	"github.com/hashicorp/yamux"
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
@@ -594,6 +596,313 @@ func TestTunnelRefusesSessionWhileDraining(t *testing.T) {
 	}
 }
 
+type httpMetricAttrs struct {
+	name  string
+	attrs attribute.Set
+}
+
+type metricSnapshot struct {
+	values    map[string]int64
+	httpAttrs []httpMetricAttrs
+}
+
+func newTestMeterProvider(t *testing.T) (*sdkmetric.ManualReader, *sdkmetric.MeterProvider) {
+	t.Helper()
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() {
+		if err := mp.Shutdown(context.Background()); err != nil {
+			t.Errorf("mp.Shutdown() failed: %v", err)
+		}
+	})
+	return reader, mp
+}
+
+// collectMetrics reads all metrics from reader. Histograms map to their sample
+// count. HTTP metrics are keyed as "<name> <wire> <status>" (omitting <wire> if
+// unset) with their attribute sets recorded in httpAttrs, and metrics carrying
+// close_reason are keyed as "<name> <close_reason>".
+func collectMetrics(t *testing.T, reader *sdkmetric.ManualReader) metricSnapshot {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatalf("reader.Collect() failed: %v", err)
+	}
+	snap := metricSnapshot{values: make(map[string]int64)}
+	add := func(name string, attrs attribute.Set, value int64) {
+		if status, ok := attrs.Value("http.response.status_code"); ok {
+			if wire, ok := attrs.Value("relay.wire"); ok {
+				name = fmt.Sprintf("%s %s %d", name, wire.AsString(), status.AsInt64())
+			} else {
+				name = fmt.Sprintf("%s %d", name, status.AsInt64())
+			}
+			snap.httpAttrs = append(snap.httpAttrs, httpMetricAttrs{name: name, attrs: attrs})
+		} else if reason, ok := attrs.Value("close_reason"); ok {
+			name = fmt.Sprintf("%s %s", name, reason.AsString())
+		}
+		snap.values[name] += value
+	}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			switch data := m.Data.(type) {
+			case metricdata.Histogram[float64]:
+				for _, dp := range data.DataPoints {
+					add(m.Name, dp.Attributes, int64(dp.Count))
+				}
+			case metricdata.Histogram[int64]:
+				for _, dp := range data.DataPoints {
+					add(m.Name, dp.Attributes, int64(dp.Count))
+				}
+			case metricdata.Sum[int64]:
+				for _, dp := range data.DataPoints {
+					add(m.Name, dp.Attributes, dp.Value)
+				}
+			case metricdata.Gauge[int64]:
+				for _, dp := range data.DataPoints {
+					add(m.Name, dp.Attributes, dp.Value)
+				}
+			default:
+				t.Fatalf("metric %q has unexpected data type %T", m.Name, m.Data)
+			}
+		}
+	}
+	return snap
+}
+
+func TestTunnelMetrics(t *testing.T) {
+	reader, mp := newTestMeterProvider(t)
+	s, addr, _ := startTunnelServerWithConfig(t.Context(), t, Config{
+		EnableTunnel:  true,
+		MeterProvider: mp,
+	})
+	openReached := make(chan struct{})
+	sess := connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open":
+			close(openReached)
+			<-r.Context().Done()
+		case "/stream":
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "chunk")
+			_ = http.NewResponseController(w).Flush()
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, "ok")
+		}
+	}))
+
+	// One answered request, one polling request, one pre-header open request,
+	// and one mid-response streaming request left open when the tunnel closes.
+	hc := newHTTPClient(t)
+	answeredURL := fmt.Sprintf("http://%s/client/bot/answered", addr)
+	if got := doGET(t.Context(), hc, answeredURL, nil); got.err != nil || got.status != http.StatusAccepted {
+		t.Fatalf("GET %q = %+v, want status %d", answeredURL, got, http.StatusAccepted)
+	}
+	pollingURL := fmt.Sprintf("http://%s/client/no-tunnel/ping", addr)
+	if got := doGET(t.Context(), hc, pollingURL, nil); got.err != nil || got.status != http.StatusServiceUnavailable {
+		t.Fatalf("GET %q = %+v, want status %d", pollingURL, got, http.StatusServiceUnavailable)
+	}
+
+	openURL := fmt.Sprintf("http://%s/client/bot/open", addr)
+	openDone := startGET(t, hc, openURL)
+	select {
+	case <-openReached:
+	case got := <-openDone:
+		t.Fatalf("GET %q ended with %+v before reaching backend", openURL, got)
+	}
+
+	streamURL := fmt.Sprintf("http://%s/client/bot/stream", addr)
+	streamReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, streamURL, nil)
+	if err != nil {
+		t.Fatalf("http.NewRequestWithContext(%q) failed: %v", streamURL, err)
+	}
+	streamResp, err := hc.Do(streamReq)
+	if err != nil {
+		t.Fatalf("GET %q failed: %v", streamURL, err)
+	}
+	buf := make([]byte, len("chunk"))
+	if _, err := io.ReadFull(streamResp.Body, buf); err != nil {
+		_ = streamResp.Body.Close()
+		t.Fatalf("reading first chunk from %q failed: %v", streamURL, err)
+	}
+	streamErr := make(chan error, 1)
+	var streamWG sync.WaitGroup
+	streamWG.Go(func() {
+		_, err := io.Copy(io.Discard, streamResp.Body)
+		streamErr <- err
+	})
+	t.Cleanup(func() {
+		_ = streamResp.Body.Close()
+		streamWG.Wait()
+	})
+
+	var openSnap metricSnapshot
+	if err := wait.PollUntilContextTimeout(t.Context(), 5*time.Millisecond, 5*time.Second, true, func(context.Context) (bool, error) {
+		openSnap = collectMetrics(t, reader)
+		return openSnap.values["http.server.request.duration tunnel 202"] >= 1 &&
+			openSnap.values["http.server.request.duration polling 503"] >= 1 &&
+			openSnap.values["relay.tunnel.active_requests"] == 2, nil
+	}); err != nil {
+		t.Fatalf("waiting for metrics while tunnel open (last=%v): %v", openSnap.values, err)
+	}
+	wantOpen := []struct {
+		name string
+		want int64
+	}{
+		{name: "relay.tunnel.sessions", want: 1},
+		{name: "relay.tunnel.active_requests", want: 2},
+		{name: "http.server.request.duration tunnel 202", want: 1},
+		{name: "http.server.request.body.size tunnel 202", want: 1},
+		{name: "http.server.response.body.size tunnel 202", want: 1},
+		{name: "http.server.request.duration polling 503", want: 1},
+		{name: "http.server.request.duration tunnel 502", want: 0},
+		{name: "relay.tunnel.duration peer_closed", want: 0},
+		{name: "relay.tunnel.aborted_requests", want: 0},
+	}
+	for _, tc := range wantOpen {
+		if got := openSnap.values[tc.name]; got != tc.want {
+			t.Errorf("with open tunnel and requests: metric %q = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	if err := sess.Close(); err != nil {
+		t.Fatalf("sess.Close() failed: %v", err)
+	}
+	if got := <-openDone; got.err != nil || got.status != http.StatusBadGateway {
+		t.Errorf("GET %q after tunnel close = %+v, want status %d", openURL, got, http.StatusBadGateway)
+	}
+	if err := <-streamErr; err == nil {
+		t.Errorf("reading %q body after tunnel close returned nil error, want non-nil", streamURL)
+	}
+	var closedSnap metricSnapshot
+	if err := wait.PollUntilContextTimeout(t.Context(), 5*time.Millisecond, 5*time.Second, true, func(context.Context) (bool, error) {
+		closedSnap = collectMetrics(t, reader)
+		return closedSnap.values["relay.tunnel.duration peer_closed"] >= 1 &&
+			closedSnap.values["relay.tunnel.active_requests"] == 0 &&
+			closedSnap.values["http.server.request.duration tunnel 502"] >= 1, nil
+	}); err != nil {
+		t.Fatalf("waiting for closed tunnel metrics (last=%v): %v", closedSnap.values, err)
+	}
+	wantClosed := []struct {
+		name string
+		want int64
+	}{
+		{name: "relay.tunnel.sessions", want: 0},
+		{name: "relay.tunnel.active_requests", want: 0},
+		{name: "relay.tunnel.duration peer_closed", want: 1},
+		// Both pre-header (/open) and mid-response (/stream) cut-offs count.
+		{name: "relay.tunnel.aborted_requests", want: 2},
+		{name: "http.server.request.duration tunnel 202", want: 1},
+		{name: "http.server.request.duration tunnel 502", want: 1},
+		// Mid-response cut-off unwinds via http.ErrAbortHandler without recording HTTP metrics.
+		{name: "http.server.request.duration tunnel 200", want: 0},
+		{name: "http.server.request.duration polling 503", want: 1},
+	}
+	for _, tc := range wantClosed {
+		if got := closedSnap.values[tc.name]; got != tc.want {
+			t.Errorf("after tunnel close: metric %q = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+	if len(closedSnap.httpAttrs) == 0 {
+		t.Error("collected no HTTP metric attributes, want at least one")
+	}
+	for _, entry := range closedSnap.httpAttrs {
+		wire, _ := entry.attrs.Value("relay.wire")
+		if wire.AsString() != "tunnel" && wire.AsString() != "polling" {
+			t.Errorf("metric %q attribute relay.wire = %q, want %q or %q", entry.name, wire.AsString(), "tunnel", "polling")
+		}
+		if addrAttr, _ := entry.attrs.Value("server.address"); addrAttr.AsString() != "http-relay-server" {
+			t.Errorf("metric %q attribute server.address = %q, want %q", entry.name, addrAttr.AsString(), "http-relay-server")
+		}
+		// Port 80 in WithServerName is omitted instead of copying the Host header port.
+		if port, ok := entry.attrs.Value("server.port"); ok {
+			t.Errorf("metric %q attribute server.port = %d, want absent", entry.name, port.AsInt64())
+		}
+	}
+}
+
+func TestTunnelClientCancelDoesNotCountAborted(t *testing.T) {
+	reader, mp := newTestMeterProvider(t)
+	s, addr, _ := startTunnelServerWithConfig(t.Context(), t, Config{
+		EnableTunnel:  true,
+		MeterProvider: mp,
+	})
+	preHeaderReached := make(chan struct{})
+	connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/pre-header":
+			close(preHeaderReached)
+			<-r.Context().Done()
+		case "/mid-stream":
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "chunk")
+			_ = http.NewResponseController(w).Flush()
+			<-r.Context().Done()
+		}
+	}))
+
+	hc := newHTTPClient(t)
+
+	// Cancel before response headers arrive on a healthy tunnel.
+	preCtx, cancelPre := context.WithCancel(t.Context())
+	preReq, err := http.NewRequestWithContext(preCtx, http.MethodGet, fmt.Sprintf("http://%s/client/bot/pre-header", addr), nil)
+	if err != nil {
+		t.Fatalf("http.NewRequestWithContext() failed: %v", err)
+	}
+	preDone := make(chan error, 1)
+	var preWG sync.WaitGroup
+	preWG.Go(func() {
+		resp, err := hc.Do(preReq)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		preDone <- err
+	})
+	t.Cleanup(func() {
+		cancelPre()
+		preWG.Wait()
+	})
+	select {
+	case <-preHeaderReached:
+	case err := <-preDone:
+		t.Fatalf("GET /pre-header returned %v before reaching backend", err)
+	}
+	cancelPre()
+	if err := <-preDone; err == nil {
+		t.Error("cancelled GET /pre-header returned nil error, want non-nil")
+	}
+
+	// Cancel mid-stream after headers and first chunk on a healthy tunnel.
+	midCtx, cancelMid := context.WithCancel(t.Context())
+	midReq, err := http.NewRequestWithContext(midCtx, http.MethodGet, fmt.Sprintf("http://%s/client/bot/mid-stream", addr), nil)
+	if err != nil {
+		t.Fatalf("http.NewRequestWithContext() failed: %v", err)
+	}
+	midResp, err := hc.Do(midReq)
+	if err != nil {
+		t.Fatalf("GET /mid-stream failed: %v", err)
+	}
+	defer midResp.Body.Close()
+	buf := make([]byte, len("chunk"))
+	if _, err := io.ReadFull(midResp.Body, buf); err != nil {
+		t.Fatalf("reading first chunk from /mid-stream failed: %v", err)
+	}
+	cancelMid()
+	if _, err := io.Copy(io.Discard, midResp.Body); err == nil {
+		t.Error("reading cancelled /mid-stream body returned nil error, want non-nil")
+	}
+
+	if err := wait.PollUntilContextTimeout(t.Context(), 5*time.Millisecond, 5*time.Second, true, func(context.Context) (bool, error) {
+		return collectMetrics(t, reader).values["relay.tunnel.active_requests"] == 0, nil
+	}); err != nil {
+		t.Fatalf("waiting for active_requests to drain after client cancels: %v", err)
+	}
+	if aborted := collectMetrics(t, reader).values["relay.tunnel.aborted_requests"]; aborted != 0 {
+		t.Errorf("metric %q after user-client cancels on healthy tunnel = %d, want 0", "relay.tunnel.aborted_requests", aborted)
+	}
+}
+
 func TestTunnelKeepsNewestSessionWhenPreviousOneCloses(t *testing.T) {
 	prevSess, _ := newPipeSession(t, nil)
 	newSess, _ := newPipeSession(t, nil)
@@ -811,10 +1120,12 @@ func TestTunnelShutdownSendsReconnect(t *testing.T) {
 }
 
 func TestTunnelRotationDrainsReplacedSession(t *testing.T) {
+	reader, mp := newTestMeterProvider(t)
 	s, addr, _ := startTunnelServerWithConfig(t.Context(), t, Config{
 		EnableTunnel:       true,
 		TunnelReconnectAge: 200 * time.Millisecond,
 		TunnelMaxAge:       10 * time.Second,
+		MeterProvider:      mp,
 	})
 	inFlightStarted := make(chan struct{})
 	releaseInFlight := make(chan struct{})
@@ -851,6 +1162,13 @@ func TestTunnelRotationDrainsReplacedSession(t *testing.T) {
 		_, _ = io.WriteString(w, "new-ok")
 	}))
 
+	// Both the replacement and the draining replaced session count as open.
+	if err := wait.PollUntilContextTimeout(t.Context(), 5*time.Millisecond, 2*time.Second, true, func(context.Context) (bool, error) {
+		return collectMetrics(t, reader).values["relay.tunnel.sessions"] == 2, nil
+	}); err != nil {
+		t.Fatalf("waiting for relay.tunnel.sessions == 2 during drain: %v", err)
+	}
+
 	fastURL := fmt.Sprintf("http://%s/client/bot/fast", addr)
 	if got := doGET(t.Context(), hc, fastURL, nil); got.err != nil || got.status != http.StatusOK || got.body != "new-ok" {
 		t.Errorf("GET %q on replacement tunnel = %+v, want status %d body %q", fastURL, got, http.StatusOK, "new-ok")
@@ -863,21 +1181,45 @@ func TestTunnelRotationDrainsReplacedSession(t *testing.T) {
 	select {
 	case <-oldSess.CloseChan():
 	case <-time.After(2 * time.Second):
-		t.Error("replaced tunnel stayed open 2s after draining idle")
+		t.Fatal("replaced tunnel stayed open 2s after draining idle")
+	}
+	var drainedSnap metricSnapshot
+	if err := wait.PollUntilContextTimeout(t.Context(), 5*time.Millisecond, 2*time.Second, true, func(context.Context) (bool, error) {
+		drainedSnap = collectMetrics(t, reader)
+		return drainedSnap.values["relay.tunnel.duration replaced"] >= 1, nil
+	}); err != nil {
+		t.Fatalf("waiting for relay.tunnel.duration (replaced) after clean drain (last=%v): %v", drainedSnap.values, err)
+	}
+	if got := drainedSnap.values["relay.tunnel.sessions"]; got != 1 {
+		t.Errorf("metric %q after drain = %d, want 1", "relay.tunnel.sessions", got)
+	}
+	// Neither the drained user request nor the control request counts as aborted.
+	if aborted := drainedSnap.values["relay.tunnel.aborted_requests"]; aborted != 0 {
+		t.Errorf("metric %q after clean drain = %d, want 0", "relay.tunnel.aborted_requests", aborted)
 	}
 }
 
 func TestTunnelMaxAgeHardClosesSession(t *testing.T) {
+	reader, mp := newTestMeterProvider(t)
 	s, addr, _ := startTunnelServerWithConfig(t.Context(), t, Config{
-		EnableTunnel: true,
-		TunnelMaxAge: 250 * time.Millisecond,
+		EnableTunnel:  true,
+		TunnelMaxAge:  250 * time.Millisecond,
+		MeterProvider: mp,
 	})
 	sess := connectRelayClient(t, s, addr, http.NotFoundHandler())
 
 	select {
 	case <-sess.CloseChan():
 	case <-time.After(2 * time.Second):
-		t.Error("tunnel stayed open past TunnelMaxAge")
+		t.Fatal("tunnel stayed open past TunnelMaxAge")
+	}
+	if err := wait.PollUntilContextTimeout(t.Context(), 5*time.Millisecond, 2*time.Second, true, func(context.Context) (bool, error) {
+		return collectMetrics(t, reader).values["relay.tunnel.duration max_age"] >= 1, nil
+	}); err != nil {
+		t.Fatalf("waiting for relay.tunnel.duration (max_age): %v", err)
+	}
+	if aborted := collectMetrics(t, reader).values["relay.tunnel.aborted_requests"]; aborted != 0 {
+		t.Errorf("metric %q after idle max-age close = %d, want 0", "relay.tunnel.aborted_requests", aborted)
 	}
 }
 

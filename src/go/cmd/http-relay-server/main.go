@@ -37,6 +37,10 @@ import (
 	"github.com/googlecloudrobotics/core/src/go/cmd/http-relay-server/server"
 	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
 	"github.com/googlecloudrobotics/ilog"
+	"github.com/prometheus/client_golang/prometheus"
+	otelprom "go.opentelemetry.io/otel/exporters/prometheus"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/semconv/v1.43.0/httpconv"
 )
 
 var (
@@ -96,6 +100,21 @@ func main() {
 		defer tp.Shutdown(context.Background())
 	}
 
+	// Serve OpenTelemetry metrics on /metrics alongside the broker_* metrics
+	// via the default Prometheus registry.
+	mp, err := newMeterProvider(prometheus.DefaultRegisterer)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to set up metrics", ilog.Err(err))
+		os.Exit(1)
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := mp.Shutdown(shutdownCtx); err != nil {
+			slog.Warn("Failed to shut down meter provider", ilog.Err(err))
+		}
+	}()
+
 	server := server.NewServer(server.Config{
 		Port:                    *port,
 		BlockSize:               *blockSize,
@@ -107,6 +126,35 @@ func main() {
 		TunnelReconnectAge:      *tunnelReconnectAge,
 		TunnelWaitTimeout:       *tunnelWaitTimeout,
 		TunnelStartupWaitWindow: *tunnelStartupWaitWindow,
+		MeterProvider:           mp,
 	})
 	server.Start(ctx)
+}
+
+// Explicit body-size histogram boundaries (0 B .. 32 MiB) so HTTP body sizes
+// are not capped at the OTel SDK's default 10 KiB upper bound.
+var bodySizeBoundaries = []float64{0, 1024, 2048, 4096, 16384, 65536, 262144, 1048576, 4194304, 33554432}
+
+func newMeterProvider(reg prometheus.Registerer) (*sdkmetric.MeterProvider, error) {
+	exporter, err := otelprom.New(
+		otelprom.WithRegisterer(reg),
+		otelprom.WithoutScopeInfo(),
+		otelprom.WithoutTargetInfo(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(exporter),
+		sdkmetric.WithView(
+			sdkmetric.NewView(
+				sdkmetric.Instrument{Name: httpconv.ServerRequestBodySize{}.Name()},
+				sdkmetric.Stream{Aggregation: sdkmetric.AggregationExplicitBucketHistogram{Boundaries: bodySizeBoundaries}},
+			),
+			sdkmetric.NewView(
+				sdkmetric.Instrument{Name: httpconv.ServerResponseBodySize{}.Name()},
+				sdkmetric.Stream{Aggregation: sdkmetric.AggregationExplicitBucketHistogram{Boundaries: bodySizeBoundaries}},
+			),
+		),
+	), nil
 }
