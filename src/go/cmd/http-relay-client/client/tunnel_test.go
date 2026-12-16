@@ -117,6 +117,7 @@ func startTunnelSessionWithProtocols(t *testing.T, backendHandler http.Handler, 
 	}
 
 	serveCtx, cancelServe := context.WithCancel(t.Context())
+	var replaced sync.WaitGroup
 	serveErr := make(chan error, 1)
 	ts := &testTunnelSession{
 		serverSess:  serverSess,
@@ -133,12 +134,13 @@ func startTunnelSessionWithProtocols(t *testing.T, backendHandler http.Handler, 
 	}
 	go func() {
 		defer close(serveErr)
-		serveErr <- c.serve(serveCtx, clientSess)
+		serveErr <- c.serve(serveCtx, clientSess, &replaced)
 	}()
 	t.Cleanup(func() {
 		cancelServe()
 		_ = serverSess.Close()
 		<-serveErr
+		replaced.Wait()
 	})
 	return ts
 }
@@ -442,7 +444,7 @@ func TestTunnelClientResetsBackoffAfterStableConnection(t *testing.T) {
 
 		var attempt atomic.Int32
 		var mu sync.Mutex
-		var closedAt, reconnectAt, afterResetAt time.Time
+		var closedAt, reconnectAt, backoffStartAt, afterResetAt time.Time
 		c := newTestTunnelClient(t, func(w http.ResponseWriter, r *http.Request) {
 			i := int(attempt.Add(1)) - 1
 			switch {
@@ -469,10 +471,16 @@ func TestTunnelClientResetsBackoffAfterStableConnection(t *testing.T) {
 				mu.Unlock()
 				w.WriteHeader(http.StatusServiceUnavailable)
 			default:
+				now := time.Now()
 				mu.Lock()
-				afterResetAt = time.Now()
+				switch {
+				case backoffStartAt.IsZero() && !now.Before(closedAt.Add(tunnelFastReconnectWindow)):
+					backoffStartAt = now
+				case !backoffStartAt.IsZero():
+					afterResetAt = now
+					cancel()
+				}
 				mu.Unlock()
-				cancel()
 				w.WriteHeader(http.StatusServiceUnavailable)
 			}
 		})
@@ -481,13 +489,13 @@ func TestTunnelClientResetsBackoffAfterStableConnection(t *testing.T) {
 
 		mu.Lock()
 		defer mu.Unlock()
-		if closedAt.IsZero() || reconnectAt.IsZero() || afterResetAt.IsZero() {
-			t.Fatalf("run() incomplete reconnect sequence: closedAt=%v reconnectAt=%v afterResetAt=%v", closedAt, reconnectAt, afterResetAt)
+		if closedAt.IsZero() || reconnectAt.IsZero() || backoffStartAt.IsZero() || afterResetAt.IsZero() {
+			t.Fatalf("run() incomplete reconnect sequence: closedAt=%v reconnectAt=%v backoffStartAt=%v afterResetAt=%v", closedAt, reconnectAt, backoffStartAt, afterResetAt)
 		}
 		if got := reconnectAt.Sub(closedAt); got != 0 {
 			t.Errorf("run() delay before immediate reconnect = %v, want 0", got)
 		}
-		if got := afterResetAt.Sub(reconnectAt); got < tunnelMinReconnectDelay/2 || got > tunnelMinReconnectDelay*3/2 {
+		if got := afterResetAt.Sub(backoffStartAt); got < tunnelMinReconnectDelay/2 || got > tunnelMinReconnectDelay*3/2 {
 			t.Errorf("run() delay after reset backoff = %v, want in [%v, %v]", got, tunnelMinReconnectDelay/2, tunnelMinReconnectDelay*3/2)
 		}
 	})
@@ -931,4 +939,235 @@ func TestTunnelClientProxyEarlyHTTP2Response(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTunnelClientControlCommands(t *testing.T) {
+	tunnelSyncTest(t, func(t *testing.T) {
+		var backendHits atomic.Int64
+		ts := startTunnelSession(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			backendHits.Add(1)
+			_, _ = io.WriteString(w, "backend-ok")
+		}))
+
+		// Rejected control requests (unknown path, wrong method, invalid JSON,
+		// oversized body) must not reach the backend or end serve().
+		rejected := []struct {
+			name       string
+			method     string
+			path       string
+			body       string
+			wantStatus int
+		}{
+			{name: "unknown_path", method: http.MethodPost, path: "/unknown", wantStatus: http.StatusNotFound},
+			{name: "wrong_method", method: http.MethodGet, path: httprelay.ControlReconnectPath, wantStatus: http.StatusMethodNotAllowed},
+			{name: "invalid_json", method: http.MethodPost, path: httprelay.ControlReconnectPath, body: "{bad", wantStatus: http.StatusBadRequest},
+			{name: "oversized_body", method: http.MethodPost, path: httprelay.ControlReconnectPath, body: fmt.Sprintf(`{"reason":%q}`, strings.Repeat("a", maxControlBodyBytes)), wantStatus: http.StatusBadRequest},
+		}
+		for _, tc := range rejected {
+			req, err := http.NewRequestWithContext(t.Context(), tc.method, "http://relay-control"+tc.path, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("http.NewRequestWithContext(%s %q) failed: %v", tc.method, tc.path, err)
+			}
+			req.Header.Set(httprelay.ControlHeader, "1")
+			resp, err := ts.client.Do(req)
+			if err != nil {
+				t.Fatalf("Do(%s %q, %s) failed: %v", tc.method, tc.path, tc.name, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Errorf("Do(%s %q, %s) status = %d, want %d", tc.method, tc.path, tc.name, resp.StatusCode, tc.wantStatus)
+			}
+		}
+		// Advance fake time past net/http's rstAvoidanceDelay triggered by
+		// MaxBytesReader rejecting the oversized body, then settle serve().
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := backendHits.Load(); got != 0 {
+			t.Errorf("backendHits after rejected control requests = %d, want 0", got)
+		}
+		select {
+		case err := <-ts.serveErr:
+			t.Fatalf("serve() exited early with %v after rejected control requests", err)
+		default:
+		}
+
+		// Valid reconnect (ignoring unknown JSON fields) returns 204, makes serve()
+		// return nil, and keeps the session serving until the server closes it.
+		reconnectReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://relay-control"+httprelay.ControlReconnectPath,
+			strings.NewReader(`{"reason":"rotate","extra":true}`))
+		if err != nil {
+			t.Fatalf("http.NewRequestWithContext(reconnect) failed: %v", err)
+		}
+		reconnectReq.Header.Set(httprelay.ControlHeader, "1")
+		reconnectReq.Header.Set("Content-Type", "application/json")
+		resp, err := ts.client.Do(reconnectReq)
+		if err != nil {
+			t.Fatalf("Do(reconnect) failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Errorf("Do(reconnect) status = %d, want %d", resp.StatusCode, http.StatusNoContent)
+		}
+		select {
+		case err := <-ts.serveErr:
+			if err != nil {
+				t.Errorf("serve() after reconnect = %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("serve() did not return within 2s after reconnect")
+		}
+		if got := backendHits.Load(); got != 0 {
+			t.Errorf("backendHits after reconnect = %d, want 0", got)
+		}
+
+		// The replaced session keeps serving requests until the server closes it.
+		resp, err = ts.client.Get("http://bot/late")
+		if err != nil {
+			t.Fatalf("GET on replaced session failed: %v", err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || string(body) != "backend-ok" {
+			t.Errorf("GET on replaced session = (%d, %q, %v), want (%d, %q, nil)", resp.StatusCode, body, err, http.StatusOK, "backend-ok")
+		}
+	})
+}
+
+func TestTunnelClientReconnectKeepsOldSessionOpenUntilServerCloses(t *testing.T) {
+	tunnelSyncTest(t, func(t *testing.T) {
+		backend := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "ok")
+		}))
+		backendClient := backend.Client()
+
+		acceptSession := func(w http.ResponseWriter, r *http.Request) *yamux.Session {
+			t.Helper()
+			ws, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				if r.Context().Err() == nil {
+					t.Errorf("websocket.Accept() failed: %v", err)
+				}
+				return nil
+			}
+			conn := websocket.NetConn(r.Context(), ws, websocket.MessageBinary)
+			sess, err := yamux.Client(conn, httprelay.YamuxConfig())
+			if err != nil {
+				_ = conn.Close()
+				t.Errorf("yamux.Client() failed: %v", err)
+				return nil
+			}
+			return sess
+		}
+
+		var allowReplacement atomic.Bool
+		var firstAccepted atomic.Bool
+		var rejected atomic.Int32
+		sess1Ch := make(chan *yamux.Session, 1)
+		sess2Ch := make(chan *yamux.Session, 1)
+
+		relayServer := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if firstAccepted.CompareAndSwap(false, true) {
+				sess := acceptSession(w, r)
+				if sess == nil {
+					return
+				}
+				sess1Ch <- sess
+				select {
+				case <-sess.CloseChan():
+				case <-r.Context().Done():
+					_ = sess.Close()
+				}
+				return
+			}
+			if !allowReplacement.Load() {
+				rejected.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			sess := acceptSession(w, r)
+			if sess == nil {
+				return
+			}
+			sess2Ch <- sess
+			select {
+			case <-sess.CloseChan():
+			case <-r.Context().Done():
+				_ = sess.Close()
+			}
+		}))
+		relayClient := relayServer.Client()
+		cfg := DefaultClientConfig()
+		cfg.RelayScheme = "http"
+		cfg.RelayAddress = strings.TrimPrefix(relayServer.URL, "http://")
+		cfg.BackendScheme = "http"
+		cfg.BackendAddress = strings.TrimPrefix(backend.URL, "http://")
+		c := newTunnelClient(cfg, relayClient, backendClient.Transport)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		var runWG sync.WaitGroup
+		runWG.Go(func() { c.run(ctx) })
+		t.Cleanup(func() {
+			cancel()
+			runWG.Wait()
+		})
+
+		sess1 := <-sess1Ch
+		sess1Client := &http.Client{
+			Transport: &http.Transport{
+				DialContext:       func(context.Context, string, string) (net.Conn, error) { return sess1.Open() },
+				DisableKeepAlives: true,
+			},
+		}
+		// Empty body is also accepted by POST /reconnect.
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://relay-control"+httprelay.ControlReconnectPath, http.NoBody)
+		if err != nil {
+			t.Fatalf("http.NewRequestWithContext(reconnect) failed: %v", err)
+		}
+		req.Header.Set(httprelay.ControlHeader, "1")
+		resp, err := sess1Client.Do(req)
+		if err != nil {
+			t.Fatalf("Do(reconnect) failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("Do(reconnect) status = %d, want %d", resp.StatusCode, http.StatusNoContent)
+		}
+
+		// While replacement dials fail, client retries rapidly and keeps sess1 open.
+		time.Sleep(tunnelFastReconnectWindow + 2*time.Second)
+		synctest.Wait()
+		if sess1.IsClosed() {
+			t.Fatal("sess1.IsClosed() = true before replacement connected, want false")
+		}
+		if got := rejected.Load(); got < 10 {
+			t.Errorf("rejected reconnect attempts during fast window = %d, want >= 10", got)
+		}
+
+		// Once replacement connects, sess1 stays open and keeps serving until
+		// the server closes it, even across a long drain delay.
+		allowReplacement.Store(true)
+		sess2 := <-sess2Ch
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		if sess1.IsClosed() {
+			t.Fatal("sess1.IsClosed() = true before server closed it, want false")
+		}
+		lateResp, err := sess1Client.Get("http://bot/late")
+		if err != nil {
+			t.Fatalf("GET on replaced sess1 failed: %v", err)
+		}
+		lateBody, err := io.ReadAll(lateResp.Body)
+		_ = lateResp.Body.Close()
+		if err != nil || lateResp.StatusCode != http.StatusOK || string(lateBody) != "ok" {
+			t.Errorf("GET on replaced sess1 = (%d, %q, %v), want (%d, %q, nil)", lateResp.StatusCode, lateBody, err, http.StatusOK, "ok")
+		}
+
+		if err := sess1.Close(); err != nil {
+			t.Fatalf("sess1.Close() failed: %v", err)
+		}
+		synctest.Wait()
+		if sess2.IsClosed() {
+			t.Error("sess2.IsClosed() = true after closing sess1, want false")
+		}
+	})
 }

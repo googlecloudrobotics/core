@@ -84,11 +84,20 @@ type Config struct {
 	TracerProvider trace.TracerProvider
 	// ShutdownDelay keeps the HTTP listener accepting requests briefly after
 	// cancellation starts. This covers load-balancer endpoint propagation.
-	// With EnableTunnel, /server/ws returns 503 meanwhile.
+	// With EnableTunnel, /server/ws returns 503 meanwhile and relay clients
+	// have been asked to reconnect elsewhere.
 	ShutdownDelay time.Duration
 	// EnableTunnel lets relay clients connect over a WebSocket yamux tunnel.
 	// Without it they fall back to HTTP polling.
 	EnableTunnel bool
+	// TunnelMaxAge hard-caps how long a single WebSocket tunnel may stay open
+	// before forced close (<= 0 disables forced close and periodic rotation).
+	TunnelMaxAge time.Duration
+	// TunnelReconnectAge controls how long a WebSocket tunnel stays open before
+	// asking the relay client to open a replacement (jittered downward up to
+	// 10%; <= 0 disables periodic rotation). Requires TunnelMaxAge > 0 and
+	// TunnelReconnectAge < TunnelMaxAge.
+	TunnelReconnectAge time.Duration
 	// TunnelWaitTimeout bounds how long user requests wait for a WebSocket
 	// tunnel to appear after a disconnect or during TunnelStartupWaitWindow
 	// (<= 0 disables waiting).
@@ -414,8 +423,9 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 	trace.SpanFromContext(r.Context()).SetAttributes(serverNameAttr)
 
 	if s.conf.EnableTunnel {
-		if sess := s.tunnel.acquireOrWaitSession(ctx, backendCtx.ServerName); sess != nil {
-			s.tunnel.proxyRequest(ctx, w, r, *backendCtx, sess)
+		if ts := s.tunnel.acquireOrWaitSession(ctx, backendCtx.ServerName); ts != nil {
+			defer ts.release()
+			s.tunnel.proxyRequest(ctx, w, r, *backendCtx, ts)
 			recordGRPCStatus(w.Header(), span, trace.SpanFromContext(r.Context()))
 			return
 		}
