@@ -2,15 +2,23 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/googlecloudrobotics/core/src/go/cmd/http-relay-client/client"
 	"github.com/googlecloudrobotics/core/src/go/cmd/http-relay-server/server"
+	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
 	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
 	rt "github.com/googlecloudrobotics/core/src/go/tests/relay"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -24,8 +32,10 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
 	grpccodes "google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 const (
@@ -817,4 +827,410 @@ func TestGRPCTracingServerStreamingAndErrorStatus(t *testing.T) {
 			}
 		}
 	})
+}
+
+const tunnelTestServerName = "server_name"
+
+// newHTTPClient returns an isolated HTTP client that bypasses environment proxy
+// settings and closes idle connections when the test ends.
+func newHTTPClient(t *testing.T) *http.Client {
+	t.Helper()
+	c := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(c.CloseIdleConnections)
+	return c
+}
+
+// startRelayServer runs a relay server on a loopback port until ctx is
+// cancelled and waits for it to stop during cleanup.
+func startRelayServer(ctx context.Context, t *testing.T, cfg server.Config) (*server.Server, string, <-chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() failed: %v", err)
+	}
+	srv := server.NewServer(cfg)
+	srvCtx, cancel := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		srv.StartOnListener(srvCtx, ln)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-stopped
+	})
+	return srv, ln.Addr().String(), stopped
+}
+
+// startRelayClient runs a relay client until the test ends and waits for it to
+// exit during cleanup.
+func startRelayClient(t *testing.T, cfg client.ClientConfig) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		client.NewClient(cfg).Start(ctx)
+	})
+	t.Cleanup(func() {
+		cancel()
+		wg.Wait()
+	})
+}
+
+func waitForTunnel(t *testing.T, srv *server.Server, serverName string) {
+	t.Helper()
+	if err := wait.PollUntilContextTimeout(t.Context(), 10*time.Millisecond, 5*time.Second, true, func(context.Context) (bool, error) {
+		return srv.HasTunnel(serverName), nil
+	}); err != nil {
+		t.Fatalf("waiting for relay server tunnel %q: %v", serverName, err)
+	}
+}
+
+// startTunnelRelay starts a relay server and a non-polling relay client
+// connected over the WebSocket tunnel, returning the relay address and backend
+// listener.
+func startTunnelRelay(t *testing.T) (string, net.Listener) {
+	t.Helper()
+	relayServer, relayAddr, _ := startRelayServer(t.Context(), t, server.Config{EnableTunnel: true})
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() for backend failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = backendLn.Close() // best-effort teardown; backend server may already close it
+	})
+
+	cfg := client.DefaultClientConfig()
+	cfg.RelayScheme = "http"
+	cfg.RelayAddress = relayAddr
+	cfg.BackendScheme = "http"
+	cfg.BackendAddress = backendLn.Addr().String()
+	cfg.DisableAuthForRemote = true
+	cfg.ForceHttp2 = true
+	cfg.EnableTunnel = true
+	// Disable polling so requests can only succeed over the tunnel.
+	cfg.NumPendingRequests = 0
+	startRelayClient(t, cfg)
+
+	waitForTunnel(t, relayServer, tunnelTestServerName)
+	return relayAddr, backendLn
+}
+
+func startGRPCBackend(t *testing.T, lis net.Listener, impl rt.TestServiceServer) {
+	t.Helper()
+	grpcServer := grpc.NewServer()
+	rt.RegisterTestServiceServer(grpcServer, impl)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_ = grpcServer.Serve(lis) // exits when grpcServer.Stop runs
+	})
+	t.Cleanup(func() {
+		grpcServer.Stop()
+		wg.Wait()
+	})
+}
+
+func dialRelayGRPC(t *testing.T, relayAddr string) rt.TestServiceClient {
+	t.Helper()
+	conn, err := grpc.NewClient("passthrough:///"+relayAddr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithNoProxy())
+	if err != nil {
+		t.Fatalf("grpc.NewClient(%q) failed: %v", relayAddr, err)
+	}
+	t.Cleanup(func() {
+		_ = conn.Close() // best-effort teardown
+	})
+	return rt.NewTestServiceClient(conn)
+}
+
+func relayCallContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx := metadata.AppendToOutgoingContext(t.Context(), "x-server-name", tunnelTestServerName)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func TestGRPCCallsOverWebSocketTunnel(t *testing.T) {
+	relayAddr, lis := startTunnelRelay(t)
+	startGRPCBackend(t, lis, &testServer{})
+	grpcClient := dialRelayGRPC(t, relayAddr)
+
+	t.Run("unary", func(t *testing.T) {
+		resp, err := grpcClient.Unary(relayCallContext(t), &rt.StringMessage{Value: "hello"})
+		if err != nil {
+			t.Fatalf("Unary(%q) failed: %v", "hello", err)
+		}
+		if got, want := resp.GetValue(), "Echo: hello"; got != want {
+			t.Errorf("Unary(%q) = %q, want %q", "hello", got, want)
+		}
+	})
+
+	t.Run("server_streaming", func(t *testing.T) {
+		stream, err := grpcClient.ServerStream(relayCallContext(t), &rt.StringMessage{Value: "hello"})
+		if err != nil {
+			t.Fatalf("ServerStream(%q) failed: %v", "hello", err)
+		}
+		for i := range numServerStreamedMessages {
+			resp, err := stream.Recv()
+			if err != nil {
+				t.Fatalf("ServerStream(%q) Recv() message %d failed: %v", "hello", i, err)
+			}
+			if got, want := resp.GetValue(), fmt.Sprintf("Echo %d: hello", i); got != want {
+				t.Errorf("ServerStream(%q) message %d = %q, want %q", "hello", i, got, want)
+			}
+		}
+		if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+			t.Errorf("ServerStream(%q) final Recv() = %v, want %v", "hello", err, io.EOF)
+		}
+	})
+
+	t.Run("client_streaming", func(t *testing.T) {
+		stream, err := grpcClient.ClientStream(relayCallContext(t))
+		if err != nil {
+			t.Fatalf("ClientStream() failed: %v", err)
+		}
+		messages := []string{"hello", "world"}
+		for _, msg := range messages {
+			if err := stream.Send(&rt.StringMessage{Value: msg}); err != nil {
+				t.Fatalf("ClientStream() Send(%q) failed: %v", msg, err)
+			}
+		}
+		resp, err := stream.CloseAndRecv()
+		if err != nil {
+			t.Fatalf("ClientStream() CloseAndRecv() failed: %v", err)
+		}
+		if got, want := resp.GetValue(), fmt.Sprintf("Echo: %v", messages); got != want {
+			t.Errorf("ClientStream(%v) = %q, want %q", messages, got, want)
+		}
+	})
+
+	t.Run("bidi_streaming", func(t *testing.T) {
+		stream, err := grpcClient.BiDiStream(relayCallContext(t))
+		if err != nil {
+			t.Fatalf("BiDiStream() failed: %v", err)
+		}
+		for _, msg := range []string{"hello", "world", "interactive"} {
+			if err := stream.Send(&rt.StringMessage{Value: msg}); err != nil {
+				t.Fatalf("BiDiStream() Send(%q) failed: %v", msg, err)
+			}
+			resp, err := stream.Recv()
+			if err != nil {
+				t.Fatalf("BiDiStream() Recv() after Send(%q) failed: %v", msg, err)
+			}
+			if got, want := resp.GetValue(), "Echo: "+msg; got != want {
+				t.Errorf("BiDiStream(%q) = %q, want %q", msg, got, want)
+			}
+		}
+		if err := stream.CloseSend(); err != nil {
+			t.Errorf("BiDiStream() CloseSend() failed: %v", err)
+		}
+		if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+			t.Errorf("BiDiStream() Recv() after CloseSend = %v, want %v", err, io.EOF)
+		}
+	})
+}
+
+func TestGRPCErrorStatusOverWebSocketTunnel(t *testing.T) {
+	relayAddr, lis := startTunnelRelay(t)
+	// Returning an error without a response body produces a gRPC Trailers-Only response.
+	startGRPCBackend(t, lis, &testServer{
+		unaryErr: status.Error(grpccodes.PermissionDenied, "access denied"),
+	})
+	grpcClient := dialRelayGRPC(t, relayAddr)
+
+	_, err := grpcClient.Unary(relayCallContext(t), &rt.StringMessage{Value: "hello"})
+	st := status.Convert(err)
+	if got, want := st.Code(), grpccodes.PermissionDenied; got != want {
+		t.Errorf("Unary(%q) status code = %v (err=%v), want %v", "hello", got, err, want)
+	}
+	if got, want := st.Message(), "access denied"; got != want {
+		t.Errorf("Unary(%q) status message = %q, want %q", "hello", got, want)
+	}
+}
+
+// abortingServer ends a bidirectional stream with an error after the first
+// message.
+type abortingServer struct {
+	rt.UnimplementedTestServiceServer
+}
+
+func (*abortingServer) BiDiStream(stream rt.TestService_BiDiStreamServer) error {
+	req, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if err := stream.Send(&rt.StringMessage{Value: "Echo: " + req.GetValue()}); err != nil {
+		return err
+	}
+	return status.Error(grpccodes.Aborted, "aborted by the backend")
+}
+
+// TestBackendEndsStreamOverWebSocketTunnel verifies that the user client gets
+// the backend's error status when the backend ends a stream while the client
+// keeps its send side open.
+func TestBackendEndsStreamOverWebSocketTunnel(t *testing.T) {
+	tests := []struct {
+		name     string
+		backend  rt.TestServiceServer
+		messages int
+		want     grpccodes.Code
+	}{
+		{name: "without_a_message", backend: &rt.UnimplementedTestServiceServer{}, messages: 0, want: grpccodes.Unimplemented},
+		{name: "after_a_message", backend: &abortingServer{}, messages: 1, want: grpccodes.Aborted},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			relayAddr, lis := startTunnelRelay(t)
+			startGRPCBackend(t, lis, tc.backend)
+			grpcClient := dialRelayGRPC(t, relayAddr)
+
+			stream, err := grpcClient.BiDiStream(relayCallContext(t))
+			if err != nil {
+				t.Fatalf("BiDiStream() failed: %v", err)
+			}
+			for range tc.messages {
+				if err := stream.Send(&rt.StringMessage{Value: "hello"}); err != nil {
+					t.Fatalf("BiDiStream() Send(%q) failed: %v", "hello", err)
+				}
+				resp, err := stream.Recv()
+				if err != nil {
+					t.Fatalf("BiDiStream() Recv() failed: %v", err)
+				}
+				if got, want := resp.GetValue(), "Echo: hello"; got != want {
+					t.Errorf("BiDiStream() Recv() = %q, want %q", got, want)
+				}
+			}
+			// Leave the client's send side open (no CloseSend).
+			_, err = stream.Recv()
+			if got := status.Code(err); got != tc.want {
+				t.Errorf("BiDiStream() after %d messages: final Recv() status code = %v (err=%v), want %v", tc.messages, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestUserClientCancelOverWebSocketTunnel(t *testing.T) {
+	relayAddr, lis := startTunnelRelay(t)
+
+	backendDone := make(chan struct{})
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	backend := &http.Server{
+		Protocols: protocols,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/wait" {
+				http.NotFound(w, r)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
+			<-r.Context().Done()
+			close(backendDone)
+		}),
+	}
+	var backendWG sync.WaitGroup
+	backendWG.Go(func() {
+		_ = backend.Serve(lis) // exits when backend.Close runs
+	})
+	t.Cleanup(func() {
+		_ = backend.Close() // best-effort teardown
+		backendWG.Wait()
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	targetURL := fmt.Sprintf("http://%s/client/%s/wait", relayAddr, tunnelTestServerName)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		t.Fatalf("http.NewRequestWithContext(%q) failed: %v", targetURL, err)
+	}
+	resp, err := newHTTPClient(t).Do(req)
+	if err != nil {
+		t.Fatalf("GET %q failed: %v", targetURL, err)
+	}
+	defer resp.Body.Close() // read-only response body
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %q status = %d, want %d", targetURL, resp.StatusCode, http.StatusOK)
+	}
+
+	cancel()
+	select {
+	case <-backendDone:
+	case <-time.After(2 * time.Second):
+		t.Errorf("backend context still open 2s after cancelling GET %q", targetURL)
+	}
+}
+
+func TestFallbackToPollingWhenTunnelBlocked(t *testing.T) {
+	relayServer, relayAddr, _ := startRelayServer(t.Context(), t, server.Config{EnableTunnel: true})
+	_, portStr, err := net.SplitHostPort(relayAddr)
+	if err != nil {
+		t.Fatalf("net.SplitHostPort(%q) failed: %v", relayAddr, err)
+	}
+	relayPort, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("strconv.Atoi(%q) failed: %v", portStr, err)
+	}
+
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() for backend failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = backendLn.Close() // best-effort teardown; grpcServer.Stop may already close it
+	})
+	startGRPCBackend(t, backendLn, &testServer{})
+
+	// Simulate a gateway that rejects /server/ws while allowing HTTP polling.
+	relayTarget := &url.URL{Scheme: "http", Host: relayAddr}
+	gwTransport := &http.Transport{}
+	proxy := httputil.NewSingleHostReverseProxy(relayTarget)
+	proxy.Transport = gwTransport
+	tunnelRejected := make(chan struct{})
+	var tunnelRejectedOnce sync.Once
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == httprelay.TunnelPath {
+			http.Error(w, "WebSocket tunnel disabled", http.StatusNotFound)
+			tunnelRejectedOnce.Do(func() { close(tunnelRejected) })
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		gateway.CloseClientConnections()
+		gateway.Close()
+		gwTransport.CloseIdleConnections()
+	})
+
+	cfg := client.DefaultClientConfig()
+	cfg.RelayScheme = "http"
+	cfg.RelayAddress = strings.TrimPrefix(gateway.URL, "http://")
+	cfg.BackendScheme = "http"
+	cfg.BackendAddress = backendLn.Addr().String()
+	cfg.DisableAuthForRemote = true
+	cfg.ForceHttp2 = true
+	cfg.EnableTunnel = true
+	cfg.NumPendingRequests = 2
+	startRelayClient(t, cfg)
+
+	select {
+	case <-tunnelRejected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay client did not attempt WebSocket tunnel within 5s")
+	}
+	rt.WaitForClient(t, relayPort, tunnelTestServerName)
+
+	grpcClient := dialRelayGRPC(t, relayAddr)
+	resp, err := grpcClient.Unary(relayCallContext(t), &rt.StringMessage{Value: "fallback"})
+	if err != nil {
+		t.Fatalf("Unary(%q) over polling fallback failed: %v", "fallback", err)
+	}
+	if got, want := resp.GetValue(), "Echo: fallback"; got != want {
+		t.Errorf("Unary(%q) = %q, want %q", "fallback", got, want)
+	}
+	if relayServer.HasTunnel(tunnelTestServerName) {
+		t.Errorf("HasTunnel(%q) = true, want false when gateway rejects tunnel", tunnelTestServerName)
+	}
 }

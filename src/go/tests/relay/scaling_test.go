@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -232,6 +233,123 @@ func TestMoveRelayServerDuringUserRequest(t *testing.T) {
 			}
 		case <-time.After(time.Second):
 			t.Error("did not receive chunk 2")
+		}
+	})
+}
+
+// tunnelRecorder is a transport for a relay client that keeps the connections
+// of the WebSocket tunnels it opens so a test can cut them.
+type tunnelRecorder struct {
+	http.RoundTripper
+	mu      sync.Mutex
+	tunnels []io.Closer
+}
+
+func (r *tunnelRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := r.RoundTripper.RoundTrip(req)
+	if err == nil && resp.StatusCode == http.StatusSwitchingProtocols { // if NO error
+		r.mu.Lock()
+		r.tunnels = append(r.tunnels, resp.Body)
+		r.mu.Unlock()
+	}
+	return resp, err
+}
+
+func (r *tunnelRecorder) cut() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, tunnel := range r.tunnels {
+		_ = tunnel.Close() // best-effort cut; may already be closed
+	}
+}
+
+func (r *tunnelRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.tunnels)
+}
+
+// TestTunnelLoss tests what happens when the tunnel connection is cut: open
+// requests fail, the relay client reconnects immediately, and new requests use
+// the replacement tunnel.
+func TestTunnelLoss(t *testing.T) {
+	rt.TunnelSyncTest(t, func(t *testing.T) {
+		const serverName = "server_name"
+		tunnels := &tunnelRecorder{}
+		env := rt.SetupInMemoryRelay(t, client.DefaultClientConfig(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, err := io.WriteString(w, "response"); err != nil {
+				return
+			}
+			if r.URL.Path == "/stream" {
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					return
+				}
+				<-r.Context().Done()
+			}
+		}), rt.SetupRelayOptions{
+			EnableTunnel: true,
+			SetupHTTPClients: func(relayHTTPClient, backendHTTPClient *http.Client) {
+				tunnels.RoundTripper = relayHTTPClient.Transport
+				relayHTTPClient.Transport = tunnels
+			},
+		})
+		if !env.RelayServer.HasTunnel(serverName) {
+			t.Fatalf("HasTunnel(%q) = false, want true", serverName)
+		}
+
+		streamURL := env.RelayURL + "/client/" + serverName + "/stream"
+		streamReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, streamURL, nil)
+		if err != nil {
+			t.Fatalf("http.NewRequestWithContext(%q) failed: %v", streamURL, err)
+		}
+		stream, err := env.Client.Do(streamReq)
+		if err != nil {
+			t.Fatalf("GET %q failed: %v", streamURL, err)
+		}
+		defer stream.Body.Close() // read-only response body
+		if stream.StatusCode != http.StatusOK {
+			t.Fatalf("GET %q status = %d, want %d", streamURL, stream.StatusCode, http.StatusOK)
+		}
+		first := make([]byte, len("response"))
+		if _, err := io.ReadFull(stream.Body, first); err != nil {
+			t.Fatalf("io.ReadFull(GET %q) failed: %v", streamURL, err)
+		}
+		if string(first) != "response" {
+			t.Errorf("GET %q initial bytes = %q, want %q", streamURL, first, "response")
+		}
+
+		// Keep the tunnel open long enough that losing it triggers an
+		// immediate reconnect rather than backoff.
+		time.Sleep(10 * time.Second)
+
+		tunnels.cut()
+		if rest, err := io.ReadAll(stream.Body); err == nil { // if NO error
+			t.Errorf("io.ReadAll(GET %q) after tunnel cut = (%q, nil), want non-nil error", streamURL, rest)
+		}
+		synctest.Wait()
+		if got := tunnels.count(); got != 2 {
+			t.Errorf("tunnels.count() after cut = %d, want 2", got)
+		}
+		if !env.RelayServer.HasTunnel(serverName) {
+			t.Fatalf("HasTunnel(%q) = false after reconnect, want true", serverName)
+		}
+
+		targetURL := env.RelayURL + "/client/" + serverName + "/"
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, targetURL, nil)
+		if err != nil {
+			t.Fatalf("http.NewRequestWithContext(%q) failed: %v", targetURL, err)
+		}
+		resp, err := env.Client.Do(req)
+		if err != nil {
+			t.Fatalf("GET %q after reconnect failed: %v", targetURL, err)
+		}
+		defer resp.Body.Close() // read-only response body
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("io.ReadAll(GET %q) failed: %v", targetURL, err)
+		}
+		if resp.StatusCode != http.StatusOK || string(body) != "response" {
+			t.Errorf("GET %q after reconnect = (%d, %q), want (%d, %q)", targetURL, resp.StatusCode, body, http.StatusOK, "response")
 		}
 	})
 }
