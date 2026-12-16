@@ -38,7 +38,12 @@ import (
 	"github.com/googlecloudrobotics/ilog"
 )
 
-var tracer = otel.Tracer("github.com/googlecloudrobotics/core/src/go/cmd/token-vendor/app")
+var (
+	tracer = otel.Tracer("github.com/googlecloudrobotics/core/src/go/cmd/token-vendor/app")
+
+	// ErrInvalidKeyOptions indicates that service account options supplied for a key are invalid.
+	ErrInvalidKeyOptions = errors.New("invalid key options")
+)
 
 type TokenVendor struct {
 	repo          repository.PubKeyRepository
@@ -56,13 +61,28 @@ func NewTokenVendor(ctx context.Context, repo repository.PubKeyRepository, v *oa
 }
 
 func (tv *TokenVendor) PublishPublicKey(ctx context.Context, deviceID, publicKey string, opts repository.PublishOptions) error {
+	attrs := []attribute.KeyValue{
+		attribute.String("device.id", deviceID),
+		attribute.String("robot.name", opts.RobotName),
+	}
+	if opts.KeyOptions != nil {
+		attrs = append(attrs,
+			attribute.String("service_account", opts.KeyOptions.ServiceAccount),
+			attribute.String("service_account_delegate", opts.KeyOptions.ServiceAccountDelegate),
+		)
+	}
 	ctx, span := tracer.Start(ctx, "PublishPublicKey",
-		trace.WithAttributes(
-			attribute.String("device.id", deviceID),
-			attribute.String("robot.name", opts.RobotName),
-		),
+		trace.WithAttributes(attrs...),
 	)
 	defer span.End()
+	if opts.KeyOptions != nil {
+		if err := validateKeyOptions(*opts.KeyOptions); err != nil {
+			slog.Error("Publishing public Key", ilog.Err(err))
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return err
+		}
+	}
 	slog.Info("Publishing public Key", slog.String("DeviceID", deviceID), slog.String("RobotName", opts.RobotName))
 	if err := tv.repo.PublishKey(ctx, deviceID, publicKey, opts); err != nil {
 		span.RecordError(err)
@@ -117,12 +137,12 @@ func validateKeyOptions(opts repository.KeyOptions) error {
 	// Sanity check for the config values
 	if opts.ServiceAccount != "" {
 		if err := validateEmail(opts.ServiceAccount); err != nil {
-			return fmt.Errorf("field ServiceAccount does not contain a valid email address: %v", err)
+			return fmt.Errorf("%w: field ServiceAccount does not contain a valid email address: %v", ErrInvalidKeyOptions, err)
 		}
 	}
 	if opts.ServiceAccountDelegate != "" {
 		if err := validateEmail(opts.ServiceAccountDelegate); err != nil {
-			return fmt.Errorf("field ServiceAccountDelegate does not contain a valid email address: %v", err)
+			return fmt.Errorf("%w: field ServiceAccountDelegate does not contain a valid email address: %v", ErrInvalidKeyOptions, err)
 		}
 	}
 	return nil

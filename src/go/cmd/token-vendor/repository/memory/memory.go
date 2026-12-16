@@ -35,11 +35,14 @@ func NewMemoryRepository(ctx context.Context) (*MemoryRepository, error) {
 	}, nil
 }
 
-// PublishKey stores the public key. opts are ignored, as there are no Robot
-// CRs to own keys in memory.
+// PublishKey stores the public key and optionally updates key options.
+// RobotName is ignored, as there are no Robot CRs to own keys in memory.
 func (m *MemoryRepository) PublishKey(ctx context.Context, deviceID, publicKey string, opts repository.PublishOptions) error {
 	slog.Debug("PublishKey", slog.String("DeviceID", deviceID), slog.String("PublicKey", publicKey))
 	m.keys[deviceID] = publicKey
+	if opts.KeyOptions != nil {
+		m.opts[deviceID] = *opts.KeyOptions
+	}
 	return nil
 }
 

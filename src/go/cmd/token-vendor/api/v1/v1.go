@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/url"
 	"path"
@@ -41,7 +42,15 @@ const (
 	paramRobotName = "robot-name"
 	contentType    = "content-type"
 	pemFile        = "application/x-pem-file"
+	jsonType       = "application/json"
 )
+
+// PublishKeyRequest is the JSON request body accepted by public-key.publish
+// when Content-Type is application/json.
+type PublishKeyRequest struct {
+	PublicKey string                 `json:"public-key"`
+	Options   *repository.KeyOptions `json:"options,omitempty"`
+}
 
 // Options configures the behavior of the API V1 handlers.
 type Options struct {
@@ -135,7 +144,9 @@ func (h *HandlerContext) publicKeyConfigureHandler(w http.ResponseWriter, r *htt
 	}
 
 	if err := h.tv.ConfigurePublicKey(r.Context(), deviceID, opts); err != nil {
-		if errors.Is(err, repository.ErrNotFound) {
+		if errors.Is(err, app.ErrInvalidKeyOptions) {
+			api.ErrResponse(r.Context(), w, http.StatusBadRequest, "invalid key options", ilog.Err(err), slog.String("DeviceID", deviceID))
+		} else if errors.Is(err, repository.ErrNotFound) {
 			api.ErrResponse(r.Context(), w, http.StatusNotFound, "request to repository failed", ilog.Err(err), slog.String("DeviceID", deviceID))
 		} else {
 			api.ErrResponse(r.Context(), w, http.StatusInternalServerError, "request to repository failed", ilog.Err(err), slog.String("DeviceID", deviceID))
@@ -189,7 +200,19 @@ func (h *HandlerContext) publicKeyReadHandler(w http.ResponseWriter, r *http.Req
 // URL parameter (optional): robot-name, the name of the Robot CR that owns the
 // key, so that the key is deleted along with the Robot. Defaults to device-id
 // without the "robot-" prefix.
-// Request body: a single public key to publish
+// Request body:
+//   - By default (empty or non-JSON Content-Type, e.g. application/x-pem-file):
+//     a single PEM-encoded public key.
+//   - When Content-Type is application/json:
+//     json {
+//     public-key: str, PEM-encoded public key (required)
+//     options: optional KeyOptions object matching public-key.configure {
+//     service-account: str, defaults to robot-service@<gcp-project>.iam.gserviceaccount.com
+//     service-account-delegate: str, optional intermediate delegate
+//     }
+//     }
+//     When options is omitted or null, existing key options are preserved on update.
+//
 // Response code: 200 if publish succeeded
 func (h *HandlerContext) publicKeyPublishHandler(w http.ResponseWriter, r *http.Request) {
 	// validate request and parameters
@@ -216,19 +239,51 @@ func (h *HandlerContext) publicKeyPublishHandler(w http.ResponseWriter, r *http.
 		api.ErrResponse(r.Context(), w, http.StatusBadRequest, "invalid robot name", slog.String("DeviceID", deviceID), slog.String("RobotName", robotName))
 		return
 	}
+	isJSON := false
+	if ct := r.Header.Get(contentType); ct != "" {
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil {
+			api.ErrResponse(r.Context(), w, http.StatusBadRequest, "invalid content-type header", ilog.Err(err), slog.String("DeviceID", deviceID))
+			return
+		}
+		isJSON = mediaType == jsonType
+	}
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		api.ErrResponse(r.Context(), w, http.StatusInternalServerError, "failed to read request body", ilog.Err(err), slog.String("DeviceID", deviceID))
 		return
 	}
-	_, err = isValidPublicKey(body)
-	if err != nil {
+	var (
+		publicKey   string
+		publishOpts = repository.PublishOptions{RobotName: robotName}
+	)
+	if isJSON {
+		var req PublishKeyRequest
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			api.ErrResponse(r.Context(), w, http.StatusBadRequest, "invalid json body", ilog.Err(err), slog.String("DeviceID", deviceID))
+			return
+		}
+		if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			api.ErrResponse(r.Context(), w, http.StatusBadRequest, "invalid json body: unexpected trailing data", slog.String("DeviceID", deviceID))
+			return
+		}
+		publicKey = req.PublicKey
+		publishOpts.KeyOptions = req.Options
+	} else {
+		publicKey = string(body)
+	}
+	if _, err = isValidPublicKey([]byte(publicKey)); err != nil {
 		api.ErrResponse(r.Context(), w, http.StatusBadRequest, "public key format error", ilog.Err(err), slog.String("DeviceID", deviceID))
 		return
 	}
 	// publish the key
-	err = h.tv.PublishPublicKey(r.Context(), deviceID, string(body), repository.PublishOptions{RobotName: robotName})
-	if err != nil {
+	if err := h.tv.PublishPublicKey(r.Context(), deviceID, publicKey, publishOpts); err != nil {
+		if errors.Is(err, app.ErrInvalidKeyOptions) {
+			api.ErrResponse(r.Context(), w, http.StatusBadRequest, "invalid key options", ilog.Err(err), slog.String("DeviceID", deviceID))
+			return
+		}
 		api.ErrResponse(r.Context(), w, http.StatusInternalServerError, "publish key failed", ilog.Err(err), slog.String("DeviceID", deviceID))
 		return
 	}

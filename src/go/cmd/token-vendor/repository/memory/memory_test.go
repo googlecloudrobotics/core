@@ -86,3 +86,54 @@ func TestConfigure(t *testing.T) {
 		t.Fatalf("LookupKey: got %q, expected %q", k.SAName, "svc@example.com")
 	}
 }
+
+func TestPublishWithKeyOptions(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryRepository(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.PublishKey(ctx, "a", "akey", repository.PublishOptions{
+		KeyOptions: &repository.KeyOptions{
+			ServiceAccount:         "svc@example.com",
+			ServiceAccountDelegate: "del@example.com",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	k, err := m.LookupKey(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.PublicKey != "akey" || k.SAName != "svc@example.com" || k.SADelegateName != "del@example.com" {
+		t.Fatalf("LookupKey() = %+v, want PublicKey=akey SAName=svc@example.com SADelegateName=del@example.com", k)
+	}
+
+	// Updating only the key with nil KeyOptions preserves existing SA settings.
+	if err := m.PublishKey(ctx, "a", "akey2", repository.PublishOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	k, err = m.LookupKey(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.PublicKey != "akey2" || k.SAName != "svc@example.com" || k.SADelegateName != "del@example.com" {
+		t.Fatalf("after nil-opts update: LookupKey() = %+v, want SA settings preserved", k)
+	}
+
+	// Supplying KeyOptions replaces the key's options (mirroring ConfigureKey).
+	if err := m.PublishKey(ctx, "a", "akey3", repository.PublishOptions{
+		KeyOptions: &repository.KeyOptions{
+			ServiceAccount: "svc@example.com",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	k, err = m.LookupKey(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.PublicKey != "akey3" || k.SAName != "svc@example.com" || k.SADelegateName != "" {
+		t.Fatalf("after delegate clear: LookupKey() = %+v, want SAName=svc@example.com SADelegateName=\"\"", k)
+	}
+}

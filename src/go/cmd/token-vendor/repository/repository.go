@@ -47,6 +47,10 @@ type PublishOptions struct {
 	// is deleted together with the Robot. If empty, the Robot's name is
 	// derived from the device identifier (robot-<robot-name>).
 	RobotName string
+	// KeyOptions optionally configures the key's service account settings,
+	// mirroring ConfigureKey. When nil, existing key options are preserved when
+	// updating an existing key.
+	KeyOptions *KeyOptions
 }
 
 // PubKeyRepository defines the api for the pub key stores
