@@ -22,6 +22,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -102,12 +104,39 @@ type RelayEnv struct {
 
 // InMemoryRelayEnv holds an in-memory relay test environment backed by httptest.NewTestServer.
 type InMemoryRelayEnv struct {
-	Client   *http.Client
-	RelayURL string
+	Client      *http.Client
+	RelayURL    string
+	RelayServer *server.Server
 }
 
 type SetupRelayOptions struct {
 	SetupHTTPClients func(relayHTTPClient, backendHTTPClient *http.Client)
+	// EnableTunnel connects relay client and relay server over the WebSocket
+	// tunnel as well. Tests that use it have to run in TunnelSyncTest.
+	EnableTunnel bool
+}
+
+// TunnelSyncTest runs f inside a synctest bubble and clears yamux's global
+// timerPool before and after.
+//
+// hashicorp/yamux keeps a package-level sync.Pool of time.Timer values. A timer
+// created inside one synctest bubble belongs to that bubble; reusing it in
+// another bubble or outside a bubble panics, and reusing a non-bubble timer
+// inside a bubble uses the real clock instead of the fake clock. Two runtime.GC
+// calls are needed to clear a sync.Pool because the first moves entries to the
+// pool's victim cache and the second drops them.
+//
+// Callers must not use t.Parallel(), because the shared timerPool cannot be
+// isolated between concurrent tests.
+func TunnelSyncTest(t *testing.T, f func(t *testing.T)) {
+	t.Helper()
+	clearPool := func() {
+		runtime.GC()
+		runtime.GC()
+	}
+	clearPool()
+	defer clearPool()
+	synctest.Test(t, f)
 }
 
 // SetupInMemoryRelay creates an in-memory relay environment using httptest.NewTestServer,
@@ -116,7 +145,8 @@ func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler
 	t.Helper()
 
 	relayServer := server.NewServer(server.Config{
-		BlockSize: 10 * 1024,
+		BlockSize:    10 * 1024,
+		EnableTunnel: opts.EnableTunnel,
 	})
 	relayTS := httptest.NewTestServer(t, relayServer.Handler())
 	backendTS := httptest.NewTestServer(t, backendHandler)
@@ -129,6 +159,14 @@ func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler
 	}
 	if opts.SetupHTTPClients != nil {
 		opts.SetupHTTPClients(relayHTTPClient, &backendHTTPClient)
+	}
+
+	config.EnableTunnel = opts.EnableTunnel
+	if opts.EnableTunnel {
+		config.RelayScheme = "http"
+		config.RelayAddress = strings.TrimPrefix(relayTS.URL, "http://")
+		config.BackendScheme = "http"
+		config.BackendAddress = strings.TrimPrefix(backendTS.URL, "http://")
 	}
 
 	relayClient := client.NewClient(config)
@@ -153,8 +191,9 @@ func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler
 	synctest.Wait()
 
 	return &InMemoryRelayEnv{
-		Client:   relayHTTPClient,
-		RelayURL: relayTS.URL,
+		Client:      relayHTTPClient,
+		RelayURL:    relayTS.URL,
+		RelayServer: relayServer,
 	}
 }
 

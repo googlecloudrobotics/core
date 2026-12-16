@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -176,6 +177,106 @@ func TestHttpChunkedRequestBody(t *testing.T) {
 		}
 		if !bytes.Equal(observedResponse, expectedResponseBody) {
 			t.Errorf("received wrong response.\n\tExpected: %s\n\tObserved: %s", expectedResponseBody, observedResponse)
+		}
+	})
+}
+
+// setupTunnelRelay is setupRelay for a relay client that does not poll, so
+// that requests can only use the WebSocket tunnel. Tests that use it have to
+// run in rt.TunnelSyncTest.
+func setupTunnelRelay(t *testing.T, handler http.Handler) *rt.InMemoryRelayEnv {
+	t.Helper()
+
+	config := client.DefaultClientConfig()
+	config.NumPendingRequests = 0
+
+	return rt.SetupInMemoryRelay(t, config, handler, rt.SetupRelayOptions{EnableTunnel: true})
+}
+
+func TestHTTPRequestBodyOverWebSocketTunnel(t *testing.T) {
+	rt.TunnelSyncTest(t, func(t *testing.T) {
+		env := setupTunnelRelay(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			// The backend still works on the request after reading the body.
+			time.Sleep(time.Second)
+			_, _ = fmt.Fprintf(w, "received: %s", body)
+		}))
+
+		targetURL := env.RelayURL + "/client/server_name/upload"
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, targetURL, strings.NewReader("request body"))
+		if err != nil {
+			t.Fatalf("http.NewRequestWithContext(%q) failed: %v", targetURL, err)
+		}
+		req.Header.Set("Content-Type", "text/plain")
+		res, err := env.Client.Do(req)
+		if err != nil {
+			t.Fatalf("POST %q failed: %v", targetURL, err)
+		}
+		defer res.Body.Close() // read-only response body
+		got, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatalf("io.ReadAll(POST %q) failed: %v", targetURL, err)
+		}
+		if want := "received: request body"; res.StatusCode != http.StatusOK || string(got) != want {
+			t.Errorf("POST %q = (%d, %q), want (%d, %q)", targetURL, res.StatusCode, got, http.StatusOK, want)
+		}
+	})
+}
+
+// TestHTTPUpgradeOverWebSocketTunnel tests a request that the backend answers
+// with 101 Switching Protocols, like kubectl exec or a WebSocket.
+func TestHTTPUpgradeOverWebSocketTunnel(t *testing.T) {
+	rt.TunnelSyncTest(t, func(t *testing.T) {
+		env := setupTunnelRelay(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, rw, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			defer func() { _ = conn.Close() }() // best-effort teardown
+			if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"); err != nil {
+				return
+			}
+			if err := rw.Flush(); err != nil {
+				return
+			}
+			_, _ = io.Copy(conn, rw)
+		}))
+
+		targetURL := env.RelayURL + "/client/server_name/echo"
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, targetURL, nil)
+		if err != nil {
+			t.Fatalf("http.NewRequestWithContext(%q) failed: %v", targetURL, err)
+		}
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "echo")
+		res, err := env.Client.Do(req)
+		if err != nil {
+			t.Fatalf("GET %q failed: %v", targetURL, err)
+		}
+		defer res.Body.Close() // upgraded stream closed on exit
+		if res.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("GET %q status = %d, want %d", targetURL, res.StatusCode, http.StatusSwitchingProtocols)
+		}
+		conn, ok := res.Body.(io.ReadWriter)
+		if !ok {
+			t.Fatalf("GET %q response body type = %T, want io.ReadWriter", targetURL, res.Body)
+		}
+		for _, want := range []string{"hello", "world"} {
+			if _, err := io.WriteString(conn, want); err != nil {
+				t.Fatalf("io.WriteString(conn, %q) failed: %v", want, err)
+			}
+			got := make([]byte, len(want))
+			if _, err := io.ReadFull(conn, got); err != nil {
+				t.Fatalf("io.ReadFull(conn) after writing %q failed: %v", want, err)
+			}
+			if string(got) != want {
+				t.Errorf("io.ReadFull(conn) after writing %q = %q, want %q", want, got, want)
+			}
 		}
 	})
 }
