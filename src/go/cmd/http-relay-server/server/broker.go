@@ -46,10 +46,10 @@ var (
 		},
 		[]string{"method", "backend"},
 	)
-	brokerRequestsMissingServerParam = prometheus.NewCounterVec(
+	brokerRequestsMissingServerHeader = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
-			Name: "broker_requests_missing_server_param",
-			Help: "Number of relay client requests missing the server query parameter",
+			Name: "broker_requests_missing_server_header",
+			Help: "Number of relay client requests missing the X-Server-Name header",
 		},
 		[]string{"method", "backend"},
 	)
@@ -91,7 +91,7 @@ var (
 
 func init() {
 	prometheus.MustRegister(brokerRequests)
-	prometheus.MustRegister(brokerRequestsMissingServerParam)
+	prometheus.MustRegister(brokerRequestsMissingServerHeader)
 	prometheus.MustRegister(brokerResponses)
 	prometheus.MustRegister(brokerResponseDurations)
 	prometheus.MustRegister(brokerBackendResponseDurations)
@@ -418,8 +418,9 @@ func (r *broker) ReapInactiveBackends(threshold time.Time) {
 		brokerRequests.DeleteLabelValues("server_request", server)
 		brokerRequests.DeleteLabelValues("server_response", server)
 
-		brokerRequestsMissingServerParam.DeleteLabelValues("server_requeststream", server)
-		brokerRequestsMissingServerParam.DeleteLabelValues("server_response", server)
+		brokerRequestsMissingServerHeader.DeleteLabelValues("server_request", server)
+		brokerRequestsMissingServerHeader.DeleteLabelValues("server_requeststream", server)
+		brokerRequestsMissingServerHeader.DeleteLabelValues("server_response", server)
 
 		brokerResponses.DeleteLabelValues("client", "missing_message", server)
 		brokerResponses.DeleteLabelValues("client", "missing_header", server)

@@ -1177,3 +1177,70 @@ func TestServerNameSpanAttribute(t *testing.T) {
 		})
 	}
 }
+
+func TestMissingServerHeaderMetric(t *testing.T) {
+	s := NewServer(Config{})
+	handler := s.Handler()
+
+	missingBackend := "missing-hdr-backend"
+	presentBackend := "present-hdr-backend"
+	t.Cleanup(func() {
+		for _, method := range []string{"server_request", "server_requeststream", "server_response"} {
+			brokerRequestsMissingServerHeader.DeleteLabelValues(method, missingBackend)
+			brokerRequestsMissingServerHeader.DeleteLabelValues(method, presentBackend)
+		}
+	})
+
+	cancelledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	// /server/request without X-Server-Name (falling back to server query param)
+	req := httptest.NewRequest(http.MethodGet, "/server/request?server="+missingBackend, nil).WithContext(cancelledCtx)
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	// /server/request with X-Server-Name
+	req = httptest.NewRequest(http.MethodGet, "/server/request", nil).WithContext(cancelledCtx)
+	req.Header.Set("X-Server-Name", presentBackend)
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	// /server/requeststream without X-Server-Name (even with server query param present)
+	req = httptest.NewRequest(http.MethodGet, "/server/requeststream?id="+missingBackend+":1&server="+missingBackend, nil)
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	// /server/requeststream with X-Server-Name
+	req = httptest.NewRequest(http.MethodGet, "/server/requeststream?id="+presentBackend+":1", nil)
+	req.Header.Set("X-Server-Name", presentBackend)
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	// /server/response without X-Server-Name (even with server query param present)
+	missingBody, err := proto.Marshal(&pb.HttpResponse{Id: proto.String(missingBackend + ":1")})
+	if err != nil {
+		t.Fatalf("proto.Marshal() failed: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/server/response?server="+missingBackend, bytes.NewReader(missingBody))
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	// /server/response with X-Server-Name
+	presentBody, err := proto.Marshal(&pb.HttpResponse{Id: proto.String(presentBackend + ":1")})
+	if err != nil {
+		t.Fatalf("proto.Marshal() failed: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/server/response", bytes.NewReader(presentBody))
+	req.Header.Set("X-Server-Name", presentBackend)
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	metricsRec := httptest.NewRecorder()
+	handler.ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	metricsBody := metricsRec.Body.String()
+
+	for _, method := range []string{"server_request", "server_requeststream", "server_response"} {
+		want := fmt.Sprintf(`broker_requests_missing_server_header{backend=%q,method=%q} 1`, missingBackend, method)
+		if !strings.Contains(metricsBody, want) {
+			t.Errorf("expected metrics to contain %q", want)
+		}
+		unwanted := fmt.Sprintf(`broker_requests_missing_server_header{backend=%q,method=%q}`, presentBackend, method)
+		if strings.Contains(metricsBody, unwanted) {
+			t.Errorf("did not expect metrics to contain %q", unwanted)
+		}
+	}
+}

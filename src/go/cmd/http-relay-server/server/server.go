@@ -30,12 +30,12 @@ import (
 	"strings"
 	"time"
 
-	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
-	"github.com/googlecloudrobotics/ilog"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
+	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
+	"github.com/googlecloudrobotics/ilog"
+
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -43,6 +43,8 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
+
+	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
 )
 
 var (
@@ -518,6 +520,9 @@ func (s *Server) serverRequest(w http.ResponseWriter, r *http.Request) {
 	if server == "" {
 		// Fall back to the server query parameter for backwards compatibility with older clients.
 		server = r.URL.Query().Get("server")
+		if server != "" {
+			brokerRequestsMissingServerHeader.WithLabelValues("server_request", server).Inc()
+		}
 	}
 	if server == "" {
 		http.Error(w, "Missing X-Server-Name header or server query parameter", http.StatusBadRequest)
@@ -552,9 +557,9 @@ func (s *Server) serverRequestStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Missing id query parameter", http.StatusBadRequest)
 		return
 	}
-	if r.URL.Query().Get("server") == "" {
+	if r.Header.Get("X-Server-Name") == "" {
 		backendName := strings.SplitN(id, ":", 2)[0]
-		brokerRequestsMissingServerParam.WithLabelValues("server_requeststream", backendName).Inc()
+		brokerRequestsMissingServerHeader.WithLabelValues("server_requeststream", backendName).Inc()
 	}
 	data, ok := s.b.GetRequestStream(id)
 	if !ok {
@@ -585,9 +590,9 @@ func (s *Server) serverResponse(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if r.URL.Query().Get("server") == "" {
+	if r.Header.Get("X-Server-Name") == "" {
 		backendName := strings.SplitN(br.GetId(), ":", 2)[0]
-		brokerRequestsMissingServerParam.WithLabelValues("server_response", backendName).Inc()
+		brokerRequestsMissingServerHeader.WithLabelValues("server_response", backendName).Inc()
 	}
 
 	// Send the response to the actual user-client using our broker.
