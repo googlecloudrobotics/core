@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1232,5 +1233,362 @@ func TestFallbackToPollingWhenTunnelBlocked(t *testing.T) {
 	}
 	if relayServer.HasTunnel(tunnelTestServerName) {
 		t.Errorf("HasTunnel(%q) = true, want false when gateway rejects tunnel", tunnelTestServerName)
+	}
+}
+
+type httpResult struct {
+	status int
+	body   string
+	err    error
+}
+
+func doGET(ctx context.Context, hc *http.Client, rawURL string) httpResult {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return httpResult{err: err}
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return httpResult{err: err}
+	}
+	defer resp.Body.Close() // read-only response body
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return httpResult{err: err}
+	}
+	return httpResult{status: resp.StatusCode, body: string(body)}
+}
+
+func newLoopbackProxy(t *testing.T, targetAddr string) *httputil.ReverseProxy {
+	t.Helper()
+	tr := &http.Transport{}
+	t.Cleanup(tr.CloseIdleConnections)
+	p := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: targetAddr})
+	p.Transport = tr
+	return p
+}
+
+func TestSeamlessRolloutOverWebSocketTunnel(t *testing.T) {
+	backendSlowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var unexpectedHits atomic.Int64
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow":
+			close(backendSlowStarted)
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = io.WriteString(w, "slow-ok")
+		case "/echo":
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write(body)
+		default:
+			unexpectedHits.Add(1)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(func() {
+		backend.CloseClientConnections()
+		backend.Close()
+	})
+
+	oldCtx, stopOld := context.WithCancel(t.Context())
+	defer stopOld()
+	oldSrv, oldAddr, oldDone := startRelayServer(oldCtx, t, server.Config{
+		EnableTunnel:            true,
+		ShutdownDelay:           2 * time.Second,
+		TunnelWaitTimeout:       5 * time.Second,
+		TunnelStartupWaitWindow: 30 * time.Second,
+	})
+
+	var activeHandler atomic.Pointer[http.Handler]
+	var oldHandler http.Handler = newLoopbackProxy(t, oldAddr)
+	activeHandler.Store(&oldHandler)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		(*activeHandler.Load()).ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		gw.CloseClientConnections()
+		gw.Close()
+	})
+
+	cfg := client.DefaultClientConfig()
+	cfg.RelayScheme = "http"
+	cfg.RelayAddress = strings.TrimPrefix(gw.URL, "http://")
+	cfg.BackendScheme = "http"
+	cfg.BackendAddress = strings.TrimPrefix(backend.URL, "http://")
+	cfg.DisableAuthForRemote = true
+	cfg.EnableTunnel = true
+	cfg.NumPendingRequests = 0
+	startRelayClient(t, cfg)
+	waitForTunnel(t, oldSrv, tunnelTestServerName)
+
+	// Start a slow request pinned to the old server before rollout begins.
+	hc := newHTTPClient(t)
+	hc.Timeout = 8 * time.Second
+	slowURL := fmt.Sprintf("%s/client/%s/slow", gw.URL, tunnelTestServerName)
+	slowCtx, cancelSlow := context.WithCancel(t.Context())
+	slowResult := make(chan httpResult, 1)
+	var slowWG sync.WaitGroup
+	slowWG.Go(func() {
+		slowResult <- doGET(slowCtx, hc, slowURL)
+	})
+	t.Cleanup(func() {
+		cancelSlow()
+		slowWG.Wait()
+	})
+	select {
+	case <-backendSlowStarted:
+	case got := <-slowResult:
+		t.Fatalf("GET %q ended with %+v before reaching backend", slowURL, got)
+	}
+
+	// Send continuous foreground traffic (small + medium payloads) during rollout.
+	trafficCtx, stopTraffic := context.WithCancel(t.Context())
+	var trafficWG sync.WaitGroup
+	t.Cleanup(func() {
+		stopTraffic()
+		trafficWG.Wait()
+	})
+	var okCount, errCount atomic.Int64
+	echoURL := fmt.Sprintf("%s/client/%s/echo", gw.URL, tunnelTestServerName)
+	mediumPayload := strings.Repeat("m", 128*1024)
+	for i := range 4 {
+		trafficWG.Go(func() {
+			payload := "small"
+			if i%2 == 1 {
+				payload = mediumPayload
+			}
+			for trafficCtx.Err() == nil {
+				req, err := http.NewRequestWithContext(trafficCtx, http.MethodPost, echoURL, strings.NewReader(payload))
+				if err != nil {
+					if trafficCtx.Err() != nil {
+						return
+					}
+					errCount.Add(1)
+					t.Errorf("http.NewRequestWithContext(%q) failed: %v", echoURL, err)
+					return
+				}
+				req.Header.Set("Content-Type", "application/octet-stream")
+				resp, err := hc.Do(req)
+				if err != nil {
+					if trafficCtx.Err() != nil {
+						return
+					}
+					errCount.Add(1)
+					t.Errorf("POST %q during rollout failed: %v", echoURL, err)
+					continue
+				}
+				got, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil && trafficCtx.Err() != nil {
+					return
+				}
+				if err != nil || resp.StatusCode != http.StatusOK || string(got) != payload {
+					errCount.Add(1)
+					t.Errorf("POST %q during rollout = (status=%d, len=%d, err=%v), want (status=%d, len=%d, err=nil)",
+						echoURL, resp.StatusCode, len(got), err, http.StatusOK, len(payload))
+					continue
+				}
+				okCount.Add(1)
+				select {
+				case <-trafficCtx.Done():
+					return
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+		})
+	}
+
+	// Bring up the new server and switch gateway traffic before stopping the old
+	// server (new pod gets traffic while the client still connects only to old).
+	newSrv, newAddr, _ := startRelayServer(t.Context(), t, server.Config{
+		EnableTunnel:            true,
+		TunnelWaitTimeout:       5 * time.Second,
+		TunnelStartupWaitWindow: 30 * time.Second,
+	})
+	newProxy := newLoopbackProxy(t, newAddr)
+	newServerHit := make(chan struct{})
+	var newHitOnce sync.Once
+	newServerOK := make(chan struct{})
+	var newOKOnce sync.Once
+	newProxy.ModifyResponse = func(resp *http.Response) error {
+		if resp.StatusCode == http.StatusOK {
+			newOKOnce.Do(func() { close(newServerOK) })
+		}
+		return nil
+	}
+	var newHandler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != httprelay.TunnelPath {
+			newHitOnce.Do(func() { close(newServerHit) })
+		}
+		newProxy.ServeHTTP(w, r)
+	})
+	activeHandler.Store(&newHandler)
+	select {
+	case <-newServerHit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background traffic did not reach new server before draining old server")
+	}
+	stopOld()
+	waitForTunnel(t, newSrv, tunnelTestServerName)
+
+	// Wait until foreground traffic has completed through the new server, then
+	// finish the slow request still open on old.
+	select {
+	case <-newServerOK:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no foreground request completed through new server after tunnel connected")
+	}
+	close(releaseSlow)
+	if got := <-slowResult; got.err != nil || got.status != http.StatusOK || got.body != "slow-ok" {
+		t.Errorf("GET %q across rollout = %+v, want status %d body %q", slowURL, got, http.StatusOK, "slow-ok")
+	}
+	select {
+	case <-oldDone:
+	case <-time.After(5 * time.Second):
+		t.Error("old relay server did not stop within 5s after shutdown")
+	}
+
+	stopTraffic()
+	trafficWG.Wait()
+	if got := unexpectedHits.Load(); got != 0 {
+		t.Errorf("unexpected backend requests = %d, want 0", got)
+	}
+	if got := okCount.Load(); got == 0 {
+		t.Error("successful foreground requests during rollout = 0, want > 0")
+	}
+	if got := errCount.Load(); got != 0 {
+		t.Errorf("failed foreground requests during rollout = %d (of %d), want 0", got, okCount.Load()+got)
+	}
+}
+
+func TestPeriodicTunnelRotationOverWebSocket(t *testing.T) {
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			close(slowStarted)
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = io.WriteString(w, "slow-ok")
+			return
+		}
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(func() {
+		backend.CloseClientConnections()
+		backend.Close()
+	})
+
+	// Set TunnelMaxAge well past the test deadline and disable TunnelWaitTimeout
+	// so neither hard close nor reconnect waiting can mask a broken soft rotation.
+	srv, srvAddr, _ := startRelayServer(t.Context(), t, server.Config{
+		EnableTunnel:       true,
+		TunnelReconnectAge: 500 * time.Millisecond,
+		TunnelMaxAge:       15 * time.Second,
+		TunnelWaitTimeout:  0,
+	})
+
+	proxy := newLoopbackProxy(t, srvAddr)
+	var wsUpgrades atomic.Int64
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		if resp.StatusCode == http.StatusSwitchingProtocols {
+			wsUpgrades.Add(1)
+		}
+		return nil
+	}
+	var firstWS atomic.Bool
+	firstTunnelClosed := make(chan struct{})
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == httprelay.TunnelPath && firstWS.CompareAndSwap(false, true) {
+			defer close(firstTunnelClosed)
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		gw.CloseClientConnections()
+		gw.Close()
+	})
+
+	cfg := client.DefaultClientConfig()
+	cfg.RelayScheme = "http"
+	cfg.RelayAddress = strings.TrimPrefix(gw.URL, "http://")
+	cfg.BackendScheme = "http"
+	cfg.BackendAddress = strings.TrimPrefix(backend.URL, "http://")
+	cfg.DisableAuthForRemote = true
+	cfg.EnableTunnel = true
+	cfg.NumPendingRequests = 0
+	startRelayClient(t, cfg)
+	waitForTunnel(t, srv, tunnelTestServerName)
+
+	// Hold an in-flight request across the soft rotation to verify make-before-break
+	// draining keeps open streams alive while new requests move to the replacement.
+	hc := newHTTPClient(t)
+	slowURL := fmt.Sprintf("%s/client/%s/slow", gw.URL, tunnelTestServerName)
+	slowCtx, cancelSlow := context.WithCancel(t.Context())
+	slowResult := make(chan httpResult, 1)
+	var slowWG sync.WaitGroup
+	slowWG.Go(func() {
+		slowResult <- doGET(slowCtx, hc, slowURL)
+	})
+	t.Cleanup(func() {
+		cancelSlow()
+		slowWG.Wait()
+	})
+	select {
+	case <-slowStarted:
+	case got := <-slowResult:
+		t.Fatalf("GET %q ended with %+v before reaching backend", slowURL, got)
+	}
+
+	// Drive requests across a soft rotation (~450-500ms with jitter).
+	pingURL := fmt.Sprintf("%s/client/%s/ping", gw.URL, tunnelTestServerName)
+	deadline := time.Now().Add(5 * time.Second)
+	var preRotateOK, postRotateOK int
+	for time.Now().Before(deadline) && postRotateOK < 5 {
+		if got := doGET(t.Context(), hc, pingURL); got.err != nil || got.status != http.StatusOK || got.body != "ok" {
+			t.Fatalf("GET %q during rotation = %+v, want status %d body %q", pingURL, got, http.StatusOK, "ok")
+		}
+		if wsUpgrades.Load() >= 2 {
+			postRotateOK++
+		} else {
+			preRotateOK++
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := wsUpgrades.Load(); got < 2 {
+		t.Errorf("accepted WebSocket upgrades = %d, want >= 2 (periodic rotation)", got)
+	}
+	if preRotateOK == 0 {
+		t.Error("successful requests before rotation = 0, want > 0")
+	}
+	if postRotateOK < 5 {
+		t.Errorf("successful requests after rotation = %d, want >= 5", postRotateOK)
+	}
+	select {
+	case <-firstTunnelClosed:
+		t.Error("first tunnel closed while slow request was still in flight")
+	default:
+	}
+
+	close(releaseSlow)
+	if got := <-slowResult; got.err != nil || got.status != http.StatusOK || got.body != "slow-ok" {
+		t.Errorf("GET %q across rotation = %+v, want status %d body %q", slowURL, got, http.StatusOK, "slow-ok")
+	}
+	select {
+	case <-firstTunnelClosed:
+	case <-time.After(2 * time.Second):
+		t.Error("first tunnel did not close within 2s after in-flight request finished")
 	}
 }

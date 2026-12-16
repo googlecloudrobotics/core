@@ -21,9 +21,26 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
-// TunnelPath is the path on the relay server where the relay client opens the
-// tunnel.
-const TunnelPath = "/server/ws"
+const (
+	// TunnelPath is the path on the relay server where the relay client opens
+	// the tunnel.
+	TunnelPath = "/server/ws"
+
+	// ControlHeader marks an in-band HTTP control request sent from
+	// http-relay-server to http-relay-client over a yamux stream. The relay
+	// server strips it from proxied user requests so callers cannot spoof
+	// control commands.
+	ControlHeader = "X-Relay-Control"
+
+	// ControlReconnectPath is the HTTP path for a reconnect control request
+	// asking the relay client to open a parallel replacement tunnel.
+	ControlReconnectPath = "/reconnect"
+)
+
+// ReconnectRequest is the JSON body of a POST to ControlReconnectPath.
+type ReconnectRequest struct {
+	Reason string `json:"reason,omitempty"`
+}
 
 // yamuxMaxStreamWindowSize raises the max per-stream flow control window from
 // yamux's 256 KiB default to sustain high throughput over WAN RTTs.

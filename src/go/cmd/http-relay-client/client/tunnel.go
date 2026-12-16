@@ -17,6 +17,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -53,6 +54,15 @@ const (
 	// tunnelResetBackoffAfter is the minimum time a tunnel must stay open
 	// before a disconnect resets the reconnect backoff and retries immediately.
 	tunnelResetBackoffAfter = 10 * time.Second
+
+	// After a graceful reconnect request or the loss of a stable tunnel, the
+	// client dials again immediately and uses a shorter retry interval briefly
+	// in case the load balancer is still routing to a draining relay-server pod.
+	tunnelFastReconnectDelay  = 200 * time.Millisecond
+	tunnelFastReconnectWindow = 3 * time.Second
+
+	// maxControlBodyBytes caps the JSON body size of an in-band control request.
+	maxControlBodyBytes = 64 << 10
 )
 
 // errTunnelNotFound reports that the relay server answered 404 to the tunnel
@@ -157,19 +167,26 @@ func newTunnelClient(cfg ClientConfig, remote *http.Client, localTransport http.
 
 // run keeps the tunnel open until ctx is done.
 func (c *tunnelClient) run(ctx context.Context) {
+	// Tunnels draining after a server-requested reconnect.
+	var replaced sync.WaitGroup
+	defer replaced.Wait()
 	reconnectBackoff := backoff.NewExponentialBackOff(
 		backoff.WithInitialInterval(tunnelMinReconnectDelay),
 		backoff.WithMaxInterval(tunnelMaxReconnectDelay),
 		backoff.WithMaxElapsedTime(0),
 	)
-	var warned bool
+	var warned, hadShortReconnect bool
+	var fastUntil time.Time
 	for ctx.Err() == nil {
 		sess, err := c.connect(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			delay := reconnectBackoff.NextBackOff()
+			delay := tunnelFastReconnectDelay
+			if !time.Now().Before(fastUntil) {
+				delay = reconnectBackoff.NextBackOff()
+			}
 
 			// A 404 means tunneling is disabled via flag or the relay server predates tunnel
 			// support, so log it at debug without suppressing a later warning.
@@ -196,23 +213,44 @@ func (c *tunnelClient) run(ctx context.Context) {
 
 		slog.InfoContext(ctx, "Connected to relay server over WebSocket", slog.String("ServerName", c.config.ServerName))
 		warned = false
+		fastUntil = time.Time{}
 		connectedAt := time.Now()
-		err = c.serve(ctx, sess)
+		err = c.serve(ctx, sess, &replaced)
 		if ctx.Err() != nil {
 			return
 		}
 
-		if time.Since(connectedAt) >= tunnelResetBackoffAfter {
+		lived := time.Since(connectedAt)
+		if lived >= tunnelResetBackoffAfter {
 			reconnectBackoff.Reset()
-			slog.WarnContext(ctx, "WebSocket tunnel closed, reconnecting immediately",
-				slog.String("ServerName", c.config.ServerName), ilog.Err(err))
+			hadShortReconnect = false
+		}
+		immediate := lived >= tunnelResetBackoffAfter
+		if err == nil { // if NO error: server requested a reconnect
+			if !hadShortReconnect {
+				immediate = true
+			}
+			if lived < tunnelResetBackoffAfter {
+				hadShortReconnect = true
+			}
+		}
+		if immediate {
+			fastUntil = time.Now().Add(tunnelFastReconnectWindow)
+			if err != nil {
+				slog.WarnContext(ctx, "WebSocket tunnel closed, reconnecting immediately",
+					slog.String("ServerName", c.config.ServerName), ilog.Err(err))
+			}
 			continue
 		}
 
 		delay := reconnectBackoff.NextBackOff()
-		slog.WarnContext(ctx, "WebSocket tunnel closed shortly after connecting, backing off",
-			slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
-
+		if err == nil { // if NO error
+			slog.WarnContext(ctx, "WebSocket tunnel reconnect requested shortly after connecting, backing off",
+				slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay))
+		} else {
+			slog.WarnContext(ctx, "WebSocket tunnel closed shortly after connecting, backing off",
+				slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
+		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(delay):
@@ -265,18 +303,47 @@ func (c *tunnelClient) connect(ctx context.Context) (*yamux.Session, error) {
 	return sess, nil
 }
 
-// serve handles requests arriving on sess until the session ends or ctx is
-// cancelled. It closes sess before returning and returns nil when ctx is
+func (c *tunnelClient) closeSession(ctx context.Context, sess *yamux.Session) {
+	if err := sess.Close(); err != nil {
+		slog.WarnContext(ctx, "Session close error", slog.String("ServerName", c.config.ServerName), ilog.Err(err))
+	}
+}
+
+// serve handles requests arriving on sess until the session ends, the relay
+// server asks for a reconnect, or ctx is cancelled. On reconnect, sess stays
+// open in replaced until the relay server closes it or ctx is cancelled;
+// otherwise serve closes sess before returning and returns nil when ctx is
 // cancelled.
-func (c *tunnelClient) serve(ctx context.Context, sess *yamux.Session) error {
+func (c *tunnelClient) serve(ctx context.Context, sess *yamux.Session, replaced *sync.WaitGroup) error {
+	reconnect := make(chan string, 1)
+	controlMux := http.NewServeMux()
+	controlMux.HandleFunc("POST "+httprelay.ControlReconnectPath, func(w http.ResponseWriter, r *http.Request) {
+		var req httprelay.ReconnectRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxControlBodyBytes)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			http.Error(w, "Invalid control request body", http.StatusBadRequest)
+			return
+		}
+		select {
+		case reconnect <- req.Reason:
+		default:
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(httprelay.ControlHeader) != "" {
+			controlMux.ServeHTTP(w, r)
+			return
+		}
+		c.proxy.ServeHTTP(w, r)
+	})
+
 	// Decouple reqCtx from ctx so sess.Close() tears down the session before
 	// in-flight backend requests are cancelled; otherwise ErrorHandler can race
 	// a synthetic 500 onto an open stream.
 	reqCtx, cancelReqs := context.WithCancel(context.WithoutCancel(ctx))
-	defer cancelReqs()
 
 	srv := &http.Server{
-		Handler:     c.proxy,
+		Handler:     handler,
 		BaseContext: func(net.Listener) context.Context { return reqCtx },
 	}
 	// Each yamux stream carries one request and is closed with it.
@@ -290,17 +357,29 @@ func (c *tunnelClient) serve(ctx context.Context, sess *yamux.Session) error {
 		serveErr = srv.Serve(sess)
 	}()
 
+	finish := func() {
+		c.closeSession(ctx, sess)
+		cancelReqs()
+		<-done
+	}
+
 	select {
 	case <-done:
 	case <-ctx.Done():
+	case reason := <-reconnect:
+		slog.InfoContext(ctx, "Relay server requested WebSocket tunnel reconnect",
+			slog.String("ServerName", c.config.ServerName), slog.String("Reason", reason))
+		replaced.Go(func() {
+			defer finish()
+			select {
+			case <-done:
+			case <-ctx.Done():
+			}
+		})
+		return nil
 	}
 
-	if err := sess.Close(); err != nil {
-		slog.WarnContext(ctx, "Session close error", slog.String("ServerName", c.config.ServerName), ilog.Err(err))
-	}
-	cancelReqs()
-
-	<-done
+	finish()
 	if ctx.Err() != nil {
 		return nil
 	}
