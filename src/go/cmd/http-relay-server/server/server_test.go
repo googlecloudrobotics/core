@@ -1016,12 +1016,12 @@ func TestUnknownServerPathReturnsNotFound(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			s := NewServer(Config{EnableTunnel: tc.enableTunnel})
-			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
-			req.Header.Set("X-Server-Name", "bot")
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
+			req.Header.Set(serverNameHeader, "bot")
 			rw := httptest.NewRecorder()
 			s.Handler().ServeHTTP(rw, req)
 			if rw.Code != http.StatusNotFound {
-				t.Errorf("GET %s with X-Server-Name = %d, want %d", tc.path, rw.Code, http.StatusNotFound)
+				t.Errorf("GET %s (enableTunnel=%v) with %s = %d, want %d", tc.path, tc.enableTunnel, serverNameHeader, rw.Code, http.StatusNotFound)
 			}
 		})
 	}

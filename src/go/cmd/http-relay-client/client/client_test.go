@@ -27,11 +27,13 @@ import (
 
 	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
 
+	"github.com/google/go-cmp/cmp"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 )
 
 type mockTransport struct {
@@ -254,33 +256,67 @@ func TestBackendError(t *testing.T) {
 }
 
 func TestOwnTunnelRequestIsRefused(t *testing.T) {
+	refusedResp := &pb.HttpResponse{
+		Id:         proto.String("15"),
+		StatusCode: proto.Int32(http.StatusNotFound),
+		Header: []*pb.HttpHeader{{
+			Name:  proto.String("Content-Type"),
+			Value: proto.String("text/plain"),
+		}},
+		Body: []byte("the relay server has no WebSocket tunnel"),
+		Eof:  proto.Bool(true),
+	}
+	forwardedResp := &pb.HttpResponse{
+		Id:         proto.String("15"),
+		StatusCode: proto.Int32(http.StatusOK),
+		Eof:        proto.Bool(true),
+	}
 	tests := []struct {
 		name       string
 		url        string
+		headerName string
 		serverName string
 		// wantBackendRequests is how many requests reach the backend.
 		wantBackendRequests int
-		wantStatus          int32
+		wantResp            *pb.HttpResponse
 	}{
 		{
 			name:       "own_tunnel_request",
 			url:        "http://invalid/server/ws",
+			headerName: serverNameHeader,
 			serverName: "foo",
-			wantStatus: http.StatusNotFound,
+			wantResp:   refusedResp,
+		},
+		{
+			name:       "own_tunnel_request_with_query",
+			url:        "http://invalid/server/ws?x=1",
+			headerName: serverNameHeader,
+			serverName: "foo",
+			wantResp:   refusedResp,
 		},
 		{
 			name:                "other_server_name",
 			url:                 "http://invalid/server/ws",
+			headerName:          serverNameHeader,
 			serverName:          "bar",
 			wantBackendRequests: 1,
-			wantStatus:          http.StatusOK,
+			wantResp:            forwardedResp,
+		},
+		{
+			name:                "other_header_name",
+			url:                 "http://invalid/server/ws",
+			headerName:          "X-Other-Header",
+			serverName:          "foo",
+			wantBackendRequests: 1,
+			wantResp:            forwardedResp,
 		},
 		{
 			name:                "other_path",
 			url:                 "http://invalid/server/wss",
+			headerName:          serverNameHeader,
 			serverName:          "foo",
 			wantBackendRequests: 1,
-			wantStatus:          http.StatusOK,
+			wantResp:            forwardedResp,
 		},
 	}
 	for _, tc := range tests {
@@ -288,10 +324,10 @@ func TestOwnTunnelRequestIsRefused(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				reqPayload, err := proto.Marshal(&pb.HttpRequest{
 					Id:     proto.String("15"),
-					Method: proto.String("GET"),
+					Method: proto.String(http.MethodGet),
 					Url:    proto.String(tc.url),
 					Header: []*pb.HttpHeader{{
-						Name:  proto.String(serverNameHeader),
+						Name:  proto.String(tc.headerName),
 						Value: proto.String(tc.serverName),
 					}},
 				})
@@ -299,8 +335,8 @@ func TestOwnTunnelRequestIsRefused(t *testing.T) {
 					t.Fatalf("proto.Marshal() failed: %v", err)
 				}
 
-				relayRequests := 0
-				var gotStatus int32
+				var relayRequests int
+				var gotResp *pb.HttpResponse
 				relayClient := &http.Client{Transport: &mockTransport{
 					roundTrip: func(req *http.Request) (*http.Response, error) {
 						relayRequests++
@@ -315,15 +351,15 @@ func TestOwnTunnelRequestIsRefused(t *testing.T) {
 						if err := proto.Unmarshal(body, resp); err != nil {
 							t.Errorf("proto.Unmarshal() of %s %q failed: %v", req.Method, req.URL.Path, err)
 						}
-						gotStatus = resp.GetStatusCode()
-						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+						gotResp = resp
+						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
 					},
 				}}
-				backendRequests := 0
+				var backendRequests int
 				backendClient := &http.Client{Transport: &mockTransport{
 					roundTrip: func(req *http.Request) (*http.Response, error) {
 						backendRequests++
-						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
 					},
 				}}
 
@@ -331,15 +367,18 @@ func TestOwnTunnelRequestIsRefused(t *testing.T) {
 				cfg.ServerName = "foo"
 				c := NewClient(cfg)
 				if err := c.localProxy(t.Context(), relayClient, backendClient); err != nil {
-					t.Errorf("localProxy(%q, %s=%q) = %v, want nil", tc.url, serverNameHeader, tc.serverName, err)
+					t.Errorf("localProxy(%q, %s=%q) = %v, want nil", tc.url, tc.headerName, tc.serverName, err)
 				}
 				synctest.Wait()
 
 				if backendRequests != tc.wantBackendRequests {
-					t.Errorf("localProxy(%q, %s=%q) sent %d requests to backend, want %d", tc.url, serverNameHeader, tc.serverName, backendRequests, tc.wantBackendRequests)
+					t.Errorf("localProxy(%q, %s=%q) sent %d requests to backend, want %d", tc.url, tc.headerName, tc.serverName, backendRequests, tc.wantBackendRequests)
 				}
-				if gotStatus != tc.wantStatus {
-					t.Errorf("localProxy(%q, %s=%q) posted status %d, want %d", tc.url, serverNameHeader, tc.serverName, gotStatus, tc.wantStatus)
+				if relayRequests != 2 {
+					t.Fatalf("localProxy(%q, %s=%q) made %d relay requests, want 2", tc.url, tc.headerName, tc.serverName, relayRequests)
+				}
+				if diff := cmp.Diff(tc.wantResp, gotResp, protocmp.Transform(), protocmp.IgnoreFields(&pb.HttpResponse{}, "backend_duration_ms")); diff != "" {
+					t.Errorf("localProxy(%q, %s=%q) posted response mismatch (-want +got):\n%s", tc.url, tc.headerName, tc.serverName, diff)
 				}
 			})
 		})

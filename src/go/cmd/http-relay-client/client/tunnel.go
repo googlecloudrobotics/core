@@ -26,6 +26,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -37,7 +38,6 @@ import (
 	"github.com/hashicorp/yamux"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"golang.org/x/oauth2"
-	"golang.org/x/oauth2/google"
 )
 
 const (
@@ -45,32 +45,42 @@ const (
 	// its server name when it opens a tunnel.
 	serverNameHeader = "X-Server-Name"
 
-	// The tunnel is opened again after a delay that grows from the minimum to
-	// the maximum exponentially. When a tunnel that stayed open for at least
-	// the minimum delay is lost, the first attempt is made at once and
-	// the delays start at the minimum again.
+	// tunnelMinReconnectDelay and tunnelMaxReconnectDelay bound the
+	// exponential backoff (with jitter) between reconnect attempts.
 	tunnelMinReconnectDelay = time.Second
 	tunnelMaxReconnectDelay = time.Minute
+
+	// tunnelResetBackoffAfter is the minimum time a tunnel must stay open
+	// before a disconnect resets the reconnect backoff and retries immediately.
+	tunnelResetBackoffAfter = 10 * time.Second
 )
 
+// errTunnelNotFound reports that the relay server answered 404 to the tunnel
+// handshake (tunneling disabled or a server predating tunnel support).
+var errTunnelNotFound = errors.New("tunnel endpoint not found")
+
+// authTokenContextKey stores the bearer token read from
+// ClientConfig.AuthenticationTokenFile on a request context so Rewrite can set
+// Authorization on httputil.ProxyRequest.Out.
+type authTokenContextKey struct{}
+
 // tunnelClient keeps a WebSocket tunnel to the relay server open and serves the
-// requests that the relay server sends over it. It runs next to the polling
-// workers, the relay server picks one of the two for each request.
+// requests that the relay server sends over it.
 type tunnelClient struct {
 	// config holds the relay client configuration.
 	config ClientConfig
-	// httpClient dials the WebSocket tunnel to the relay server. It must speak
+	// remote dials the WebSocket tunnel to the relay server. It must speak
 	// HTTP/1.1.
-	httpClient *http.Client
+	remote *http.Client
 	// proxy forwards requests arriving on the tunnel to the local backend.
 	proxy http.Handler
 }
 
-// newTunnelClient returns a tunnelClient that opens the tunnel with httpClient,
+// newTunnelClient returns a tunnelClient that opens the tunnel with remote,
 // which must speak HTTP/1.1, and sends requests to the backend with
 // localTransport.
-func newTunnelClient(cfg ClientConfig, httpClient *http.Client, localTransport http.RoundTripper) *tunnelClient {
-	reverseProxy := &httputil.ReverseProxy{
+func newTunnelClient(cfg ClientConfig, remote *http.Client, localTransport http.RoundTripper) *tunnelClient {
+	proxy := &httputil.ReverseProxy{
 		Transport: localTransport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			httprelay.PreserveRequest(pr)
@@ -82,35 +92,50 @@ func newTunnelClient(cfg ClientConfig, httpClient *http.Client, localTransport h
 			if cfg.PreserveHost {
 				pr.Out.Host = pr.In.Host
 			}
+			if token, ok := pr.In.Context().Value(authTokenContextKey{}).(string); ok {
+				pr.Out.Header.Set("Authorization", "Bearer "+token)
+			}
+		},
+		ModifyResponse: func(res *http.Response) error {
+			// Skip 101 responses so ReverseProxy's assertion
+			// for upgraded connections stays intact, and skip empty bodies.
+			if res.StatusCode == http.StatusSwitchingProtocols || res.Body == nil || res.Body == http.NoBody || res.Request == nil {
+				return nil
+			}
+			if ab, ok := res.Request.Context().Value(abortableBodyContextKey{}).(*abortableBody); ok {
+				res.Body = &abortOnCloseBody{ReadCloser: res.Body, abort: ab.abort}
+			}
+			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			msg := fmt.Sprintf("Backend request failed with error: %v", err)
 			if !errors.Is(err, context.Canceled) {
-				slog.ErrorContext(r.Context(), "Backend request failed on WebSocket tunnel",
-					slog.String("ServerName", cfg.ServerName),
-					slog.String("Path", r.URL.Path),
-					ilog.Err(err))
+				slog.ErrorContext(r.Context(), "Backend request failed on WebSocket tunnel", slog.String("ServerName", cfg.ServerName), slog.String("Path", r.URL.Path), ilog.Err(err))
 			}
-			http.Error(w, msg, http.StatusInternalServerError)
+			http.Error(w, "Backend request failed", http.StatusInternalServerError)
 		},
 	}
 
-	proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Body = &abortableBody{body: r.Body, rc: http.NewResponseController(w)}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if cfg.AuthenticationTokenFile != "" {
 			token, err := os.ReadFile(cfg.AuthenticationTokenFile)
 			if err != nil {
 				msg := fmt.Sprintf("Failed to read authentication token from %s: %v", cfg.AuthenticationTokenFile, err)
-				slog.ErrorContext(r.Context(), "Failed to read authentication token",
-					slog.String("ServerName", cfg.ServerName),
-					slog.String("File", cfg.AuthenticationTokenFile),
-					ilog.Err(err))
+				slog.ErrorContext(r.Context(), "Failed to read authentication token", slog.String("ServerName", cfg.ServerName), slog.String("File", cfg.AuthenticationTokenFile), ilog.Err(err))
 				http.Error(w, msg, http.StatusInternalServerError)
 				return
 			}
-			r.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
+			r = r.WithContext(context.WithValue(r.Context(), authTokenContextKey{}, string(token)))
 		}
-		reverseProxy.ServeHTTP(w, r)
+		if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
+			ab := &abortableBody{
+				body: r.Body,
+				rc:   http.NewResponseController(w),
+			}
+			defer ab.abort()
+			r = r.WithContext(context.WithValue(r.Context(), abortableBodyContextKey{}, ab))
+			r.Body = ab
+		}
+		proxy.ServeHTTP(w, r)
 	})
 
 	otelOpts := []otelhttp.Option{
@@ -124,45 +149,44 @@ func newTunnelClient(cfg ClientConfig, httpClient *http.Client, localTransport h
 	}
 
 	return &tunnelClient{
-		config:     cfg,
-		httpClient: httpClient,
-		proxy:      otelhttp.NewHandler(proxy, "", otelOpts...),
+		config: cfg,
+		remote: remote,
+		proxy:  otelhttp.NewHandler(handler, "", otelOpts...),
 	}
 }
 
 // run keeps the tunnel open until ctx is done.
 func (c *tunnelClient) run(ctx context.Context) {
-	delays := backoff.NewExponentialBackOff(
+	reconnectBackoff := backoff.NewExponentialBackOff(
 		backoff.WithInitialInterval(tunnelMinReconnectDelay),
 		backoff.WithMaxInterval(tunnelMaxReconnectDelay),
 		backoff.WithMaxElapsedTime(0),
 	)
-	failing := false
+	var warned bool
 	for ctx.Err() == nil {
 		sess, err := c.connect(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			delay := delays.NextBackOff()
-			// A relay server without the tunnel refuses every attempt, so
-			// only the first of a series of refused attempts is a warning.
-			//
-			// A relay server with the tunnel disabled answers 404. One from
-			// before the tunnel hands the attempt to a relay client with this
-			// server name, as a user request for its backend:
-			//   - 404 from this client, see handleRequest.
-			//   - From a relay client without that check, the answer of its
-			//     backend, or 500 with --force_http2, which does not send a
-			//     request with an Upgrade header.
-			//   - 503 while no relay client with this server name polls.
-			level := slog.LevelWarn
-			if failing {
-				level = slog.LevelDebug
+			delay := reconnectBackoff.NextBackOff()
+
+			// A 404 means tunneling is disabled via flag or the relay server predates tunnel
+			// support, so log it at debug without suppressing a later warning.
+			// Other failures warn only once until a tunnel connects.
+			level := slog.LevelDebug
+			if !errors.Is(err, errTunnelNotFound) && !warned {
+				level = slog.LevelWarn
+				warned = true
 			}
-			failing = true
-			slog.Log(ctx, level, "No WebSocket tunnel to relay server, requests use polling",
-				slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
+			if c.config.NumPendingRequests > 0 {
+				slog.Log(ctx, level, "No WebSocket tunnel to relay server, requests use polling",
+					slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
+			} else {
+				slog.Log(ctx, level, "No WebSocket tunnel to relay server",
+					slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
+			}
+
 			select {
 			case <-ctx.Done():
 			case <-time.After(delay):
@@ -171,21 +195,24 @@ func (c *tunnelClient) run(ctx context.Context) {
 		}
 
 		slog.InfoContext(ctx, "Connected to relay server over WebSocket", slog.String("ServerName", c.config.ServerName))
-		failing = false
-		connected := time.Now()
+		warned = false
+		connectedAt := time.Now()
 		err = c.serve(ctx, sess)
 		if ctx.Err() != nil {
 			return
 		}
-		if time.Since(connected) >= tunnelMinReconnectDelay {
-			delays.Reset()
+
+		if time.Since(connectedAt) >= tunnelResetBackoffAfter {
+			reconnectBackoff.Reset()
 			slog.WarnContext(ctx, "WebSocket tunnel closed, reconnecting immediately",
 				slog.String("ServerName", c.config.ServerName), ilog.Err(err))
 			continue
 		}
-		delay := delays.NextBackOff()
+
+		delay := reconnectBackoff.NextBackOff()
 		slog.WarnContext(ctx, "WebSocket tunnel closed shortly after connecting, backing off",
 			slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
+
 		select {
 		case <-ctx.Done():
 		case <-time.After(delay):
@@ -202,16 +229,19 @@ func (c *tunnelClient) connect(ctx context.Context) (*yamux.Session, error) {
 		Path:   c.config.RelayPrefix + httprelay.TunnelPath,
 	}
 	ws, resp, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
-		HTTPClient: c.httpClient,
+		HTTPClient: c.remote,
 		HTTPHeader: http.Header{serverNameHeader: {c.config.ServerName}},
 	})
 	if err != nil {
 		if resp != nil && resp.Body != nil {
 			if body, readErr := io.ReadAll(resp.Body); readErr == nil {
 				if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 {
-					err = fmt.Errorf("relay server answered %q: %w", trimmed, err)
+					err = fmt.Errorf("relay server responded %q: %w", trimmed, err)
 				}
 			}
+		}
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			err = errors.Join(err, errTunnelNotFound)
 		}
 		return nil, err
 	}
@@ -236,15 +266,20 @@ func (c *tunnelClient) connect(ctx context.Context) (*yamux.Session, error) {
 }
 
 // serve handles requests arriving on sess until the session ends or ctx is
+// cancelled. It closes sess before returning and returns nil when ctx is
 // cancelled.
 func (c *tunnelClient) serve(ctx context.Context, sess *yamux.Session) error {
-	reqCtx, cancelReqs := context.WithCancel(ctx)
+	// Decouple reqCtx from ctx so sess.Close() tears down the session before
+	// in-flight backend requests are cancelled; otherwise ErrorHandler can race
+	// a synthetic 500 onto an open stream.
+	reqCtx, cancelReqs := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelReqs()
 
 	srv := &http.Server{
 		Handler:     c.proxy,
 		BaseContext: func(net.Listener) context.Context { return reqCtx },
 	}
+	// Each yamux stream carries one request and is closed with it.
 	srv.SetKeepAlivesEnabled(false)
 
 	var serveErr error
@@ -259,11 +294,11 @@ func (c *tunnelClient) serve(ctx context.Context, sess *yamux.Session) error {
 	case <-done:
 	case <-ctx.Done():
 	}
-	cancelReqs()
 
 	if err := sess.Close(); err != nil {
 		slog.WarnContext(ctx, "Session close error", slog.String("ServerName", c.config.ServerName), ilog.Err(err))
 	}
+	cancelReqs()
 
 	<-done
 	if ctx.Err() != nil {
@@ -272,57 +307,135 @@ func (c *tunnelClient) serve(ctx context.Context, sess *yamux.Session) error {
 	return fmt.Errorf("serving tunnel session: %w", serveErr)
 }
 
-// newTunnelHTTPClient returns the HTTP client that opens the tunnel. It
-// authenticates like the polling client, but speaks HTTP/1.1 only, as the
-// WebSocket handshake needs it.
-func newTunnelHTTPClient(ctx context.Context, cfg ClientConfig) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+// newTunnelHTTPClient returns an HTTP client for dialing the tunnel. It clones
+// base, forces HTTP/1.1 for the WebSocket upgrade handshake, disables
+// keep-alives so retries after a rejected dial (such as 503 while draining) do
+// not stick to the same pod, and attaches tokenSource when non-nil. Callers
+// should pass a caching tokenSource (for example, oauth2.ReuseTokenSource).
+func newTunnelHTTPClient(cfg ClientConfig, base *http.Transport, tokenSource oauth2.TokenSource) *http.Client {
+	transport := base.Clone()
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	transport.Protocols = protocols
-	httpClient := &http.Client{Transport: transport}
-	if !cfg.DisableAuthForRemote {
-		ctx := context.WithValue(ctx, oauth2.HTTPClient, httpClient)
-		scope := "https://www.googleapis.com/auth/cloud-platform.read-only"
-		var err error
-		if httpClient, err = google.DefaultClient(ctx, scope); err != nil {
-			return nil, err
+	// Close non-101 connections immediately instead of pooling them. net/http
+	// still omits "Connection: close" on WebSocket upgrade requests.
+	transport.DisableKeepAlives = true
+
+	var rt http.RoundTripper = transport
+	if tokenSource != nil {
+		rt = &oauth2.Transport{
+			Base:   transport,
+			Source: tokenSource,
 		}
 	}
-	// Limits the handshake, not the lifetime of the tunnel.
-	httpClient.Timeout = cfg.RemoteRequestTimeout
-	return httpClient, nil
+	return &http.Client{
+		Transport: rt,
+		// Timeout limits the handshake, not the lifetime of the tunnel.
+		Timeout: cfg.RemoteRequestTimeout,
+	}
 }
 
-// abortableBody is the body of a request from the tunnel. Unlike the body of
-// an HTTP/1 request, which waits for the rest of the request when it is
-// closed, its Close stops a Read that is in flight. ReverseProxy and the
-// backend transport close the body when the backend has answered. Without
-// this, the end of a response would wait for the user client to end its
-// request, e.g. when the backend ends a gRPC stream with an error while the
-// user client keeps its side open.
+// abortableBodyContextKey carries the request's *abortableBody from the proxy
+// wrapper to httputil.ReverseProxy.ModifyResponse so closing the response body can wake
+// a blocked request-body read synchronously inside ServeHTTP.
+type abortableBodyContextKey struct{}
+
+// abortableBody wraps an HTTP/1.1 request body read from a yamux stream so a
+// blocked Read can be interrupted once the backend response has been read.
+//
+// In tunnelClient an HTTP/1.1 http.Server feeds httputil.ReverseProxy, which
+// forwards to an HTTP/2 backend via localTransport. When the backend ends a
+// stream early while the user client keeps its send side open, Go's HTTP/2
+// transport stays blocked reading the request body and closes it. Because Go's
+// HTTP/1.1 server request body blocks Close until any in-flight Read returns
+// (https://github.com/golang/go/issues/78939,
+// https://github.com/golang/go/issues/83703), ReverseProxy would hang before
+// flushing the end of the response and trailers.
+//
+// Expiring the stream's read deadline directly inside req.Body.Close is unsafe
+// for two reasons:
+//   - On HTTP/2 responses with status > 299, the transport closes req.Body as
+//     soon as headers arrive. Expiring the read deadline makes net/http cancel
+//     req.Context() as if the client disconnected, aborting the backend stream
+//     and truncating the 4xx/5xx response body.
+//   - The HTTP/2 transport calls req.Body.Close on a detached goroutine that
+//     can run after ServeHTTP returns, violating http.ResponseController's
+//     contract.
+//
+// Deferring abort until after ReverseProxy.ServeHTTP returns is also not enough
+// by itself: for responses with a body, ReverseProxy calls resp.Body.Close
+// before returning, and HTTP/2's resp.Body.Close waits for the outbound
+// request-body writer goroutine to exit. Instead, Close only sets closed, and
+// abort expires the read deadline synchronously inside ServeHTTP.
+//
+// Read and Close may be called concurrently by the outbound transport. Abort
+// must only be called from the goroutine executing ServeHTTP before it returns.
 type abortableBody struct {
-	// body is the underlying request body read from the yamux stream.
+	// body is the underlying HTTP/1.1 request body read from the yamux stream.
 	body io.Reader
-	// rc controls the read deadline on the underlying stream connection.
+	// rc controls the read deadline on the underlying yamux stream.
 	rc *http.ResponseController
-	// eof is set when the request has been read to its end. The connection is
-	// then only read to notice that the relay server closed it, which cancels
-	// the request, so that Close must not stop that Read.
+	// eof records that body has returned io.EOF. Once EOF is reached, net/http
+	// reads the stream only to detect peer disconnect and cancel req.Context(),
+	// so abort skips expiring the read deadline.
 	eof atomic.Bool
+	// closed records that Close or abort has been called, preventing Read from
+	// forwarding further bytes to the backend.
+	closed atomic.Bool
+	// abortOnce ensures the read deadline is expired at most once across
+	// abortOnCloseBody.Close and the deferred abort in the handler.
+	abortOnce sync.Once
 }
 
+// Read delegates to the underlying request body until Close or abort is called,
+// returning http.ErrBodyReadAfterClose afterwards.
 func (b *abortableBody) Read(p []byte) (int, error) {
+	if b.closed.Load() {
+		return 0, http.ErrBodyReadAfterClose
+	}
 	n, err := b.body.Read(p)
 	if errors.Is(err, io.EOF) {
 		b.eof.Store(true)
 	}
+	if b.closed.Load() && err == nil {
+		return 0, http.ErrBodyReadAfterClose
+	}
 	return n, err
 }
 
+// Close marks the body closed without touching the stream's read deadline or
+// calling the underlying body's Close. The caller releases any blocked Read
+// via abort once the response body is done.
 func (b *abortableBody) Close() error {
-	if b.eof.Load() {
-		return nil
-	}
-	return b.rc.SetReadDeadline(time.Now())
+	b.closed.Store(true)
+	return nil
+}
+
+// abort marks the body closed and, unless body already reached io.EOF, sets an
+// immediate read deadline on the stream once to unblock any in-flight Read.
+// Must be called synchronously before the enclosing ServeHTTP call returns.
+func (b *abortableBody) abort() {
+	b.closed.Store(true)
+	b.abortOnce.Do(func() {
+		if b.eof.Load() {
+			return
+		}
+		// Best-effort: the stream may already be closed, or the underlying
+		// ResponseWriter (such as httptest.ResponseRecorder) may not support
+		// read deadlines.
+		_ = b.rc.SetReadDeadline(time.Now())
+	})
+}
+
+// abortOnCloseBody wraps a backend response body so abort runs right before
+// ReadCloser.Close.
+type abortOnCloseBody struct {
+	io.ReadCloser
+	abort func()
+}
+
+// Close invokes abort and then closes the wrapped response body.
+func (b *abortOnCloseBody) Close() error {
+	b.abort()
+	return b.ReadCloser.Close()
 }

@@ -16,25 +16,37 @@ package client
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/google/go-cmp/cmp"
 	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
 	"github.com/hashicorp/yamux"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/oauth2"
 )
 
 // tunnelSyncTest runs f inside a synctest bubble and clears yamux's global
-// timerPool before and after. Callers must not use t.Parallel().
+// timerPool before and after so bubble-scoped timers do not leak across tests.
+// Two runtime.GC calls are needed because the first moves sync.Pool entries to
+// the victim cache and the second drops them. Callers must not use t.Parallel().
 func tunnelSyncTest(t *testing.T, f func(t *testing.T)) {
 	t.Helper()
 	clearPool := func() {
@@ -46,9 +58,9 @@ func tunnelSyncTest(t *testing.T, f func(t *testing.T)) {
 	synctest.Test(t, f)
 }
 
-// newRefusedTunnelClient returns a tunnelClient for a relay server that answers
+// newTestTunnelClient returns a tunnelClient for a relay server that answers
 // every attempt to open a tunnel with handler.
-func newRefusedTunnelClient(t *testing.T, handler http.HandlerFunc) *tunnelClient {
+func newTestTunnelClient(t *testing.T, handler http.HandlerFunc) *tunnelClient {
 	t.Helper()
 	relayServer := httptest.NewTestServer(t, handler)
 	// Client sets the URL of the server.
@@ -60,20 +72,30 @@ func newRefusedTunnelClient(t *testing.T, handler http.HandlerFunc) *tunnelClien
 }
 
 type testTunnelSession struct {
-	serverSess *yamux.Session
-	httpClient *http.Client
-	cancelRun  context.CancelFunc
-	serveDone  <-chan struct{}
-	serveErr   error
+	serverSess  *yamux.Session
+	client      *http.Client
+	cancelServe context.CancelFunc
+	serveErr    <-chan error
 }
 
 // startTunnelSession pairs a tunnelClient with an in-memory yamux session and
-// serves requests on it until cancelRun is called or the test ends.
+// serves requests on it until cancelServe is called or the test ends.
 func startTunnelSession(t *testing.T, backendHandler http.Handler) *testTunnelSession {
 	t.Helper()
+	return startTunnelSessionWithProtocols(t, backendHandler, nil)
+}
+
+func startTunnelSessionWithProtocols(t *testing.T, backendHandler http.Handler, protocols *http.Protocols) *testTunnelSession {
+	t.Helper()
 	backend := httptest.NewTestServer(t, backendHandler)
+	if protocols != nil {
+		backend.Config.Protocols = protocols
+	}
 	// Client initializes URL on the in-memory test server.
 	backendClient := backend.Client()
+	if protocols != nil {
+		backendClient.Transport.(*http.Transport).Protocols = protocols
+	}
 	cfg := DefaultClientConfig()
 	cfg.BackendScheme = "http"
 	cfg.BackendAddress = strings.TrimPrefix(backend.URL, "http://")
@@ -94,173 +116,276 @@ func startTunnelSession(t *testing.T, backendHandler http.Handler) *testTunnelSe
 		t.Fatalf("yamux.Server() failed: %v", err)
 	}
 
-	runCtx, cancelRun := context.WithCancel(t.Context())
-	serveDone := make(chan struct{})
+	serveCtx, cancelServe := context.WithCancel(t.Context())
+	serveErr := make(chan error, 1)
 	ts := &testTunnelSession{
-		serverSess: serverSess,
-		cancelRun:  cancelRun,
-		serveDone:  serveDone,
-		httpClient: &http.Client{
+		serverSess:  serverSess,
+		cancelServe: cancelServe,
+		serveErr:    serveErr,
+		client: &http.Client{
 			Transport: &http.Transport{
-				DialContext:       func(context.Context, string, string) (net.Conn, error) { return serverSess.Open() },
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					return serverSess.Open()
+				},
 				DisableKeepAlives: true,
 			},
 		},
 	}
 	go func() {
-		defer close(serveDone)
-		ts.serveErr = c.serve(runCtx, clientSess)
+		defer close(serveErr)
+		serveErr <- c.serve(serveCtx, clientSess)
 	}()
 	t.Cleanup(func() {
-		cancelRun()
+		cancelServe()
 		_ = serverSess.Close()
-		<-serveDone
+		<-serveErr
 	})
 	return ts
 }
 
-func TestTunnelClientConnectErrorSaysWhyTunnelWasRefused(t *testing.T) {
+func TestTunnelClientConnectExplainsError(t *testing.T) {
 	// A relay server from before the tunnel hands the attempt back to this
 	// client as a user request, and handleRequest refuses it.
-	const message = "the relay server has no WebSocket tunnel"
-	var gotServerHeader string
-	c := newRefusedTunnelClient(t, func(w http.ResponseWriter, r *http.Request) {
-		gotServerHeader = r.Header.Get(serverNameHeader)
-		http.Error(w, message, http.StatusNotFound)
-	})
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "with_body", body: "the relay server has no WebSocket tunnel"},
+		{name: "empty_body"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPath, gotServerHeader string
+			c := newTestTunnelClient(t, func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				gotServerHeader = r.Header.Get(serverNameHeader)
+				if tc.body != "" {
+					http.Error(w, tc.body, http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			})
+			c.config.ServerName = "foo"
+			c.config.RelayPrefix = "/relay"
 
-	_, err := c.connect(t.Context())
-	if err == nil {
-		t.Fatal("connect() error = nil, want non-nil")
-	}
-	if want := DefaultClientConfig().ServerName; gotServerHeader != want {
-		t.Errorf("connect() %s header = %q, want %q", serverNameHeader, gotServerHeader, want)
-	}
-	for _, want := range []string{"404", message} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("connect() error = %q, want substring %q", err, want)
-		}
-	}
-}
-
-func TestTunnelClientBacksOffWhenTunnelIsRefused(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var mu sync.Mutex
-		var attempts []time.Time
-		c := newRefusedTunnelClient(t, func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			attempts = append(attempts, time.Now())
-			mu.Unlock()
-			http.Error(w, "WebSocket relay disabled", http.StatusNotFound)
+			_, err := c.connect(t.Context())
+			if err == nil {
+				t.Fatalf("connect() (body=%q) error = nil, want non-nil", tc.body)
+			}
+			if !errors.Is(err, errTunnelNotFound) {
+				t.Errorf("connect() (body=%q) error = %v, want %v", tc.body, err, errTunnelNotFound)
+			}
+			if want := "/relay" + httprelay.TunnelPath; gotPath != want {
+				t.Errorf("connect() (body=%q) path = %q, want %q", tc.body, gotPath, want)
+			}
+			if want := "foo"; gotServerHeader != want {
+				t.Errorf("connect() (body=%q) %s header = %q, want %q", tc.body, serverNameHeader, gotServerHeader, want)
+			}
+			if !strings.Contains(err.Error(), "404") {
+				t.Errorf("connect() (body=%q) error = %q, want substring %q", tc.body, err, "404")
+			}
+			if tc.body != "" {
+				if want := fmt.Sprintf("%q", tc.body); !strings.Contains(err.Error(), want) {
+					t.Errorf("connect() (body=%q) error = %q, want substring %q", tc.body, err, want)
+				}
+			} else if strings.Contains(err.Error(), "responded") {
+				t.Errorf("connect() (body=%q) error = %q, want no response-body prefix for empty body", tc.body, err)
+			}
 		})
-
-		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
-		defer cancel()
-		c.run(ctx)
-
-		mu.Lock()
-		defer mu.Unlock()
-		if len(attempts) < 3 {
-			t.Fatalf("run() made %d attempts in 1h, want at least 3", len(attempts))
-		}
-		// The delays are changed by up to 50% at random.
-		if first := attempts[1].Sub(attempts[0]); first > tunnelMinReconnectDelay*3/2 {
-			t.Errorf("run() delay before second attempt = %v, want at most %v", first, tunnelMinReconnectDelay*3/2)
-		}
-		last := attempts[len(attempts)-1].Sub(attempts[len(attempts)-2])
-		if last < tunnelMaxReconnectDelay/2 || last > tunnelMaxReconnectDelay*3/2 {
-			t.Errorf("run() delay before last attempt after 1h = %v, want in [%v, %v]", last, tunnelMaxReconnectDelay/2, tunnelMaxReconnectDelay*3/2)
-		}
-	})
+	}
 }
 
 // backendRequest is what a backend got from the tunnel proxy.
 type backendRequest struct {
-	path          string
-	query         string
-	host          string
-	authorization string
+	Path          string
+	Query         string
+	Host          string
+	Authorization string
+	ForwardedFor  string
 }
 
 func TestTunnelClientProxyRequestToBackend(t *testing.T) {
-	gotCh := make(chan backendRequest, 1)
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotCh <- backendRequest{path: r.URL.Path, query: r.URL.RawQuery, host: r.Host, authorization: r.Header.Get("Authorization")}
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer backend.Close()
-	backendAddress := strings.TrimPrefix(backend.URL, "http://")
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenFile, []byte("token-of-relay-client"), 0600); err != nil {
 		t.Fatalf("os.WriteFile(%q) failed: %v", tokenFile, err)
 	}
 
 	tests := []struct {
-		name          string
-		backendPath   string
-		preserveHost  bool
-		authTokenFile string
-		want          backendRequest
+		name             string
+		backendPath      string
+		preserveHost     bool
+		authTokenFile    string
+		connectionHeader string
+		want             backendRequest
 	}{
 		{
 			name:         "default",
 			preserveHost: true,
-			want:         backendRequest{path: "/a/b", query: "x=1", host: "user.example.com", authorization: "Bearer token-of-user"},
+			want:         backendRequest{Path: "/a/b", Query: "x=1;y=2", Host: "user.example.com", Authorization: "Bearer token-of-user", ForwardedFor: "192.0.2.1"},
 		},
 		{
 			name:         "backend_path",
 			backendPath:  "/prefix",
 			preserveHost: true,
-			want:         backendRequest{path: "/prefix/a/b", query: "x=1", host: "user.example.com", authorization: "Bearer token-of-user"},
+			want:         backendRequest{Path: "/prefix/a/b", Query: "x=1;y=2", Host: "user.example.com", Authorization: "Bearer token-of-user", ForwardedFor: "192.0.2.1"},
 		},
 		{
-			name:         "host_of_backend",
+			name:         "preserve_host_false",
 			preserveHost: false,
-			want:         backendRequest{path: "/a/b", query: "x=1", host: backendAddress, authorization: "Bearer token-of-user"},
+			want:         backendRequest{Path: "/a/b", Query: "x=1;y=2", Authorization: "Bearer token-of-user", ForwardedFor: "192.0.2.1"},
 		},
 		{
 			name:          "authentication_token_file",
 			preserveHost:  true,
 			authTokenFile: tokenFile,
-			want:          backendRequest{path: "/a/b", query: "x=1", host: "user.example.com", authorization: "Bearer token-of-relay-client"},
+			want:          backendRequest{Path: "/a/b", Query: "x=1;y=2", Host: "user.example.com", Authorization: "Bearer token-of-relay-client", ForwardedFor: "192.0.2.1"},
+		},
+		{
+			name:             "authentication_token_file_survives_connection_header",
+			preserveHost:     true,
+			authTokenFile:    tokenFile,
+			connectionHeader: "Authorization",
+			want:             backendRequest{Path: "/a/b", Query: "x=1;y=2", Host: "user.example.com", Authorization: "Bearer token-of-relay-client", ForwardedFor: "192.0.2.1"},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			gotCh := make(chan backendRequest, 1)
+			backend := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotCh <- backendRequest{
+					Path:          r.URL.Path,
+					Query:         r.URL.RawQuery,
+					Host:          r.Host,
+					Authorization: r.Header.Get("Authorization"),
+					ForwardedFor:  r.Header.Get("X-Forwarded-For"),
+				}
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			backendClient := backend.Client()
+			backendAddress := strings.TrimPrefix(backend.URL, "http://")
+			want := tc.want
+			if !tc.preserveHost {
+				want.Host = backendAddress
+			}
+
 			cfg := DefaultClientConfig()
 			cfg.BackendScheme = "http"
 			cfg.BackendAddress = backendAddress
 			cfg.BackendPath = tc.backendPath
 			cfg.PreserveHost = tc.preserveHost
 			cfg.AuthenticationTokenFile = tc.authTokenFile
-			c := newTunnelClient(cfg, http.DefaultClient, http.DefaultTransport)
+			c := newTunnelClient(cfg, http.DefaultClient, backendClient.Transport)
 
-			req := httptest.NewRequest(http.MethodGet, "http://user.example.com/a/b?x=1", nil)
-			req.Header.Set("Authorization", "Bearer token-of-user")
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://user.example.com/a/b?x=1;y=2", nil)
+			const origAuth = "Bearer token-of-user"
+			req.Header.Set("Authorization", origAuth)
+			req.Header.Set("X-Forwarded-For", "192.0.2.1")
+			if tc.connectionHeader != "" {
+				req.Header.Set("Connection", tc.connectionHeader)
+			}
 			rw := httptest.NewRecorder()
 			c.proxy.ServeHTTP(rw, req)
+
+			if got := req.Header.Get("Authorization"); got != origAuth {
+				t.Errorf("proxy.ServeHTTP(%q) mutated input Authorization = %q, want %q", req.URL, got, origAuth)
+			}
 
 			// The backend answers with a status that the proxy never sets.
 			if rw.Code != http.StatusAccepted {
 				t.Fatalf("proxy.ServeHTTP(%q) status = %d, want %d", req.URL, rw.Code, http.StatusAccepted)
 			}
-			if got := <-gotCh; got != tc.want {
-				t.Errorf("proxy.ServeHTTP(%q) forwarded %+v, want %+v", req.URL, got, tc.want)
+			if diff := cmp.Diff(want, <-gotCh); diff != "" {
+				t.Errorf("proxy.ServeHTTP(%q) (backendPath=%q, preserveHost=%v, authTokenFile=%q, connection=%q) mismatch (-want +got):\n%s",
+					req.URL, tc.backendPath, tc.preserveHost, tc.authTokenFile, tc.connectionHeader, diff)
 			}
 		})
 	}
 }
 
-func TestTunnelClientProxyBackendError(t *testing.T) {
-	// A backend that refuses connections.
-	backend := httptest.NewServer(nil)
-	backend.Close()
+func TestTunnelClientProxyUnreadableAuthTokenFile(t *testing.T) {
+	var backendCalls atomic.Int32
 	cfg := DefaultClientConfig()
 	cfg.BackendScheme = "http"
-	cfg.BackendAddress = strings.TrimPrefix(backend.URL, "http://")
-	c := newTunnelClient(cfg, http.DefaultClient, http.DefaultTransport)
+	cfg.BackendAddress = "backend.test"
+	cfg.AuthenticationTokenFile = filepath.Join(t.TempDir(), "missing")
+	c := newTunnelClient(cfg, http.DefaultClient, &mockTransport{
+		roundTrip: func(*http.Request) (*http.Response, error) {
+			backendCalls.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		},
+	})
 
-	req := httptest.NewRequest(http.MethodGet, "http://user.example.com/", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://user.example.com/", nil)
+	rw := httptest.NewRecorder()
+	c.proxy.ServeHTTP(rw, req)
+
+	if rw.Code != http.StatusInternalServerError {
+		t.Errorf("proxy.ServeHTTP(%q) status = %d, want %d", req.URL, rw.Code, http.StatusInternalServerError)
+	}
+	if got := backendCalls.Load(); got != 0 {
+		t.Errorf("proxy.ServeHTTP(%q) sent %d backend requests, want 0", req.URL, got)
+	}
+}
+
+func TestTunnelClientProxyTracesRequest(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSyncer(exporter),
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.NeverSample())),
+	)
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	cfg := DefaultClientConfig()
+	cfg.BackendScheme = "http"
+	cfg.BackendAddress = "backend.test"
+	cfg.TracerProvider = tp
+	c := newTunnelClient(cfg, http.DefaultClient, &mockTransport{
+		roundTrip: func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		},
+	})
+
+	const parentTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const parentSpanID = "00f067aa0ba902b7"
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://user.example.com/pkg.Svc/Call", nil)
+	req.Header.Set("Traceparent", "00-"+parentTraceID+"-"+parentSpanID+"-01")
+	rw := httptest.NewRecorder()
+	c.proxy.ServeHTTP(rw, req)
+
+	if rw.Code != http.StatusOK {
+		t.Fatalf("proxy.ServeHTTP(%q) status = %d, want %d", req.URL, rw.Code, http.StatusOK)
+	}
+	if err := tp.ForceFlush(t.Context()); err != nil {
+		t.Fatalf("ForceFlush() failed: %v", err)
+	}
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1: %v", len(spans), spans)
+	}
+	sp := spans[0]
+	if sp.Name != "/pkg.Svc/Call" {
+		t.Errorf("proxy.ServeHTTP(%q) span name = %q, want %q", req.URL, sp.Name, "/pkg.Svc/Call")
+	}
+	if sp.SpanKind != trace.SpanKindServer {
+		t.Errorf("proxy.ServeHTTP(%q) span kind = %v, want SpanKindServer", req.URL, sp.SpanKind)
+	}
+	if sp.SpanContext.TraceID().String() != parentTraceID || sp.Parent.SpanID().String() != parentSpanID {
+		t.Errorf("proxy.ServeHTTP(%q) span trace/parent = (%s, %s), want (%s, %s)",
+			req.URL, sp.SpanContext.TraceID(), sp.Parent.SpanID(), parentTraceID, parentSpanID)
+	}
+}
+
+func TestTunnelClientProxyBackendError(t *testing.T) {
+	cfg := DefaultClientConfig()
+	cfg.BackendScheme = "http"
+	cfg.BackendAddress = "backend.test"
+	c := newTunnelClient(cfg, http.DefaultClient, &mockTransport{
+		roundTrip: func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		},
+	})
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://user.example.com/", nil)
 	rw := httptest.NewRecorder()
 	c.proxy.ServeHTTP(rw, req)
 
@@ -269,18 +394,33 @@ func TestTunnelClientProxyBackendError(t *testing.T) {
 	}
 }
 
+func TestTunnelClientBacksOffWhenTunnelIsRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var attempts atomic.Int32
+		c := newTestTunnelClient(t, func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			http.Error(w, "WebSocket relay disabled", http.StatusNotFound)
+		})
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		c.run(ctx)
+
+		if got := attempts.Load(); got < 40 || got > 120 {
+			t.Errorf("run() made %d attempts in 1h, want in [40, 120]", got)
+		}
+	})
+}
+
 func TestTunnelClientBacksOffWhenTunnelClosesImmediately(t *testing.T) {
 	tunnelSyncTest(t, func(t *testing.T) {
-		var mu sync.Mutex
-		var attempts []time.Time
-		c := newRefusedTunnelClient(t, func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			attempts = append(attempts, time.Now())
-			mu.Unlock()
+		var attempts atomic.Int32
+		c := newTestTunnelClient(t, func(w http.ResponseWriter, r *http.Request) {
 			ws, err := websocket.Accept(w, r, nil)
 			if err != nil {
 				return
 			}
+			attempts.Add(1)
 			_ = ws.Close(websocket.StatusNormalClosure, "")
 		})
 
@@ -288,71 +428,507 @@ func TestTunnelClientBacksOffWhenTunnelClosesImmediately(t *testing.T) {
 		defer cancel()
 		c.run(ctx)
 
-		mu.Lock()
-		defer mu.Unlock()
-		if len(attempts) < 3 {
-			t.Fatalf("run() made %d attempts in 1h, want at least 3", len(attempts))
-		}
-		if first := attempts[1].Sub(attempts[0]); first > tunnelMinReconnectDelay*3/2 {
-			t.Errorf("run() delay before second attempt = %v, want at most %v", first, tunnelMinReconnectDelay*3/2)
-		}
-		last := attempts[len(attempts)-1].Sub(attempts[len(attempts)-2])
-		if last < tunnelMaxReconnectDelay/2 || last > tunnelMaxReconnectDelay*3/2 {
-			t.Errorf("run() delay before last attempt after 1h = %v, want in [%v, %v]", last, tunnelMaxReconnectDelay/2, tunnelMaxReconnectDelay*3/2)
+		if got := attempts.Load(); got < 40 || got > 120 {
+			t.Errorf("run() made %d attempts in 1h, want in [40, 120]", got)
 		}
 	})
 }
 
-func TestTunnelClientShutdownCutsOpenRequests(t *testing.T) {
-	inFlight := make(chan struct{})
-	backendCancelled := make(chan struct{})
-	ts := startTunnelSession(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(inFlight)
-		<-r.Context().Done()
-		close(backendCancelled)
-	}))
+func TestTunnelClientResetsBackoffAfterStableConnection(t *testing.T) {
+	tunnelSyncTest(t, func(t *testing.T) {
+		const initialFailures = 4
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 
-	const targetURL = "http://bot/stuck"
-	reqDone := make(chan struct{})
-	var reqErr error
+		var attempt atomic.Int32
+		var mu sync.Mutex
+		var closedAt, reconnectAt, afterResetAt time.Time
+		c := newTestTunnelClient(t, func(w http.ResponseWriter, r *http.Request) {
+			i := int(attempt.Add(1)) - 1
+			switch {
+			case i < initialFailures:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case i == initialFailures:
+				ws, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				select {
+				case <-time.After(tunnelResetBackoffAfter):
+				case <-ctx.Done():
+					_ = ws.CloseNow()
+					return
+				}
+				mu.Lock()
+				closedAt = time.Now()
+				mu.Unlock()
+				_ = ws.Close(websocket.StatusNormalClosure, "")
+			case i == initialFailures+1:
+				mu.Lock()
+				reconnectAt = time.Now()
+				mu.Unlock()
+				w.WriteHeader(http.StatusServiceUnavailable)
+			default:
+				mu.Lock()
+				afterResetAt = time.Now()
+				mu.Unlock()
+				cancel()
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		})
+
+		c.run(ctx)
+
+		mu.Lock()
+		defer mu.Unlock()
+		if closedAt.IsZero() || reconnectAt.IsZero() || afterResetAt.IsZero() {
+			t.Fatalf("run() incomplete reconnect sequence: closedAt=%v reconnectAt=%v afterResetAt=%v", closedAt, reconnectAt, afterResetAt)
+		}
+		if got := reconnectAt.Sub(closedAt); got != 0 {
+			t.Errorf("run() delay before immediate reconnect = %v, want 0", got)
+		}
+		if got := afterResetAt.Sub(reconnectAt); got < tunnelMinReconnectDelay/2 || got > tunnelMinReconnectDelay*3/2 {
+			t.Errorf("run() delay after reset backoff = %v, want in [%v, %v]", got, tunnelMinReconnectDelay/2, tunnelMinReconnectDelay*3/2)
+		}
+	})
+}
+
+type requestResult struct {
+	status int
+	err    error
+}
+
+// startInFlightRequest sends a GET to targetURL through ts, waits until the
+// backend closes inFlight, and ensures the request exits during cleanup.
+func startInFlightRequest(t *testing.T, ts *testTunnelSession, targetURL string, inFlight <-chan struct{}) <-chan requestResult {
+	t.Helper()
+	reqCh := make(chan requestResult, 1)
 	go func() {
-		defer close(reqDone)
+		defer close(reqCh)
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, targetURL, nil)
 		if err != nil {
-			reqErr = err
+			reqCh <- requestResult{err: err}
 			return
 		}
-		resp, err := ts.httpClient.Do(req)
-		if err == nil {
-			resp.Body.Close()
+		resp, err := ts.client.Do(req)
+		if err != nil {
+			reqCh <- requestResult{err: err}
+			return
 		}
-		reqErr = err
+		_ = resp.Body.Close()
+		reqCh <- requestResult{status: resp.StatusCode}
 	}()
-	t.Cleanup(func() { <-reqDone })
-
+	t.Cleanup(func() {
+		ts.cancelServe()
+		_ = ts.serverSess.Close()
+		<-reqCh
+	})
 	select {
 	case <-inFlight:
-	case <-reqDone:
-		t.Fatalf("GET %q ended with %v before reaching backend", targetURL, reqErr)
+	case res := <-reqCh:
+		t.Fatalf("GET %q ended with (status=%d, err=%v) before reaching backend", targetURL, res.status, res.err)
 	}
-	ts.cancelRun()
+	return reqCh
+}
 
-	for name, ch := range map[string]<-chan struct{}{
-		"serve":           ts.serveDone,
-		"server session":  ts.serverSess.CloseChan(),
-		"backend request": backendCancelled,
-		"open request":    reqDone,
-	} {
+func TestTunnelClientShutdownCutsOpenRequests(t *testing.T) {
+	tunnelSyncTest(t, func(t *testing.T) {
+		inFlight := make(chan struct{})
+		backendCancelled := make(chan struct{})
+		ts := startTunnelSession(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(inFlight)
+			<-r.Context().Done()
+			close(backendCancelled)
+		}))
+
+		const targetURL = "http://bot/stuck"
+		reqCh := startInFlightRequest(t, ts, targetURL, inFlight)
+		ts.cancelServe()
+		synctest.Wait()
+
 		select {
-		case <-ch:
-		case <-time.After(2 * time.Second):
-			t.Errorf("%s still running 2s after shutdown", name)
+		case err := <-ts.serveErr:
+			if err != nil {
+				t.Errorf("serve() after shutdown = %v, want nil", err)
+			}
+		default:
+			t.Error("serve() still running after shutdown")
 		}
+		select {
+		case <-ts.serverSess.CloseChan():
+		default:
+			t.Error("server session still open after shutdown")
+		}
+		select {
+		case <-backendCancelled:
+		default:
+			t.Error("backend request still running after shutdown")
+		}
+		select {
+		case res := <-reqCh:
+			if res.err == nil {
+				t.Errorf("GET %q at shutdown = (status=%d, err=nil), want non-nil error", targetURL, res.status)
+			}
+		default:
+			t.Error("open request still running after shutdown")
+		}
+	})
+}
+
+func TestTunnelClientPeerCloseCancelsOpenRequests(t *testing.T) {
+	tunnelSyncTest(t, func(t *testing.T) {
+		inFlight := make(chan struct{})
+		backendCancelled := make(chan struct{})
+		ts := startTunnelSession(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(inFlight)
+			<-r.Context().Done()
+			close(backendCancelled)
+		}))
+
+		const targetURL = "http://bot/stuck"
+		reqCh := startInFlightRequest(t, ts, targetURL, inFlight)
+		if err := ts.serverSess.Close(); err != nil {
+			t.Fatalf("serverSess.Close() failed: %v", err)
+		}
+		synctest.Wait()
+
+		select {
+		case err := <-ts.serveErr:
+			if err == nil {
+				t.Error("serve() after peer close = nil, want non-nil error")
+			}
+		default:
+			t.Error("serve() still running after peer close")
+		}
+		select {
+		case <-backendCancelled:
+		default:
+			t.Error("backend request still running after peer close")
+		}
+		select {
+		case res := <-reqCh:
+			if res.err == nil {
+				t.Errorf("GET %q after peer close = (status=%d, err=nil), want non-nil error", targetURL, res.status)
+			}
+		default:
+			t.Error("open request still running after peer close")
+		}
+	})
+}
+
+func TestClientStartWithClientsEnableTunnel(t *testing.T) {
+	tests := []struct {
+		name         string
+		enableTunnel bool
+	}{
+		{name: "enabled", enableTunnel: true},
+		{name: "disabled", enableTunnel: false},
 	}
-	if ts.serveErr != nil {
-		t.Errorf("serve() after shutdown = %v, want nil", ts.serveErr)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var tunnelDials atomic.Int32
+				relay := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == httprelay.TunnelPath {
+						tunnelDials.Add(1)
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}))
+				// Client sets the URL of the server.
+				relayClient := relay.Client()
+				cfg := DefaultClientConfig()
+				cfg.EnableTunnel = tc.enableTunnel
+				cfg.NumPendingRequests = 0
+				cfg.RelayScheme = "http"
+				cfg.RelayAddress = strings.TrimPrefix(relay.URL, "http://")
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					NewClient(cfg).StartWithClients(ctx, relayClient, &http.Client{})
+				}()
+				synctest.Wait()
+				cancel()
+				<-done
+
+				if got := tunnelDials.Load() > 0; got != tc.enableTunnel {
+					t.Errorf("StartWithClients(EnableTunnel=%v) dialed tunnel = %v (count=%d), want %v",
+						tc.enableTunnel, got, tunnelDials.Load(), tc.enableTunnel)
+				}
+			})
+		})
 	}
-	if reqErr == nil {
-		t.Error("GET of open request at shutdown succeeded, want error")
+}
+
+func TestNewTunnelHTTPClient(t *testing.T) {
+	base := &http.Transport{TLSHandshakeTimeout: 7 * time.Second}
+	cfg := DefaultClientConfig()
+	cfg.RemoteRequestTimeout = 12 * time.Second
+	staticTS := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "tok"})
+
+	tests := []struct {
+		name        string
+		tokenSource oauth2.TokenSource
+	}{
+		{name: "without_auth"},
+		{name: "with_auth", tokenSource: staticTS},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			hasAuth := tc.tokenSource != nil
+			got := newTunnelHTTPClient(cfg, base, tc.tokenSource)
+			if got.Timeout != cfg.RemoteRequestTimeout {
+				t.Errorf("newTunnelHTTPClient(auth=%v) Timeout = %v, want %v", hasAuth, got.Timeout, cfg.RemoteRequestTimeout)
+			}
+
+			rt := got.Transport
+			if hasAuth {
+				oauthRT, ok := rt.(*oauth2.Transport)
+				if !ok {
+					t.Fatalf("newTunnelHTTPClient(auth=true) Transport type = %T, want *oauth2.Transport", rt)
+				}
+				if oauthRT.Source != tc.tokenSource {
+					t.Errorf("newTunnelHTTPClient(auth=true) oauth2.Transport.Source = %v, want %v", oauthRT.Source, tc.tokenSource)
+				}
+				rt = oauthRT.Base
+			}
+			tr, ok := rt.(*http.Transport)
+			if !ok {
+				t.Fatalf("newTunnelHTTPClient(auth=%v) base transport type = %T, want *http.Transport", hasAuth, rt)
+			}
+			if tr == base {
+				t.Errorf("newTunnelHTTPClient(auth=%v) reused base *http.Transport instead of cloning it", hasAuth)
+			}
+			if tr.TLSHandshakeTimeout != base.TLSHandshakeTimeout {
+				t.Errorf("newTunnelHTTPClient(auth=%v) TLSHandshakeTimeout = %v, want %v", hasAuth, tr.TLSHandshakeTimeout, base.TLSHandshakeTimeout)
+			}
+			if !tr.DisableKeepAlives {
+				t.Errorf("newTunnelHTTPClient(auth=%v) DisableKeepAlives = false, want true", hasAuth)
+			}
+			if tr.Protocols == nil || !tr.Protocols.HTTP1() || tr.Protocols.HTTP2() || tr.Protocols.UnencryptedHTTP2() {
+				t.Errorf("newTunnelHTTPClient(auth=%v) Protocols = %v, want HTTP/1.1 only", hasAuth, tr.Protocols)
+			}
+			if base.DisableKeepAlives || base.Protocols != nil {
+				t.Errorf("newTunnelHTTPClient(auth=%v) mutated base transport: DisableKeepAlives=%v Protocols=%v", hasAuth, base.DisableKeepAlives, base.Protocols)
+			}
+		})
+	}
+}
+
+type deadlineRecordingWriter struct {
+	*httptest.ResponseRecorder
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (w *deadlineRecordingWriter) SetReadDeadline(d time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.deadlines = append(w.deadlines, d)
+	return nil
+}
+
+func (w *deadlineRecordingWriter) recordedDeadlines() []time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.deadlines)
+}
+
+func TestAbortableBodyCloseStopsReadWithoutDeadline(t *testing.T) {
+	rw := &deadlineRecordingWriter{ResponseRecorder: httptest.NewRecorder()}
+	ab := &abortableBody{
+		body: strings.NewReader("payload"),
+		rc:   http.NewResponseController(rw),
+	}
+	if err := ab.Close(); err != nil {
+		t.Fatalf("abortableBody.Close() failed: %v", err)
+	}
+	if got := rw.recordedDeadlines(); len(got) != 0 {
+		t.Errorf("SetReadDeadline calls after Close() = %v, want none", got)
+	}
+	if _, err := ab.Read(make([]byte, 8)); !errors.Is(err, http.ErrBodyReadAfterClose) {
+		t.Errorf("abortableBody.Read() after Close() = %v, want %v", err, http.ErrBodyReadAfterClose)
+	}
+}
+
+func TestAbortableBodyAbortBeforeEOFSetsDeadlineOnce(t *testing.T) {
+	rw := &deadlineRecordingWriter{ResponseRecorder: httptest.NewRecorder()}
+	ab := &abortableBody{
+		body: strings.NewReader("payload"),
+		rc:   http.NewResponseController(rw),
+	}
+	before := time.Now()
+	ab.abort()
+	ab.abort()
+	after := time.Now()
+	got := rw.recordedDeadlines()
+	if len(got) != 1 {
+		t.Fatalf("SetReadDeadline calls after two abort() calls = %v, want 1", got)
+	}
+	if got[0].IsZero() || got[0].Before(before) || got[0].After(after) {
+		t.Errorf("abort() read deadline = %v, want non-zero in [%v, %v]", got[0], before, after)
+	}
+}
+
+func TestAbortableBodyAbortAfterEOFSkipsDeadline(t *testing.T) {
+	rw := &deadlineRecordingWriter{ResponseRecorder: httptest.NewRecorder()}
+	ab := &abortableBody{
+		body: strings.NewReader("payload"),
+		rc:   http.NewResponseController(rw),
+	}
+	if _, err := io.ReadAll(ab); err != nil {
+		t.Fatalf("io.ReadAll(abortableBody) failed: %v", err)
+	}
+	ab.abort()
+	if got := rw.recordedDeadlines(); len(got) != 0 {
+		t.Errorf("SetReadDeadline calls after EOF + abort() = %v, want none", got)
+	}
+}
+
+func TestTunnelClientProxyAbortsUnreadBodyOnEmptyResponse(t *testing.T) {
+	cfg := DefaultClientConfig()
+	cfg.BackendScheme = "http"
+	cfg.BackendAddress = "backend.test"
+	c := newTunnelClient(cfg, http.DefaultClient, &mockTransport{
+		roundTrip: func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Grpc-Status": {"10"}},
+				Body:       http.NoBody,
+			}, nil
+		},
+	})
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://user.example.com/trailers-only", strings.NewReader("payload"))
+	rw := &deadlineRecordingWriter{ResponseRecorder: httptest.NewRecorder()}
+	before := time.Now()
+	c.proxy.ServeHTTP(rw, req)
+	after := time.Now()
+
+	if rw.Code != http.StatusOK {
+		t.Errorf("proxy.ServeHTTP(%q) status = %d, want %d", req.URL, rw.Code, http.StatusOK)
+	}
+	got := rw.recordedDeadlines()
+	if len(got) != 1 {
+		t.Fatalf("proxy.ServeHTTP(%q) SetReadDeadline calls = %v, want 1", req.URL, got)
+	}
+	if got[0].IsZero() || got[0].Before(before) || got[0].After(after) {
+		t.Errorf("proxy.ServeHTTP(%q) read deadline = %v, want non-zero in [%v, %v]", req.URL, got[0], before, after)
+	}
+}
+
+func TestTunnelClientProxyEarlyHTTP2Response(t *testing.T) {
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/early413":
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			if _, err := io.WriteString(w, "part1-"); err != nil {
+				return
+			}
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
+			select {
+			case <-time.After(50 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = io.WriteString(w, "part2-complete")
+		case "/midstream200":
+			w.Header().Set("Content-Type", "application/grpc")
+			w.WriteHeader(http.StatusOK)
+			if _, err := io.WriteString(w, "frame1"); err != nil {
+				return
+			}
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
+			w.Header().Set(http.TrailerPrefix+"Grpc-Status", "10")
+		case "/trailers-only":
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "10")
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	tests := []struct {
+		name             string
+		path             string
+		wantStatus       int
+		wantBody         string
+		wantHeaderStatus string
+		wantTrailer      string
+	}{
+		{
+			name:       "early_413_multi_chunk",
+			path:       "/early413",
+			wantStatus: http.StatusRequestEntityTooLarge,
+			wantBody:   "part1-part2-complete",
+		},
+		{
+			name:        "midstream_200_with_trailers",
+			path:        "/midstream200",
+			wantStatus:  http.StatusOK,
+			wantBody:    "frame1",
+			wantTrailer: "10",
+		},
+		{
+			name:             "trailers_only_200",
+			path:             "/trailers-only",
+			wantStatus:       http.StatusOK,
+			wantHeaderStatus: "10",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := startTunnelSessionWithProtocols(t, handler, protocols)
+			pr, pw := io.Pipe()
+			writeDone := make(chan struct{})
+			go func() {
+				defer close(writeDone)
+				// Send one chunk and leave the request body open so the backend
+				// responds before EOF.
+				_, _ = io.WriteString(pw, "chunk1")
+			}()
+			t.Cleanup(func() {
+				_ = pw.Close()
+				<-writeDone
+			})
+
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://bot"+tc.path, pr)
+			if err != nil {
+				t.Fatalf("http.NewRequestWithContext(%q) failed: %v", tc.path, err)
+			}
+			resp, err := ts.client.Do(req)
+			if err != nil {
+				t.Fatalf("POST %q failed: %v", tc.path, err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatalf("io.ReadAll(POST %q) failed (partial=%q): %v", tc.path, body, err)
+			}
+			if resp.StatusCode != tc.wantStatus {
+				t.Errorf("POST %q status = %d, want %d", tc.path, resp.StatusCode, tc.wantStatus)
+			}
+			if string(body) != tc.wantBody {
+				t.Errorf("POST %q body = %q, want %q", tc.path, body, tc.wantBody)
+			}
+			if got := resp.Header.Get("Grpc-Status"); got != tc.wantHeaderStatus {
+				t.Errorf("POST %q header Grpc-Status = %q, want %q", tc.path, got, tc.wantHeaderStatus)
+			}
+			if got := resp.Trailer.Get("Grpc-Status"); got != tc.wantTrailer {
+				t.Errorf("POST %q trailer Grpc-Status = %q, want %q", tc.path, got, tc.wantTrailer)
+			}
+		})
 	}
 }

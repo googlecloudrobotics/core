@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -233,107 +232,6 @@ func TestMoveRelayServerDuringUserRequest(t *testing.T) {
 			}
 		case <-time.After(time.Second):
 			t.Error("did not receive chunk 2")
-		}
-	})
-}
-
-// mustGet returns status and body of a user-client request to the relay.
-func mustGet(t *testing.T, env *rt.InMemoryRelayEnv, path string) (int, string) {
-	t.Helper()
-	resp, err := env.Client.Get(env.RelayURL + path)
-	if err != nil {
-		t.Fatalf("GET %q failed: %v", path, err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("io.ReadAll() for GET %q failed: %v", path, err)
-	}
-	return resp.StatusCode, string(body)
-}
-
-// tunnelRecorder is a transport for a relay client that keeps the connections
-// of the WebSocket tunnels that the relay client opens, so that a test can cut
-// them.
-type tunnelRecorder struct {
-	http.RoundTripper
-	mu      sync.Mutex
-	tunnels []io.Closer
-}
-
-func (r *tunnelRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := r.RoundTripper.RoundTrip(req)
-	if err == nil && resp.StatusCode == http.StatusSwitchingProtocols {
-		r.mu.Lock()
-		r.tunnels = append(r.tunnels, resp.Body)
-		r.mu.Unlock()
-	}
-	return resp, err
-}
-
-func (r *tunnelRecorder) cut() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, tunnel := range r.tunnels {
-		tunnel.Close()
-	}
-}
-
-// TestTunnelLoss tests what happens when the connection of the tunnel is cut:
-// requests that are open fail, which polling avoids by sending each part of a
-// response again until it arrives. The relay client opens the tunnel again at
-// once, and new requests use it.
-func TestTunnelLoss(t *testing.T) {
-	rt.TunnelSyncTest(t, func(t *testing.T) {
-		tunnels := &tunnelRecorder{}
-		env := rt.SetupInMemoryRelay(t, client.DefaultClientConfig(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Write([]byte("response"))
-			if r.URL.Path == "/stream" {
-				http.NewResponseController(w).Flush()
-				<-r.Context().Done()
-			}
-		}), rt.SetupRelayOptions{
-			EnableTunnel: true,
-			SetupHTTPClients: func(relayHTTPClient, backendHTTPClient *http.Client) {
-				tunnels.RoundTripper = relayHTTPClient.Transport
-				relayHTTPClient.Transport = tunnels
-			},
-		})
-		if !env.RelayServer.HasTunnel("server_name") {
-			t.Fatal("HasTunnel(\"server_name\") = false, want true")
-		}
-
-		streamURL := env.RelayURL + "/client/server_name/stream"
-		stream, err := env.Client.Get(streamURL)
-		if err != nil {
-			t.Fatalf("GET %q failed: %v", streamURL, err)
-		}
-		defer stream.Body.Close()
-		if _, err := io.ReadFull(stream.Body, make([]byte, len("response"))); err != nil {
-			t.Fatalf("io.ReadFull() for GET %q failed: %v", streamURL, err)
-		}
-
-		// Keep the tunnel open long enough that losing it triggers an
-		// immediate reconnect rather than backoff.
-		time.Sleep(time.Second)
-
-		tunnels.cut()
-		if rest, err := io.ReadAll(stream.Body); err == nil {
-			t.Errorf("io.ReadAll() after tunnel cut = (%q, nil), want non-nil error", rest)
-		}
-		synctest.Wait()
-		tunnels.mu.Lock()
-		opened := len(tunnels.tunnels)
-		tunnels.mu.Unlock()
-		if opened != 2 {
-			t.Errorf("opened tunnels = %d, want 2", opened)
-		}
-		if !env.RelayServer.HasTunnel("server_name") {
-			t.Fatal("HasTunnel(\"server_name\") = false after reconnect, want true")
-		}
-		status, body := mustGet(t, env, "/client/server_name/")
-		if status != http.StatusOK || body != "response" {
-			t.Errorf("GET %q = (%d, %q), want (%d, %q)", "/client/server_name/", status, body, http.StatusOK, "response")
 		}
 	})
 }

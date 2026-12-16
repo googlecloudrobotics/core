@@ -164,7 +164,6 @@ type Client struct {
 	config ClientConfig
 	wg     sync.WaitGroup
 	tracer trace.Tracer
-	tunnel *tunnelClient
 }
 
 func NewClient(config ClientConfig) *Client {
@@ -179,9 +178,14 @@ func NewClient(config ClientConfig) *Client {
 }
 
 func (c *Client) Start(ctx context.Context) {
-	var err error
+	baseTransport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || baseTransport == nil {
+		slog.ErrorContext(ctx, "Unexpected http.DefaultTransport type",
+			slog.String("Type", fmt.Sprintf("%T", http.DefaultTransport)))
+		os.Exit(1)
+	}
 
-	remoteTransport := http.DefaultTransport.(*http.Transport).Clone()
+	remoteTransport := baseTransport.Clone()
 	remoteTransport.MaxIdleConns = c.config.MaxIdleConnsPerHost
 	remoteTransport.MaxIdleConnsPerHost = c.config.MaxIdleConnsPerHost
 	remoteTransport.IdleConnTimeout = c.config.IdleConnTimeout
@@ -189,17 +193,26 @@ func (c *Client) Start(ctx context.Context) {
 	if err == nil {
 		http2Trans.ReadIdleTimeout = c.config.ReadIdleTimeout
 	}
-	remote := &http.Client{Transport: remoteTransport}
 
+	var tokenSource oauth2.TokenSource
+	remote := &http.Client{
+		Transport: remoteTransport,
+		Timeout:   c.config.RemoteRequestTimeout,
+	}
 	if !c.config.DisableAuthForRemote {
-		ctx := context.WithValue(ctx, oauth2.HTTPClient, remote)
+		// Pass remote with Timeout already set: oauth2.Transport calls
+		// TokenSource.Token without the caller's request context, so token
+		// refreshes would otherwise have no timeout.
+		authCtx := context.WithValue(ctx, oauth2.HTTPClient, remote)
 		scope := "https://www.googleapis.com/auth/cloud-platform.read-only"
-		if remote, err = google.DefaultClient(ctx, scope); err != nil {
-			slog.Error("unable to set up credentials for relay-server authentication", ilog.Err(err))
+		ts, err := google.DefaultTokenSource(authCtx, scope)
+		if err != nil {
+			slog.ErrorContext(ctx, "Unable to set up credentials for relay-server authentication", ilog.Err(err))
 			os.Exit(1)
 		}
+		tokenSource = oauth2.ReuseTokenSource(nil, ts)
+		remote = oauth2.NewClient(authCtx, tokenSource)
 	}
-	remote.Timeout = c.config.RemoteRequestTimeout
 
 	var tlsConfig *tls.Config
 	if c.config.RootCAFile != "" {
@@ -284,27 +297,25 @@ func (c *Client) Start(ctx context.Context) {
 		Transport: otelhttp.NewTransport(transport, transportOpts...),
 	}
 
+	var tunnelRemote *http.Client
 	if c.config.EnableTunnel {
-		tunnelHTTPClient, err := newTunnelHTTPClient(ctx, c.config)
-		if err != nil {
-			slog.Error("unable to set up credentials for the WebSocket tunnel to the relay server", ilog.Err(err))
-			os.Exit(1)
-		}
-		c.tunnel = newTunnelClient(c.config, tunnelHTTPClient, local.Transport)
+		tunnelRemote = newTunnelHTTPClient(c.config, baseTransport, tokenSource)
 	}
 
-	c.StartWithClients(ctx, remote, local)
+	c.startWithClients(ctx, remote, tunnelRemote, local)
 }
 
+// StartWithClients starts the client with caller-supplied HTTP clients. When
+// EnableTunnel is set, remote must speak HTTP/1.1.
 func (c *Client) StartWithClients(ctx context.Context, remote, local *http.Client) {
-	if c.tunnel == nil && c.config.EnableTunnel {
-		// Start sets a client that speaks HTTP/1.1. A caller that brings its
-		// own clients has to make sure that remote does.
-		c.tunnel = newTunnelClient(c.config, remote, local.Transport)
-	}
-	if c.tunnel != nil {
+	c.startWithClients(ctx, remote, remote, local)
+}
+
+func (c *Client) startWithClients(ctx context.Context, remote, tunnelRemote, local *http.Client) {
+	if c.config.EnableTunnel {
+		tunnel := newTunnelClient(c.config, tunnelRemote, local.Transport)
 		c.wg.Go(func() {
-			c.tunnel.run(ctx)
+			tunnel.run(ctx)
 		})
 	}
 	for i := 0; i < c.config.NumPendingRequests; i++ {
@@ -600,7 +611,7 @@ func (c *Client) postTextResponse(remote *http.Client, id string, status int, me
 		Eof:  proto.Bool(true),
 	}
 	if err := c.postResponse(remote, resp); err != nil {
-		slog.Error("Failed to post error response to relay",
+		slog.Error("Failed to post response to relay",
 			slog.String("ID", *resp.Id), ilog.Err(err))
 	}
 }
@@ -692,11 +703,10 @@ func (c *Client) handleRequest(ctx context.Context, remote *http.Client, local *
 	ts := time.Now()
 	id := *pbreq.Id
 	if c.isOwnTunnelRequest(pbreq) {
-		// A relay server from before the WebSocket tunnel has no handler for
-		// the tunnel path. It takes the attempt to open the tunnel for a user
-		// request to the backend that X-Server-Name names, which is this
-		// client, and hands it out on a poll. Refuse it here instead of
-		// sending it to the backend.
+		// Older relay servers have no handler for the tunnel path and forward
+		// the handshake as a normal request to the backend named by
+		// X-Server-Name (this client). Refuse it here instead of sending it to
+		// the backend.
 		c.postTextResponse(remote, id, http.StatusNotFound, "the relay server has no WebSocket tunnel")
 		return
 	}
