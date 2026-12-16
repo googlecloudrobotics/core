@@ -89,6 +89,14 @@ type Config struct {
 	// EnableTunnel lets relay clients connect over a WebSocket yamux tunnel.
 	// Without it they fall back to HTTP polling.
 	EnableTunnel bool
+	// TunnelWaitTimeout bounds how long user requests wait for a WebSocket
+	// tunnel to appear after a disconnect or during TunnelStartupWaitWindow
+	// (<= 0 disables waiting).
+	TunnelWaitTimeout time.Duration
+	// TunnelStartupWaitWindow is how long after server start a fresh server
+	// waits for never-seen relay clients when TunnelWaitTimeout > 0
+	// (<= 0 disables startup waiting).
+	TunnelStartupWaitWindow time.Duration
 }
 
 type Server struct {
@@ -119,7 +127,7 @@ func NewServer(conf Config) *Server {
 		conf:   conf,
 		b:      newBroker(),
 		tracer: tracer,
-		tunnel: newTunnelServer(),
+		tunnel: newTunnelServer(conf),
 	}
 	return s
 }
@@ -405,10 +413,16 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 	span.SetAttributes(serverNameAttr)
 	trace.SpanFromContext(r.Context()).SetAttributes(serverNameAttr)
 
-	if sess := s.tunnel.session(backendCtx.ServerName); sess != nil {
-		s.tunnel.proxyRequest(ctx, w, r, *backendCtx, sess)
-		recordGRPCStatus(w.Header(), span, trace.SpanFromContext(r.Context()))
-		return
+	if s.conf.EnableTunnel {
+		if sess := s.tunnel.acquireOrWaitSession(ctx, backendCtx.ServerName); sess != nil {
+			s.tunnel.proxyRequest(ctx, w, r, *backendCtx, sess)
+			recordGRPCStatus(w.Header(), span, trace.SpanFromContext(r.Context()))
+			return
+		}
+		if ctx.Err() != nil || s.tunnel.isDraining() {
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return
+		}
 	}
 
 	body, err := s.readRequestBody(ctx, r)
@@ -700,7 +714,9 @@ func (s *Server) StartReaper(ctx context.Context) {
 		case t := <-ticker.C:
 			s.b.ReapInactiveRequests(t.Add(-1 * s.conf.InactiveRequestTimeout))
 			// Reap backends that have been inactive for InactiveBackendTimeout.
-			s.b.ReapInactiveBackends(t.Add(-1 * s.conf.InactiveBackendTimeout))
+			cutoff := t.Add(-s.conf.InactiveBackendTimeout)
+			s.b.ReapInactiveBackends(cutoff)
+			s.tunnel.reapSeen(cutoff)
 		}
 	}
 }
