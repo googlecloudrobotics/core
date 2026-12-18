@@ -22,7 +22,7 @@ DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 BUCKET_URI=${BUCKET_URI:-"https://storage.googleapis.com/cloud-robotics-releases"}
 GCP_PROJECT_ID="$1"
 
-function fetch_from_bucket {
+function fetch_uri {
   local uri="$1"
   if [[ "${uri}" == gs://* ]]; then
     gcloud storage cat "${uri}"
