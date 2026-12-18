@@ -177,22 +177,208 @@ assert_contains "${out}" "dropInput: true" "explicit dropInput true"
 assert_not_contains "${out}" "keepInput: true" "dropInput must not inject keepInput"
 echo "PASS: drop-input-true"
 
-# 5. Negative guardrails.
-cat > "${TMPDIR_TEST}/bad-replicas.yaml" <<'EOF'
+# 5. Native Operator HPA & PDB across vminsert, vmselect, vmagent-vmc, and vmagent-central.
+cat > "${TMPDIR_TEST}/hpa-all.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmcluster:
+  spec:
+    vminsert:
+      hpa:
+        minReplicas: 2
+        maxReplicas: 10
+        metrics:
+          - type: Resource
+            resource:
+              name: cpu
+              target:
+                type: Utilization
+                averageUtilization: 70
+      podDisruptionBudget:
+        minAvailable: 1
+    vmselect:
+      hpa:
+        minReplicas: 2
+        maxReplicas: 8
+        metrics:
+          - type: Resource
+            resource:
+              name: cpu
+              target:
+                type: Utilization
+                averageUtilization: 70
+      podDisruptionBudget:
+        minAvailable: 1
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+      metrics:
+        - type: Resource
+          resource:
+            name: cpu
+            target:
+              type: Utilization
+              averageUtilization: 75
+vmagentCentral:
+  statefulMode: false
+  hpa:
+    minReplicas: 2
+    maxReplicas: 10
+    metrics:
+      - type: Resource
+        resource:
+          name: cpu
+          target:
+            type: Utilization
+            averageUtilization: 70
+  podDisruptionBudget:
+    minAvailable: 1
+EOF
+out="$(render_ok hpa-all "${TMPDIR_TEST}/hpa-all.yaml")"
+assert_contains "${out}" "maxReplicas: 10" "vminsert/central hpa"
+assert_contains "${out}" "maxReplicas: 8" "vmselect hpa"
+assert_contains "${out}" "maxReplicas: 4" "vmagent-vmc hpa"
+assert_contains "${out}" "shardCount: 1" "vmagent-vmc init shardCount"
+assert_contains "${out}" "shardCount: 2" "vmagent-central init shardCount"
+assert_contains "${out}" "statefulMode: false" "vmagent-central stateless HPA"
+assert_contains "${out}" "terminationGracePeriodSeconds: 60" "vmagent-central default drain grace period"
+assert_contains "${out}" "minAvailable: 1" "PDBs"
+assert_contains "${out}" "kind: PodDisruptionBudget" "cross-shard central PDB emitted"
+assert_contains "${out}" "name: vmagent-central" "cross-shard central PDB name"
+assert_contains "${out}" "app.kubernetes.io/instance: central" "cross-shard central PDB selector"
+assert_not_contains "${out}" "shard-num:" "cross-shard central PDB omits shard-num"
+assert_not_contains "${out}" "statefulStorage:" "stateless central omits statefulStorage"
+# Verify VMAgent/central and PodDisruptionBudget/vmagent-central are separate YAML docs and VMAgent/central omits spec.podDisruptionBudget.
+awk 'BEGIN{RS="\n---"} /kind: VMAgent/ && /name: central/ {found_vmagent=1; if (/podDisruptionBudget:/) bad_pdb=1} /kind: PodDisruptionBudget/ && /name: vmagent-central/ {found_pdb=1} END{exit !(found_vmagent && found_pdb && !bad_pdb)}' "${out}" \
+  || fail "hpa-all: expected separate VMAgent/central (without spec.podDisruptionBudget) and PodDisruptionBudget/vmagent-central docs"
+echo "PASS: hpa-all"
+
+# 6. Negative guardrails.
+cat > "${TMPDIR_TEST}/bad-vmstorage-hpa.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmcluster:
+  spec:
+    vmstorage:
+      hpa:
+        minReplicas: 2
+        maxReplicas: 4
+EOF
+render_fail bad-vmstorage-hpa "${TMPDIR_TEST}/bad-vmstorage-hpa.yaml" "vmcluster.spec.vmstorage.hpa is not supported"
+
+cat > "${TMPDIR_TEST}/bad-vmalert-hpa.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmalert:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 2
+EOF
+render_fail bad-vmalert-hpa "${TMPDIR_TEST}/bad-vmalert-hpa.yaml" "vmalert.spec.hpa is not supported"
+
+cat > "${TMPDIR_TEST}/bad-vminsert-hpa-bounds.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmcluster:
+  spec:
+    vminsert:
+      hpa:
+        minReplicas: 4
+        maxReplicas: 2
+EOF
+render_fail bad-vminsert-hpa-bounds "${TMPDIR_TEST}/bad-vminsert-hpa-bounds.yaml" "maxReplicas (2) must be >= minReplicas (4)"
+
+cat > "${TMPDIR_TEST}/bad-vmagent-hpa-and-shards.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    shardCount: 2
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+EOF
+render_fail bad-vmagent-hpa-and-shards "${TMPDIR_TEST}/bad-vmagent-hpa-and-shards.yaml" "do not set both vmagent.spec.hpa and vmagent.spec.shardCount"
+
+cat > "${TMPDIR_TEST}/bad-vmagent-hpa-pdb.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+    podDisruptionBudget:
+      minAvailable: 1
+EOF
+render_fail bad-vmagent-hpa-pdb "${TMPDIR_TEST}/bad-vmagent-hpa-pdb.yaml" "vmagent.spec.podDisruptionBudget cannot be used on sharded/HPA vmagent-vmc"
+
+cat > "${TMPDIR_TEST}/bad-central-hpa-pdb-min1.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagentCentral:
+  statefulMode: false
+  hpa:
+    minReplicas: 1
+    maxReplicas: 4
+  podDisruptionBudget:
+    minAvailable: 1
+EOF
+render_fail bad-central-hpa-pdb-min1 "${TMPDIR_TEST}/bad-central-hpa-pdb-min1.yaml" "minAvailable (1) must be < initial shard count (1)"
+
+cat > "${TMPDIR_TEST}/bad-central-hpa-stateful.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagentCentral:
+  hpa:
+    minReplicas: 2
+    maxReplicas: 4
+EOF
+render_fail bad-central-hpa-stateful "${TMPDIR_TEST}/bad-central-hpa-stateful.yaml" "vmagentCentral.hpa requires vmagentCentral.statefulMode: false"
+
+cat > "${TMPDIR_TEST}/bad-central-hpa-stream-aggr.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagentCentral:
+  statefulMode: false
+  hpa:
+    minReplicas: 2
+    maxReplicas: 4
+  streamAggrConfig:
+    rules:
+      - match: 'foo'
+        interval: 1m
+        outputs: [total]
+EOF
+render_fail bad-central-hpa-stream-aggr "${TMPDIR_TEST}/bad-central-hpa-stream-aggr.yaml" "vmagentCentral.streamAggrConfig cannot be used when vmagent-central scales horizontally"
+
+cat > "${TMPDIR_TEST}/bad-central-replicas-stream-aggr.yaml" <<'EOF'
 domain: example.com
 project: test-project
 vmagentCentral:
   replicaCount: 2
+  streamAggrConfig:
+    rules:
+      - match: 'foo'
+        interval: 1m
+        outputs: [total]
 EOF
-render_fail bad-replicas "${TMPDIR_TEST}/bad-replicas.yaml" "unset vmagentCentral.replicaCount"
+render_fail bad-central-replicas-stream-aggr "${TMPDIR_TEST}/bad-central-replicas-stream-aggr.yaml" "vmagentCentral.streamAggrConfig cannot be used when vmagent-central scales horizontally"
 
-cat > "${TMPDIR_TEST}/bad-shards.yaml" <<'EOF'
+cat > "${TMPDIR_TEST}/bad-central-hpa-and-shards.yaml" <<'EOF'
 domain: example.com
 project: test-project
 vmagentCentral:
+  statefulMode: false
   shardCount: 2
+  hpa:
+    minReplicas: 2
+    maxReplicas: 4
 EOF
-render_fail bad-shards "${TMPDIR_TEST}/bad-shards.yaml" "unset vmagentCentral.shardCount"
+render_fail bad-central-hpa-and-shards "${TMPDIR_TEST}/bad-central-hpa-and-shards.yaml" "do not set both vmagentCentral.hpa and vmagentCentral.shardCount"
 
 cat > "${TMPDIR_TEST}/bad-unknown-key.yaml" <<'EOF'
 domain: example.com
