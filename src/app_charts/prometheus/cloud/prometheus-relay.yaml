@@ -1,3 +1,6 @@
+{{- if and (gt (int .Values.prometheus_relay_server.replicas) 1) (ne (toString .Values.use_gateway) "true") }}
+{{- fail "prometheus_relay_server.replicas > 1 requires use_gateway=true (Envoy Gateway consistent hashing)" }}
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -12,7 +15,7 @@ metadata:
   labels:
     app.kubernetes.io/name: {{ .Chart.Name }}
 spec:
-  replicas: 1
+  replicas: {{ .Values.prometheus_relay_server.replicas }}
   selector:
     matchLabels:
       app: prometheus-relay-server
@@ -45,9 +48,7 @@ spec:
         - name: http
           containerPort: 8080
         resources:
-          requests:
-            memory: "50Mi"
-            cpu: "100m"
+{{- toYaml .Values.prometheus_relay_server.resources | nindent 10 }}
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -122,7 +123,113 @@ spec:
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
+  name: prometheus-relay-client
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+spec:
+  parentRefs:
+  - name: crc-internal-gateway
+    namespace: default
+    sectionName: http
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /apis/core.prometheus-relay/client
+    filters:
+    - type: URLRewrite
+      urlRewrite:
+        path:
+          type: ReplacePrefixMatch
+          replacePrefixMatch: /client
+    backendRefs:
+    - name: prometheus-relay-server
+      port: 80
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: prometheus-relay-client-extension-policy
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: prometheus-relay-client
+  lua:
+  - type: Inline
+    inline: |
+      function envoy_on_request(request_handle)
+        local path = request_handle:headers():get(":path")
+        if path then
+          local server = path:match("^/apis/core.prometheus-relay/client/([^/?#]+)")
+          if server then
+            request_handle:headers():replace("X-Server-Name", server)
+          else
+            request_handle:headers():remove("X-Server-Name")
+          end
+        end
+      end
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: prometheus-relay-client-backend-policy
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+spec:
+  mergeType: StrategicMerge
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: prometheus-relay-client
+  loadBalancer:
+    type: ConsistentHash
+    consistentHash:
+      type: Headers
+      headers:
+      - name: X-Server-Name
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
   name: prometheus-relay-server
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+spec:
+  hostnames:
+  - {{ .Values.domain }}
+  parentRefs:
+  - name: crc-gateway
+    namespace: default
+    sectionName: https
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /apis/core.prometheus-relay/server
+      {{- if .Values.prometheus_relay_server.enableRelayScalingCompat }}
+      headers:
+      - type: RegularExpression
+        name: X-Server-Name
+        value: '.+'
+      {{- end }}
+    filters:
+    - type: URLRewrite
+      urlRewrite:
+        path:
+          type: ReplacePrefixMatch
+          replacePrefixMatch: /server
+    backendRefs:
+    - name: prometheus-relay-server
+      port: 80
+{{- if .Values.prometheus_relay_server.enableRelayScalingCompat }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: prometheus-relay-server-compat
   labels:
     app.kubernetes.io/name: {{ .Chart.Name }}
 spec:
@@ -148,6 +255,175 @@ spec:
       port: 80
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: prometheus-relay-server-compat-extension-policy
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: prometheus-relay-server-compat
+  mergeType: StrategicMerge
+  lua:
+  - type: Inline
+    inline: |
+      local function send_error(request_handle, status, msg)
+        request_handle:respond(
+          {[":status"] = tostring(status), ["content-type"] = "text/plain"},
+          msg
+        )
+      end
+
+      local function url_decode(s)
+        s = s:gsub("+", " ")
+        return (s:gsub("%%(%x%x)", function(h)
+          return string.char(tonumber(h, 16))
+        end))
+      end
+
+      local function parse_query(path)
+        local q = path:match("%?([^#]*)")
+        if not q then return {} end
+        local params = {}
+        for part in q:gmatch("[^&]+") do
+          local k, v = part:match("^([^=]*)=(.*)$")
+          if k then
+            k = url_decode(k)
+            if params[k] == nil then
+              params[k] = url_decode(v)
+            end
+          end
+        end
+        return params
+      end
+
+      local function extract_server(id)
+        if not id then return nil end
+        return id:match("^([%w%-%._~]+):")
+      end
+
+      local function read_varint(s, pos)
+        local val = 0
+        local mult = 1
+        local len = #s
+        for i = 0, 9 do
+          if pos > len then return nil end
+          local b = s:byte(pos)
+          pos = pos + 1
+          if i < 7 then
+            val = val + (b % 128) * mult
+            mult = mult * 128
+          elseif i == 9 and b > 1 then
+            return nil
+          end
+          if b < 128 then return val, pos end
+        end
+        return nil
+      end
+
+      -- Extracts HttpResponse.id (proto2 field 4, length-delimited string).
+      local function extract_response_id(s)
+        local pos = 1
+        local len = #s
+        local id = nil
+        while pos <= len do
+          local tag, next_pos = read_varint(s, pos)
+          if not tag or tag == 0 then return nil end
+          pos = next_pos
+          local wire_type = tag % 8
+          local field_num = math.floor(tag / 8)
+          if field_num == 0 then return nil end
+          if wire_type == 0 then
+            local _, p = read_varint(s, pos)
+            if not p then return nil end
+            pos = p
+          elseif wire_type == 1 then
+            if pos + 7 > len then return nil end
+            pos = pos + 8
+          elseif wire_type == 2 then
+            local flen, p = read_varint(s, pos)
+            if not flen or p + flen - 1 > len then return nil end
+            if field_num == 4 then
+              id = s:sub(p, p + flen - 1)
+            end
+            pos = p + flen
+          elseif wire_type == 5 then
+            if pos + 3 > len then return nil end
+            pos = pos + 4
+          else
+            return nil
+          end
+        end
+        return id
+      end
+
+      function envoy_on_request(request_handle)
+        local path = request_handle:headers():get(":path")
+        if not path then
+          request_handle:logErr("missing :path header")
+          return send_error(request_handle, 400, "missing :path header")
+        end
+
+        local q = parse_query(path)
+        if q["server"] and q["server"] ~= "" then
+          request_handle:headers():replace("X-Server-Name", q["server"])
+          return
+        end
+        if q["id"] and q["id"] ~= "" then
+          local server = extract_server(q["id"])
+          if not server then
+            request_handle:logErr("fail to extract server from id query")
+            return send_error(request_handle, 400, "invalid id query parameter")
+          end
+          request_handle:headers():replace("X-Server-Name", server)
+          return
+        end
+
+        local body = request_handle:body()
+        if not body or body:length() == 0 then
+          request_handle:logErr("missing or empty request body for path " .. path)
+          return send_error(request_handle, 400, "missing request body")
+        end
+
+        local raw = body:getBytes(0, body:length())
+        local id = extract_response_id(raw)
+        local server = extract_server(id)
+        if not server then
+          request_handle:logErr("fail to extract server from request body")
+          return send_error(request_handle, 400, "invalid request body")
+        end
+
+        request_handle:headers():replace("X-Server-Name", server)
+      end
+{{- end }}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: prometheus-relay-server-backend-policy
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+spec:
+  mergeType: StrategicMerge
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: prometheus-relay-server
+  {{- if .Values.prometheus_relay_server.enableRelayScalingCompat }}
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: prometheus-relay-server-compat
+  {{- end }}
+  loadBalancer:
+    type: ConsistentHash
+    consistentHash:
+      type: Headers
+      headers:
+      - name: X-Server-Name
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: SecurityPolicy
 metadata:
   name: prometheus-relay-server-auth
@@ -158,6 +434,11 @@ spec:
   - group: gateway.networking.k8s.io
     kind: HTTPRoute
     name: prometheus-relay-server
+  {{- if .Values.prometheus_relay_server.enableRelayScalingCompat }}
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: prometheus-relay-server-compat
+  {{- end }}
   extAuth:
     contextExtensions:
     - name: robot
