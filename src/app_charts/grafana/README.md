@@ -1,8 +1,6 @@
 # Grafana App
 
-The Grafana app uses the upstream `kube-prometheus-stack` Helm chart (`third_party/kube-prometheus-stack/`) with all non-Grafana backend components disabled. This provides standalone Grafana alongside the maintained Kubernetes monitoring dashboards (`kubernetes-mixin`, `node-exporter-mixin`, etc.).
-
-Similar to `prometheus/`, build-time chart templating inserts pseudo-variables (such as `${GCP_PROJECT_ID}`, `${CLOUD_ROBOTICS_DOMAIN}`, and `${CR_GF_*}`), which are substituted at deploy time in `cloud/grafana-operator.yaml`.
+The Grafana app includes the upstream `kube-prometheus-stack` Helm chart (`third_party/kube-prometheus-stack/`) as a Helm v3 subchart with all non-Grafana backend components disabled in `values-cloud.yaml`. This provides standalone Grafana alongside the maintained Kubernetes monitoring dashboards (`kubernetes-mixin`, `node-exporter-mixin`, etc.) while allowing users to override any upstream chart value directly under `kube-prometheus-stack.*`.
 
 ## Accessing Grafana Locally (Port-Forwarding)
 
