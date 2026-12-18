@@ -148,7 +148,62 @@ assert_contains "${out}" "maxReplicas: 4" "robot hpa maxReplicas"
 assert_contains "${out}" "cpu: 100m" "robot default cpu request for HPA"
 echo "PASS: robot-hpa"
 
-# 3. Negative guardrails: invalid replicaCount/shardCount, hpa conflicts, streamAggr variants.
+# 2b. Native VMAgent HPA + collector-side streamAggrConfig with shardByLabels.
+cat > "${TMPDIR_TEST}/robot-hpa-stream-aggr.yaml" <<'EOF'
+robot:
+  name: robot-aggr
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+      metrics:
+        - type: Resource
+          resource:
+            name: cpu
+            target:
+              type: Utilization
+              averageUtilization: 75
+    extraArgs:
+      promscrape.cluster.shardByLabels: "job,namespace,node"
+    streamAggrConfig:
+      dropInput: false
+      keepInput: false
+      enableWindows: true
+      rules:
+        - match: 'grpc_io_server_completed_rpcs'
+          interval: 30s
+          without: [pod, instance]
+          outputs: [total_prometheus]
+          keep_metric_names: true
+EOF
+out="$(render_ok robot-hpa-stream-aggr "${TMPDIR_TEST}/robot-hpa-stream-aggr.yaml")"
+assert_contains "${out}" "promscrape.cluster.shardByLabels: job,namespace,node" "robot shardByLabels"
+assert_contains "${out}" "streamAggrConfig:" "robot streamAggrConfig"
+assert_contains "${out}" "total_prometheus" "robot streamAggr output"
+assert_contains "${out}" "enableWindows: true" "robot streamAggr enableWindows"
+echo "PASS: robot-hpa-stream-aggr"
+
+# 2c. Single-shard robot streamAggrConfig works without shardByLabels.
+cat > "${TMPDIR_TEST}/robot-single-stream-aggr.yaml" <<'EOF'
+robot:
+  name: robot-single
+vmagent:
+  spec:
+    streamAggrConfig:
+      dropInput: false
+      keepInput: false
+      rules:
+        - match: 'grpc_io_server_completed_rpcs'
+          interval: 30s
+          without: [pod, instance]
+          outputs: [total_prometheus]
+EOF
+out="$(render_ok robot-single-stream-aggr "${TMPDIR_TEST}/robot-single-stream-aggr.yaml")"
+assert_contains "${out}" "streamAggrConfig:" "robot single-shard streamAggrConfig"
+echo "PASS: robot-single-stream-aggr"
+
+# 3. Negative guardrails: invalid replicaCount/shardCount, hpa conflicts, streamAggr sharding guardrails.
 cat > "${TMPDIR_TEST}/bad-hpa-pdb.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:
@@ -197,33 +252,61 @@ vmagent:
 EOF
 render_fail bad-hpa-bounds "${TMPDIR_TEST}/bad-hpa-bounds.yaml" "maxReplicas (2) must be >= minReplicas (4)"
 
-cat > "${TMPDIR_TEST}/bad-stream-spec.yaml" <<'EOF'
+cat > "${TMPDIR_TEST}/bad-hpa-stream-spec.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:
   spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
     streamAggrConfig:
-      rules: []
+      rules:
+        - match: 'foo'
+          interval: 30s
+          outputs: [total_prometheus]
 EOF
-render_fail bad-stream-spec "${TMPDIR_TEST}/bad-stream-spec.yaml" "stream aggregation runs on the central cloud vmagent"
+render_fail bad-hpa-stream-spec "${TMPDIR_TEST}/bad-hpa-stream-spec.yaml" 'requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]'
 
-cat > "${TMPDIR_TEST}/bad-stream-arg.yaml" <<'EOF'
+cat > "${TMPDIR_TEST}/bad-hpa-stream-arg.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:
   spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
     extraArgs:
       remoteWrite.streamAggr.config: /etc/aggr.yaml
 EOF
-render_fail bad-stream-arg "${TMPDIR_TEST}/bad-stream-arg.yaml" "not allowed on robots"
+render_fail bad-hpa-stream-arg "${TMPDIR_TEST}/bad-hpa-stream-arg.yaml" 'requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]'
 
-cat > "${TMPDIR_TEST}/bad-stream-rw.yaml" <<'EOF'
+cat > "${TMPDIR_TEST}/bad-hpa-stream-rw.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:
   spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
     remoteWrite:
       - url: https://example.com/write
         streamAggrConfig:
-          rules: []
+          rules:
+            - match: 'foo'
+              interval: 30s
+              outputs: [total_prometheus]
 EOF
-render_fail bad-stream-rw "${TMPDIR_TEST}/bad-stream-rw.yaml" "remoteWrite[0].streamAggrConfig is not allowed on robots"
+render_fail bad-hpa-stream-rw "${TMPDIR_TEST}/bad-hpa-stream-rw.yaml" 'requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]'
+
+cat > "${TMPDIR_TEST}/bad-replicas-stream.yaml" <<'EOF'
+robot: {name: r1}
+vmagent:
+  spec:
+    replicaCount: 2
+    streamAggrConfig:
+      rules:
+        - match: 'foo'
+          interval: 30s
+          outputs: [total_prometheus]
+EOF
+render_fail bad-replicas-stream "${TMPDIR_TEST}/bad-replicas-stream.yaml" "vmagent stream aggregation cannot be used with vmagent.spec.replicaCount > 1"
 
 echo "ALL ROBOTMETRICS RENDER TESTS PASSED"

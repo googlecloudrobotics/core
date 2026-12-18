@@ -42,9 +42,10 @@ See the [architecture diagram](../README.md#unified-architecture-diagram) for th
 * `hpa` and `podDisruptionBudget`: optional native VictoriaMetrics Operator HPA (scales `spec.shardCount`) and PDB. Enabling `hpa` requires `statefulMode: false` and no `streamAggrConfig` (stream aggregation requires a single `vmagent-central` replica). Native `hpa` and `podDisruptionBudget` are also supported on `vmagent.spec`, `vmcluster.spec.vminsert`, and `vmcluster.spec.vmselect`.
 * The UI is at `<domain>/victoriametrics/cloud/vmagent-central/`. The legacy `/victoriametrics/robots/...` URLs redirect to `/victoriametrics/cloud/...` (`/victoriametrics/robots/vmagent/...` goes to `/victoriametrics/cloud/vmagent-central/...` when `vmagent-central` is enabled).
 
-### vmagent-vmc remote write target
+### vmagent-vmc remote write target & collector-side stream aggregation
 
-`victoriametrics_cloudmetrics_remote_write_url` overrides where `vmagent-vmc` writes. Empty (default) means `vmagent-central` when it is enabled, otherwise `vminsert-vmc`.
+* `victoriametrics_cloudmetrics_remote_write_url` overrides where `vmagent-vmc` writes. Empty (default) means `vmagent-central` when it is enabled, otherwise `vminsert-vmc`.
+* `vmagent.spec.inlineRelabelConfig` and `vmagent.spec.streamAggrConfig`: optional collector-side relabeling (`-remoteWrite.relabelConfig`) and stream aggregation (`-remoteWrite.streamAggr.config`) on `vmagent-vmc` (keeps `vmagent-central` stateless and horizontally autoscalable). When `streamAggrConfig` is enabled together with `hpa` (`maxReplicas > 1`) or `shardCount > 1`, `vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]` (e.g. `"job,namespace,node"`) is required so multi-pod services stay on one shard and cannot emit colliding aggregates. `replicaCount > 1` is disallowed with `streamAggrConfig`.
 
 ### Rule selection
 

@@ -76,6 +76,8 @@ vmagent:
     tolerations: []
     hpa: {}
     podDisruptionBudget: {}
+    inlineRelabelConfig: []
+    streamAggrConfig: {}
     serviceScrapeSelector: {}
     serviceScrapeNamespaceSelector: {}
     podScrapeSelector: {}

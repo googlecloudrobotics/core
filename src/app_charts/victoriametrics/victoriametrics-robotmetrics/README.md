@@ -25,13 +25,14 @@ Robot metrics are queried in the cloudmetrics vmcluster, filtered by the `robot`
 
 * `vmagent.spec.remoteWrite` (or `victoriametrics_robotmetrics_remote_write_url`): the cloud write route, e.g. `https://www.endpoints.<project>.cloud.goog/victoriametrics-robotmetrics-write/api/v1/write`, plus the auth sidecars and volumes (`vmagent.spec.containers`, `initContainers`, `volumes`, `volumeMounts`).
 * `vmagent.spec.inlineRelabelConfig`: baseline relabeling applied to everything the robot sends (`-remoteWrite.relabelConfig`).
+* `vmagent.spec.streamAggrConfig`: optional intra-robot collector-side stream aggregation (`-remoteWrite.streamAggr.config`). Note that `externalLabels` (`robot`, `cluster`, `project_id`) are applied *after* stream aggregation, so each robot keeps its own identity without cross-robot collisions.
 * `vmagent.spec.externalLabels`: `robot` and `cluster` are set from `robot.name`.
 * Scrape selectors, `extraArgs`, `resources`, `hpa`, `podDisruptionBudget`, `nodeSelector`, `tolerations`, `prometheus-node-exporter.*`, and `metricsServer.*` (`enabled` defaults to `true`, `kubeletInsecureTls` defaults to `true`).
 
 The chart refuses to render:
 
 * both `vmagent.spec.hpa` and `vmagent.spec.shardCount` together, or invalid replica/shard/HPA bounds;
-* stream aggregation on the robot (`vmagent.spec.streamAggrConfig`, `streamAggr*` extraArgs, or `streamAggrConfig` on any `vmagent.spec.remoteWrite[]` / `vmagent.additionalRemoteWrites[]` entry). Aggregation runs on `vmagent-central` in the cloud.
+* `vmagent.spec.streamAggrConfig` (or `streamAggr*` flags / per-`remoteWrite` `streamAggrConfig`) with `replicaCount > 1`, or with sharding/HPA (`maxReplicas > 1` or `shardCount > 1`) unless `vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]` is set (e.g. `"job,namespace,node"`).
 
 ## Build
 
