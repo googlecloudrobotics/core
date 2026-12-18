@@ -1,10 +1,22 @@
 {{/*
-Shared helpers for vmagent-central and write-route backend resolution.
+Shared helpers for primary/secondary region mode, vmagent-central, and write-route backend resolution.
 */}}
 
-{{- define "victoriametrics-cloudmetrics.centralEnabled" -}}
+{{- define "victoriametrics-cloudmetrics.isSecondary" -}}
+{{- if and (hasKey .Values "is_primary_region") (eq (toString .Values.is_primary_region) "false") -}}true{{- end -}}
+{{- end -}}
+
+{{- define "victoriametrics-cloudmetrics.mcsExportEnabled" -}}
+{{- if and (not (include "victoriametrics-cloudmetrics.isSecondary" .)) (eq (toString (.Values.has_additional_regions | default "")) "true") -}}true{{- end -}}
+{{- end -}}
+
+{{- define "victoriametrics-cloudmetrics.centralConfigured" -}}
 {{- $central := .Values.vmagentCentral | default dict -}}
 {{- if or (not (hasKey $central "enabled")) $central.enabled -}}true{{- end -}}
+{{- end -}}
+
+{{- define "victoriametrics-cloudmetrics.centralEnabled" -}}
+{{- if and (not (include "victoriametrics-cloudmetrics.isSecondary" .)) (include "victoriametrics-cloudmetrics.centralConfigured" .) -}}true{{- end -}}
 {{- end -}}
 
 {{- define "victoriametrics-cloudmetrics.centralPort" -}}
@@ -23,7 +35,7 @@ Shared helpers for vmagent-central and write-route backend resolution.
 {{- end -}}
 
 {{- define "victoriametrics-cloudmetrics.writeTargetService" -}}
-{{- if include "victoriametrics-cloudmetrics.centralEnabled" . -}}
+{{- if include "victoriametrics-cloudmetrics.centralConfigured" . -}}
 vmagent-central
 {{- else -}}
 vminsert-vmc
@@ -31,7 +43,7 @@ vminsert-vmc
 {{- end -}}
 
 {{- define "victoriametrics-cloudmetrics.writeTargetPort" -}}
-{{- if include "victoriametrics-cloudmetrics.centralEnabled" . -}}
+{{- if include "victoriametrics-cloudmetrics.centralConfigured" . -}}
 {{- include "victoriametrics-cloudmetrics.centralPort" . -}}
 {{- else -}}
 {{- include "victoriametrics-cloudmetrics.vminsertPort" . -}}
@@ -39,7 +51,7 @@ vminsert-vmc
 {{- end -}}
 
 {{- define "victoriametrics-cloudmetrics.writeTargetPathPrefix" -}}
-{{- if include "victoriametrics-cloudmetrics.centralEnabled" . -}}
+{{- if include "victoriametrics-cloudmetrics.centralConfigured" . -}}
 {{- printf "%s/" (include "victoriametrics-cloudmetrics.centralPathPrefix" .) -}}
 {{- else -}}
 /insert/0/prometheus/
