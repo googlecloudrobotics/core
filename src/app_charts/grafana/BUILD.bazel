@@ -13,9 +13,8 @@ app_chart(
 
 app(
     name = "grafana",
-    charts = [
-        ":grafana-cloud",
-    ],
+    cloud_chart = ":grafana-cloud",
+    cloud_remote = True,
     repository = "oci://us-docker.pkg.dev/cloud-robotics-releases/charts",
     visibility = ["//visibility:public"],
 )
