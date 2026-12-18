@@ -28,27 +28,38 @@ jobs:
   create_release:
     runs-on: ubuntu-26.04
     steps:
-      # Check out repo at specified commit, or latest green postsubmit commit on the main branch.
-      # The SHA is written by integration_test.sh to a public GCS object.
-      - name: Get latest passing commit
+      - name: Auth (read latest-sha)
+        id: auth-sha
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # tag=v3.0.0
+        with:
+          create_credentials_file: false
+          service_account: "github-automation-bot@gha-crc-prod.iam.gserviceaccount.com"
+          workload_identity_provider: "projects/695270090783/locations/global/workloadIdentityPools/github-automation/providers/crc-prod"
+
+      # Check out specified commit, or latest green postsubmit commit on main.
+      # The SHA is written by integration_test.sh to gs://robco-ci-binary-builds/latest-sha.
+      - name: Get and checkout latest passing commit
         id: latest-green
         run: |
           set -euo pipefail
           sha="${{ inputs.commit }}"
           if [[ -z "${sha}" ]]; then
-            sha=$(curl --fail-with-body -sS --retry 5 --retry-all-errors \
-              "https://storage.googleapis.com/robco-ci-binary-builds/latest-sha")
+            sha=$(gcloud storage cat "gs://robco-ci-binary-builds/latest-sha")
             sha=$(tr -d '[:space:]' <<< "$sha")
           fi
           if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Invalid latest green SHA: '${sha}'"
             exit 1
           fi
-          echo "latest_green=$sha" >> $GITHUB_OUTPUT
+          git fetch --depth=1 origin "$sha"
+          git checkout --detach "$sha"
+          echo "latest_green=$sha" >> "$GITHUB_OUTPUT"
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag=v7.0.1
         with:
           ref: ${{ steps.latest-green.outputs.latest_green }}
+
       - name: Auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # tag=v3.0.0
         with:
