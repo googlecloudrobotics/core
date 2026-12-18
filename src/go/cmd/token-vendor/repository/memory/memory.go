@@ -17,6 +17,7 @@ package memory
 import (
 	"context"
 	"log/slog"
+	"sync"
 
 	"github.com/googlecloudrobotics/core/src/go/cmd/token-vendor/repository"
 )
@@ -26,6 +27,8 @@ import (
 type MemoryRepository struct {
 	keys map[string]string
 	opts map[string]repository.KeyOptions
+
+	mu sync.Mutex
 }
 
 func NewMemoryRepository(ctx context.Context) (*MemoryRepository, error) {
@@ -35,15 +38,24 @@ func NewMemoryRepository(ctx context.Context) (*MemoryRepository, error) {
 	}, nil
 }
 
-// PublishKey stores the public key. opts are ignored, as there are no Robot
-// CRs to own keys in memory.
+// PublishKey stores the public key and optionally updates key options.
+// RobotName is ignored, as there are no Robot CRs to own keys in memory.
 func (m *MemoryRepository) PublishKey(ctx context.Context, deviceID, publicKey string, opts repository.PublishOptions) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	slog.Debug("PublishKey", slog.String("DeviceID", deviceID), slog.String("PublicKey", publicKey))
 	m.keys[deviceID] = publicKey
+	if opts.KeyOptions != nil {
+		m.opts[deviceID] = *opts.KeyOptions
+	}
 	return nil
 }
 
 func (m *MemoryRepository) LookupKey(ctx context.Context, deviceID string) (*repository.Key, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	slog.Debug("LookupKey", slog.String("DeviceID", deviceID))
 	// key not found does not need to be an error
 	k, found := m.keys[deviceID]
@@ -58,6 +70,9 @@ func (m *MemoryRepository) LookupKey(ctx context.Context, deviceID string) (*rep
 }
 
 func (m *MemoryRepository) ConfigureKey(ctx context.Context, deviceID string, opts repository.KeyOptions) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	m.opts[deviceID] = opts
 	return nil
 }

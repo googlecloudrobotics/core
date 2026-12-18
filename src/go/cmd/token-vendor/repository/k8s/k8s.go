@@ -361,26 +361,34 @@ func (k *K8sRepository) LookupKey(ctx context.Context, deviceID string) (*reposi
 // PublishKey sets or updates a public key for a given device identifier.
 //
 // If the configmap for a device does not exist yet it is created. If it exists
-// already the public key section of the configmap is updated.
+// already the existing configmap is updated in place, preserving unrelated
+// data, labels, and annotations (and preserving service account annotations
+// when opts.KeyOptions is nil).
 //
 // The configmap is owned by the Robot CR named by opts.RobotName (or else the
 // one derived from the device ID), so that it's deleted along with the Robot.
 // If the Robot CR doesn't exist yet, the owner is set once it's created.
 func (k *K8sRepository) PublishKey(ctx context.Context, deviceID, publicKey string, opts repository.PublishOptions) error {
 	slog.DebugContext(ctx, "publishing key", slog.String("DeviceID", deviceID), slog.String("RobotName", opts.RobotName))
+	if _, exists, err := k.cmInformer.GetStore().GetByKey(k.ns + "/" + deviceID); err == nil && exists {
+		err := k.updateKey(ctx, deviceID, publicKey, opts)
+		if err == nil || !kerrors.IsNotFound(err) {
+			return err
+		}
+	}
 	robotName := opts.RobotName
 	if robotName == "" {
 		robotName = robotNameFromDeviceID(deviceID)
 	}
 	ownerRef := k.matchingRobotOwnerRef(ctx, robotName)
-	cm, err := createPubKeyDeviceConfig(deviceID, k.ns, publicKey, opts.RobotName, ownerRef)
+	cm, err := createPubKeyDeviceConfig(deviceID, k.ns, publicKey, opts, ownerRef)
 	if err != nil {
 		return fmt.Errorf("failed to init device configmap %q/%q: %w", k.ns, deviceID, err)
 	}
-	_, err = k.kcl.CoreV1().ConfigMaps(k.ns).Create(ctx, cm, metav1.CreateOptions{})
+	created, err := k.kcl.CoreV1().ConfigMaps(k.ns).Create(ctx, cm, metav1.CreateOptions{})
 	if err == nil { // no error
 		// Add to the informer store so that LookupKey can be used immediately.
-		if err := k.cmInformer.GetStore().Add(cm); err != nil {
+		if err := k.cmInformer.GetStore().Add(created); err != nil {
 			slog.WarnContext(ctx, "failed to add to informer store", slog.String("DeviceID", deviceID), ilog.Err(err))
 		}
 		return nil
@@ -388,14 +396,41 @@ func (k *K8sRepository) PublishKey(ctx context.Context, deviceID, publicKey stri
 	if !kerrors.IsAlreadyExists(err) { // any error not AlreadyExist
 		return fmt.Errorf("failed to create device configmap %q/%q: %w", k.ns, deviceID, err)
 	}
-	// AlreadyExist error, updating configmap.
-	// We do not want to override any other keys besides the public key here.
-	// createPubKeyDeviceConfig only creates a minimum configmap so updating is safe here.
-	if _, err := k.kcl.CoreV1().ConfigMaps(k.ns).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+	return k.updateKey(ctx, deviceID, publicKey, opts)
+}
+
+// updateKey fetches an existing device configmap, verifies it is managed by
+// token-vendor, and updates it in place so unrelated fields and unmentioned
+// annotations are preserved.
+func (k *K8sRepository) updateKey(ctx context.Context, deviceID, publicKey string, opts repository.PublishOptions) error {
+	existing, err := k.kcl.CoreV1().ConfigMaps(k.ns).Get(ctx, deviceID, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("configmap %q/%q exists but failed to retrieve it: %w", k.ns, deviceID, err)
+	}
+	if !isManagedConfigMap(existing) {
+		return fmt.Errorf("configmap %q/%q is not managed by %s: %w", k.ns, deviceID, managedByValue, repository.ErrConflict)
+	}
+	if existing.Data == nil {
+		existing.Data = make(map[string]string)
+	}
+	existing.Data[pubKey] = publicKey
+	oldRobotName := robotNameForConfigMap(existing)
+	if opts.RobotName != "" {
+		existing.Labels[robotNameLabel] = opts.RobotName
+	}
+	newRobotName := robotNameForConfigMap(existing)
+	if newOwnerRef := k.matchingRobotOwnerRef(ctx, newRobotName); newOwnerRef != nil {
+		existing.OwnerReferences = []metav1.OwnerReference{*newOwnerRef}
+	} else if newRobotName != oldRobotName {
+		existing.OwnerReferences = nil
+	}
+	applyKeyOptions(existing, opts.KeyOptions)
+	updated, err := k.kcl.CoreV1().ConfigMaps(k.ns).Update(ctx, existing, metav1.UpdateOptions{})
+	if err != nil {
 		return fmt.Errorf("configmap %q/%q exists but failed to update it: %w", k.ns, deviceID, err)
 	}
 	// Update the informer store so that LookupKey can be used immediately.
-	if err := k.cmInformer.GetStore().Update(cm); err != nil {
+	if err := k.cmInformer.GetStore().Update(updated); err != nil {
 		slog.WarnContext(ctx, "failed to update informer store", slog.String("DeviceID", deviceID), ilog.Err(err))
 	}
 	return nil
@@ -407,31 +442,32 @@ func (k *K8sRepository) ConfigureKey(ctx context.Context, deviceID string, opts 
 		if kerrors.IsNotFound(err) {
 			return fmt.Errorf("failed to retrieve configmap %q/%q: %w", k.ns, deviceID, repository.ErrNotFound)
 		}
-		return fmt.Errorf("failed to retrieve configmap %q/%q from cache: %w", k.ns, deviceID, err)
+		return fmt.Errorf("failed to retrieve configmap %q/%q: %w", k.ns, deviceID, err)
 	}
-	if cm.ObjectMeta.Annotations == nil {
-		cm.ObjectMeta.Annotations = make(map[string]string)
+	if !isManagedConfigMap(cm) {
+		return fmt.Errorf("configmap %q/%q is not managed by %s: %w", k.ns, deviceID, managedByValue, repository.ErrNotFound)
 	}
-	mapSetOrDelete(cm.ObjectMeta.Annotations, serviceAccountAnnotation, opts.ServiceAccount)
-	mapSetOrDelete(cm.ObjectMeta.Annotations, serviceAccountDelegateAnnotation, opts.ServiceAccountDelegate)
-	if _, err := k.kcl.CoreV1().ConfigMaps(k.ns).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+	applyKeyOptions(cm, &opts)
+	updated, err := k.kcl.CoreV1().ConfigMaps(k.ns).Update(ctx, cm, metav1.UpdateOptions{})
+	if err != nil {
 		return fmt.Errorf("failed to update configmap %q/%q: %w", k.ns, deviceID, err)
 	}
 	// Update the informer store so that LookupKey can be used immediately.
-	if err := k.cmInformer.GetStore().Update(cm); err != nil {
+	if err := k.cmInformer.GetStore().Update(updated); err != nil {
 		slog.WarnContext(ctx, "failed to update informer store", slog.String("DeviceID", deviceID), ilog.Err(err))
 	}
 	return nil
 }
 
-// createPubKeyDeviceConfig creates a configmap with only the public key in it.
+func isManagedConfigMap(cm *corev1.ConfigMap) bool {
+	return cm.Labels[managedByLabel] == managedByValue
+}
+
+// createPubKeyDeviceConfig creates a new configmap for a device public key.
 //
-// This is used also during update of existing devices. Make sure no default values
-// are used here which could override a manually set key.
-//
-// robotName is the explicitly requested owner (if any), which is stored in a
-// label so that the owner reference can be set if the Robot CR is created later.
-func createPubKeyDeviceConfig(name, namespace, pk, robotName string, ownerRef *metav1.OwnerReference) (*corev1.ConfigMap, error) {
+// opts.RobotName is the explicitly requested owner (if any), which is stored in
+// a label so that the owner reference can be set if the Robot CR is created later.
+func createPubKeyDeviceConfig(name, namespace, pk string, opts repository.PublishOptions, ownerRef *metav1.OwnerReference) (*corev1.ConfigMap, error) {
 	cm := &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{
 			Kind:       "ConfigMap",
@@ -446,19 +482,31 @@ func createPubKeyDeviceConfig(name, namespace, pk, robotName string, ownerRef *m
 		},
 		Data: map[string]string{pubKey: pk},
 	}
-	if robotName != "" {
-		cm.Labels[robotNameLabel] = robotName
+	if opts.RobotName != "" {
+		cm.Labels[robotNameLabel] = opts.RobotName
 	}
+	applyKeyOptions(cm, opts.KeyOptions)
 	if ownerRef != nil {
 		cm.OwnerReferences = []metav1.OwnerReference{*ownerRef}
 	}
 	return cm, nil
 }
 
-func mapSetOrDelete(m map[string]string, k, v string) {
-	if v != "" {
-		m[k] = v
-	} else {
-		delete(m, k)
+func applyKeyOptions(cm *corev1.ConfigMap, opts *repository.KeyOptions) {
+	if opts == nil {
+		return
 	}
+	setOrDeleteAnnotation(cm, serviceAccountAnnotation, opts.ServiceAccount)
+	setOrDeleteAnnotation(cm, serviceAccountDelegateAnnotation, opts.ServiceAccountDelegate)
+}
+
+func setOrDeleteAnnotation(cm *corev1.ConfigMap, k, v string) {
+	if v == "" {
+		delete(cm.ObjectMeta.Annotations, k)
+		return
+	}
+	if cm.ObjectMeta.Annotations == nil {
+		cm.ObjectMeta.Annotations = make(map[string]string)
+	}
+	cm.ObjectMeta.Annotations[k] = v
 }
