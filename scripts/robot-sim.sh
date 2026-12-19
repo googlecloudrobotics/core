@@ -147,6 +147,31 @@ subjects:
 EOF
 }
 
+function configure_critical_pods_quota {
+  local KUBE_CONTEXT="$1"
+
+  # GKE enforces LimitPriorityClassConsumptionByDefault, blocking
+  # system-cluster-critical pods (such as metadata-server) outside kube-system
+  # unless the namespace has a ResourceQuota covering critical PriorityClasses.
+  kubectl --context="${KUBE_CONTEXT}" apply -f - <<'EOF'
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: robot-sim-critical-pods
+  namespace: default
+spec:
+  hard:
+    pods: "10"
+  scopeSelector:
+    matchExpressions:
+    - operator: In
+      scopeName: PriorityClass
+      values:
+      - system-node-critical
+      - system-cluster-critical
+EOF
+}
+
 function create {
   local GCP_PROJECT_ID="$1"
   local ROBOT_NAME="$2"
@@ -179,6 +204,7 @@ function create {
   gke_get_credentials "${GCP_PROJECT_ID}" "${ROBOT_NAME}" "${GCP_REGION}" "${GCP_ZONE}"
 
   configure_rbac "${GKE_SIM_CONTEXT}"
+  configure_critical_pods_quota "${GKE_SIM_CONTEXT}"
 
   # Grant default:default temporary cluster-admin only while setup_robot.sh
   # bootstraps the cluster via synk, then remove the binding on exit.
