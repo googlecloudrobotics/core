@@ -1,4 +1,46 @@
 {{ if eq .Values.cr_syncer "true" }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cr-syncer
+{{- if and (eq .Values.robot_authentication "true") (ne .Values.project "") }}
+imagePullSecrets:
+- name: gcr-json-key
+{{- end }}
+---
+# cr-syncer dynamically watches CRDs and syncs any custom resources annotated
+# with cr-syncer.cloudrobotics.com/spec-source=cloud, including CRDs installed
+# by third-party/downstream apps.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cloud-robotics:cr-syncer
+rules:
+- apiGroups:
+  - "*"
+  resources:
+  - "*"
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cloud-robotics:cr-syncer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cloud-robotics:cr-syncer
+subjects:
+- kind: ServiceAccount
+  name: cr-syncer
+  namespace: {{ .Release.Namespace }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -13,6 +55,7 @@ spec:
       labels:
         app: cr-syncer
     spec:
+      serviceAccountName: cr-syncer
       containers:
       - name: cr-syncer
         image: {{ .Values.registry }}{{ .Values.images.cr_syncer }}

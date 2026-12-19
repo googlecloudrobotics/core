@@ -1,3 +1,26 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubernetes-relay-client
+imagePullSecrets:
+- name: gcr-json-key
+---
+# kubernetes-relay-client proxies authenticated kubectl requests from the cloud
+# to the local robot API server using its own ServiceAccount token, so it
+# requires cluster-admin permissions.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cloud-robotics:kubernetes-relay-client
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+- kind: ServiceAccount
+  name: kubernetes-relay-client
+  namespace: {{ .Release.Namespace }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -12,6 +35,7 @@ spec:
       labels:
         app: kubernetes-relay-client
     spec:
+      serviceAccountName: kubernetes-relay-client
       containers:
       - name: kubernetes-relay-client
         image: {{ .Values.registry }}{{ .Values.images.http_relay_client }}

@@ -1,4 +1,75 @@
 {{ if and (eq .Values.robot_authentication "true") (ne .Values.project "") }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: metadata-server
+imagePullSecrets:
+- name: gcr-json-key
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cloud-robotics:metadata-server
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
+  - list
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cloud-robotics:metadata-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cloud-robotics:metadata-server
+subjects:
+- kind: ServiceAccount
+  name: metadata-server
+  namespace: {{ .Release.Namespace }}
+{{- if eq .Values.running_on_gke "false" }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cloud-robotics:metadata-server-coredns
+  namespace: kube-system
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  resourceNames:
+  - coredns
+  verbs:
+  - get
+  - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cloud-robotics:metadata-server-coredns
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cloud-robotics:metadata-server-coredns
+subjects:
+- kind: ServiceAccount
+  name: metadata-server
+  namespace: {{ .Release.Namespace }}
+{{- end }}
+---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -12,6 +83,7 @@ spec:
       labels:
         name: metadata-server
     spec:
+      serviceAccountName: metadata-server
       hostNetwork: true
       volumes:
       - name: robot-id

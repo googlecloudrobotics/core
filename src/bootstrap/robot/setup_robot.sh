@@ -156,11 +156,47 @@ kc -n kube-system delete cm -l OWNER=TILLER 2> /dev/null
 # Cleanup old resources
 kc -n default delete secret robot-master-tls 2> /dev/null || true
 
+# Create a dedicated temporary ServiceAccount with cluster-admin permissions
+# for setup-robot so that it works on RBAC-only clusters without granting
+# cluster-admin to the default ServiceAccount.
+function cleanup_setup_robot_rbac {
+  kc delete clusterrolebinding setup-robot --ignore-not-found >/dev/null 2>&1 || true
+  kc -n default delete serviceaccount setup-robot --ignore-not-found >/dev/null 2>&1 || true
+}
+trap cleanup_setup_robot_rbac EXIT
+
+IMAGE_PULL_SECRETS=""
+if kc -n default get secret gcr-json-key &>/dev/null; then
+  IMAGE_PULL_SECRETS=$'\nimagePullSecrets:\n- name: gcr-json-key'
+fi
+
+kc apply -f - <<EOF
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: setup-robot
+  namespace: default${IMAGE_PULL_SECRETS}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: setup-robot
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+- kind: ServiceAccount
+  name: setup-robot
+  namespace: default
+EOF
+
 # Remove previous instance, in case installation was canceled
-kc delete pod setup-robot 2> /dev/null || true
-faketty kubectl --context "${KUBE_CONTEXT}" run setup-robot --restart=Never -it --rm \
+kc -n default delete pod setup-robot 2> /dev/null || true
+faketty kubectl --context "${KUBE_CONTEXT}" -n default run setup-robot --restart=Never -it --rm \
   --pod-running-timeout=3m \
-  --image=${IMAGE_REFERENCE} \
+  --overrides='{"apiVersion":"v1","spec":{"serviceAccountName":"setup-robot"}}' \
+  --image="${IMAGE_REFERENCE}" \
   --env="ACCESS_TOKEN=${ACCESS_TOKEN}" \
   --env="REGISTRY=${REGISTRY}" \
   --env="HOST_HOSTNAME=${HOST_HOSTNAME}" \
