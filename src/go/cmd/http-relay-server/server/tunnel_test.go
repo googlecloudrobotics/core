@@ -150,8 +150,11 @@ func connectRelayClient(t *testing.T, s *Server, addr string, handler http.Handl
 		_ = sess.Close() // best-effort teardown; may already be closed
 	})
 
-	// Serve HTTP directly on the yamux session acting as a net.Listener.
-	backend := &http.Server{Handler: handler}
+	// Serve HTTP/1.1 and HTTP/2 (h2c) on the yamux session acting as a net.Listener.
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	backend := &http.Server{Handler: handler, Protocols: protocols}
 	var backendWG sync.WaitGroup
 	backendWG.Go(func() {
 		_ = backend.Serve(sess) // exits when backend or sess closes
@@ -665,5 +668,23 @@ func TestTunnelGoAwayKeepsOpenRequests(t *testing.T) {
 	close(finish)
 	if got := <-result; got.err != nil || got.status != http.StatusOK || got.body != "done" {
 		t.Errorf("GET %q open at GoAway = %+v, want status %d body %q", openURL, got, http.StatusOK, "done")
+	}
+}
+
+func TestTunnelUsesHTTP2ForNormalRequestsAndHTTP1ForUpgrade(t *testing.T) {
+	s, addr, _ := startTunnelServer(t.Context(), t)
+	connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "HTTP/%d", r.ProtoMajor)
+	}))
+
+	hc := newHTTPClient(t)
+	normalURL := fmt.Sprintf("http://%s/client/bot/normal", addr)
+	if got := doGET(t.Context(), hc, normalURL, nil); got.err != nil || got.status != http.StatusOK || got.body != "HTTP/2" {
+		t.Errorf("GET %q = %+v, want status %d body %q", normalURL, got, http.StatusOK, "HTTP/2")
+	}
+	upgradeURL := fmt.Sprintf("http://%s/client/bot/upgrade", addr)
+	upgradeHdr := http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}}
+	if got := doGET(t.Context(), hc, upgradeURL, upgradeHdr); got.err != nil || got.status != http.StatusOK || got.body != "HTTP/1" {
+		t.Errorf("GET %q (Upgrade) = %+v, want status %d body %q", upgradeURL, got, http.StatusOK, "HTTP/1")
 	}
 }
