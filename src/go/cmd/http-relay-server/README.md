@@ -100,7 +100,8 @@ With `--enable_tunnel` the relay-server also accepts one persistent WebSocket pe
 relay-client on `/server/ws` (identified by the `X-Server-Name` header). Both
 sides multiplex streams over it with
 [yamux](https://github.com/hashicorp/yamux). The relay-server opens one
-stream per user-client request and proxies the request over it as HTTP/1.1, so
+stream per user-client request and proxies the request over it as HTTP/2 (h2c),
+falling back to HTTP/1.1 for protocol upgrades (such as WebSockets and SPDY), so
 request and response bodies are streamed in both directions.
 
 The relay-client keeps polling as well. For each request, the relay-server uses

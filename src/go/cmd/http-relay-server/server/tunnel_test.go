@@ -210,8 +210,11 @@ func connectRelayClient(t *testing.T, s *Server, addr string, handler http.Handl
 		_ = sess.Close() // best-effort teardown; may already be closed
 	})
 
-	// Serve HTTP directly on the yamux session acting as a net.Listener.
-	backend := &http.Server{Handler: handler}
+	// Serve HTTP/1.1 and HTTP/2 (h2c) on the yamux session acting as a net.Listener.
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	backend := &http.Server{Handler: handler, Protocols: protocols}
 	var backendWG sync.WaitGroup
 	backendWG.Go(func() {
 		_ = backend.Serve(sess) // exits when backend or sess closes
@@ -1067,6 +1070,24 @@ func TestTunnelGoAwayKeepsOpenRequests(t *testing.T) {
 	}
 }
 
+func TestTunnelUsesHTTP2ForNormalRequestsAndHTTP1ForUpgrade(t *testing.T) {
+	s, addr, _ := startTunnelServer(t.Context(), t)
+	connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "HTTP/%d", r.ProtoMajor)
+	}))
+
+	hc := newHTTPClient(t)
+	normalURL := fmt.Sprintf("http://%s/client/bot/normal", addr)
+	if got := doGET(t.Context(), hc, normalURL, nil); got.err != nil || got.status != http.StatusOK || got.body != "HTTP/2" {
+		t.Errorf("GET %q = %+v, want status %d body %q", normalURL, got, http.StatusOK, "HTTP/2")
+	}
+	upgradeURL := fmt.Sprintf("http://%s/client/bot/upgrade", addr)
+	upgradeHdr := http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}}
+	if got := doGET(t.Context(), hc, upgradeURL, upgradeHdr); got.err != nil || got.status != http.StatusOK || got.body != "HTTP/1" {
+		t.Errorf("GET %q (Upgrade) = %+v, want status %d body %q", upgradeURL, got, http.StatusOK, "HTTP/1")
+	}
+}
+
 func TestTunnelShutdownSendsReconnect(t *testing.T) {
 	ctx, shutdown := context.WithCancel(t.Context())
 	defer shutdown()
@@ -1508,8 +1529,8 @@ func TestTunnelReapSeen(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
-		if got := s.acquireOrWaitSession(ctx, server); got != nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			t.Errorf("acquireOrWaitSession(%q) %s = (%p, ctx=%v), want wait until deadline", server, when, got, ctx.Err())
+		if got, err := s.acquireOrWaitSession(ctx, server); got != nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("acquireOrWaitSession(%q) %s = (%p, %v), want (nil, %v)", server, when, got, err, context.DeadlineExceeded)
 		}
 	}
 
@@ -1521,8 +1542,8 @@ func TestTunnelReapSeen(t *testing.T) {
 	s.reapSeen(time.Now().Add(time.Minute))
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	if got := s.acquireOrWaitSession(ctx, "disconnected"); got != nil || ctx.Err() != nil {
-		t.Errorf("acquireOrWaitSession(%q) after future cutoff = (%p, ctx=%v), want immediate nil", "disconnected", got, ctx.Err())
+	if got, err := s.acquireOrWaitSession(ctx, "disconnected"); got != nil || err != nil || ctx.Err() != nil {
+		t.Errorf("acquireOrWaitSession(%q) after future cutoff = (%p, %v, ctx=%v), want immediate (nil, nil)", "disconnected", got, err, ctx.Err())
 	}
 
 	// If the active session closes before unregisterSession runs, it still waits.
@@ -1530,4 +1551,58 @@ func TestTunnelReapSeen(t *testing.T) {
 		t.Fatalf("activeSess.sess.Close() failed: %v", err)
 	}
 	assertWaits("active", "after reapSeen while active")
+}
+
+func TestTunnelPollingClientStillWorksDuringDrain(t *testing.T) {
+	s := NewServer(Config{
+		EnableTunnel:            true,
+		TunnelWaitTimeout:       5 * time.Second,
+		TunnelStartupWaitWindow: 0,
+	})
+	pollCh := make(chan *relaypb.HttpRequest, 1)
+	s.b.m.Lock()
+	s.b.req["polling-only"] = &backendState{reqChan: pollCh, lastActivity: time.Now()}
+	s.b.m.Unlock()
+
+	s.tunnel.startDrain()
+
+	rw := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/client/polling-only/hello", nil)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		defer close(done)
+		s.userClientRequest(rw, req)
+	})
+	t.Cleanup(func() {
+		cutoff := time.Now().Add(time.Hour)
+		s.b.ReapInactiveBackends(cutoff)
+		s.b.ReapInactiveRequests(cutoff)
+		wg.Wait()
+	})
+
+	var gotReq *relaypb.HttpRequest
+	select {
+	case gotReq = <-pollCh:
+	case <-done:
+		t.Fatalf("userClientRequest() ended with status %d instead of falling through to polling", rw.Code)
+	case <-time.After(2 * time.Second):
+		t.Fatal("polling-only request did not reach polling channel within 2s during drain")
+	}
+	if err := s.b.SendResponse(&relaypb.HttpResponse{
+		Id:         gotReq.Id,
+		StatusCode: proto.Int32(http.StatusOK),
+		Body:       []byte("polled"),
+		Eof:        proto.Bool(true),
+	}); err != nil {
+		t.Fatalf("SendResponse() failed: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("userClientRequest() did not finish within 2s after polling response")
+	}
+	if rw.Code != http.StatusOK || rw.Body.String() != "polled" {
+		t.Errorf("userClientRequest() for polling-only client during drain = (%d, %q), want (%d, %q)", rw.Code, rw.Body.String(), http.StatusOK, "polled")
+	}
 }

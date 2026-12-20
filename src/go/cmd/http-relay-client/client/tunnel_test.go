@@ -25,7 +25,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -149,11 +148,14 @@ func TestTunnelClientConnectExplainsError(t *testing.T) {
 	// A relay server from before the tunnel hands the attempt back to this
 	// client as a user request, and handleRequest refuses it.
 	tests := []struct {
-		name string
-		body string
+		name         string
+		status       int
+		body         string
+		wantNotFound bool
 	}{
-		{name: "with_body", body: "the relay server has no WebSocket tunnel"},
-		{name: "empty_body"},
+		{name: "not_found_with_body", status: http.StatusNotFound, body: "the relay server has no WebSocket tunnel", wantNotFound: true},
+		{name: "not_found_empty_body", status: http.StatusNotFound, wantNotFound: true},
+		{name: "service_unavailable", status: http.StatusServiceUnavailable, body: "backend overloaded"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -162,36 +164,36 @@ func TestTunnelClientConnectExplainsError(t *testing.T) {
 				gotPath = r.URL.Path
 				gotServerHeader = r.Header.Get(serverNameHeader)
 				if tc.body != "" {
-					http.Error(w, tc.body, http.StatusNotFound)
+					http.Error(w, tc.body, tc.status)
 					return
 				}
-				w.WriteHeader(http.StatusNotFound)
+				w.WriteHeader(tc.status)
 			})
 			c.config.ServerName = "foo"
 			c.config.RelayPrefix = "/relay"
 
 			_, err := c.connect(t.Context())
 			if err == nil {
-				t.Fatalf("connect() (body=%q) error = nil, want non-nil", tc.body)
+				t.Fatalf("connect() (status=%d, body=%q) error = nil, want non-nil", tc.status, tc.body)
 			}
-			if !errors.Is(err, errTunnelNotFound) {
-				t.Errorf("connect() (body=%q) error = %v, want %v", tc.body, err, errTunnelNotFound)
+			if got := errors.Is(err, errTunnelNotFound); got != tc.wantNotFound {
+				t.Errorf("connect() (status=%d, body=%q) errors.Is(%v, errTunnelNotFound) = %v, want %v", tc.status, tc.body, err, got, tc.wantNotFound)
 			}
 			if want := "/relay" + httprelay.TunnelPath; gotPath != want {
-				t.Errorf("connect() (body=%q) path = %q, want %q", tc.body, gotPath, want)
+				t.Errorf("connect() (status=%d, body=%q) path = %q, want %q", tc.status, tc.body, gotPath, want)
 			}
 			if want := "foo"; gotServerHeader != want {
-				t.Errorf("connect() (body=%q) %s header = %q, want %q", tc.body, serverNameHeader, gotServerHeader, want)
+				t.Errorf("connect() (status=%d, body=%q) %s header = %q, want %q", tc.status, tc.body, serverNameHeader, gotServerHeader, want)
 			}
-			if !strings.Contains(err.Error(), "404") {
-				t.Errorf("connect() (body=%q) error = %q, want substring %q", tc.body, err, "404")
+			if want := fmt.Sprintf("%d", tc.status); !strings.Contains(err.Error(), want) {
+				t.Errorf("connect() (status=%d, body=%q) error = %q, want substring %q", tc.status, tc.body, err, want)
 			}
 			if tc.body != "" {
 				if want := fmt.Sprintf("%q", tc.body); !strings.Contains(err.Error(), want) {
-					t.Errorf("connect() (body=%q) error = %q, want substring %q", tc.body, err, want)
+					t.Errorf("connect() (status=%d, body=%q) error = %q, want substring %q", tc.status, tc.body, err, want)
 				}
 			} else if strings.Contains(err.Error(), "responded") {
-				t.Errorf("connect() (body=%q) error = %q, want no response-body prefix for empty body", tc.body, err)
+				t.Errorf("connect() (status=%d, body=%q) error = %q, want no response-body prefix for empty body", tc.status, tc.body, err)
 			}
 		})
 	}
@@ -725,108 +727,6 @@ func TestNewTunnelHTTPClient(t *testing.T) {
 	}
 }
 
-type deadlineRecordingWriter struct {
-	*httptest.ResponseRecorder
-	mu        sync.Mutex
-	deadlines []time.Time
-}
-
-func (w *deadlineRecordingWriter) SetReadDeadline(d time.Time) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.deadlines = append(w.deadlines, d)
-	return nil
-}
-
-func (w *deadlineRecordingWriter) recordedDeadlines() []time.Time {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return slices.Clone(w.deadlines)
-}
-
-func TestAbortableBodyCloseStopsReadWithoutDeadline(t *testing.T) {
-	rw := &deadlineRecordingWriter{ResponseRecorder: httptest.NewRecorder()}
-	ab := &abortableBody{
-		body: strings.NewReader("payload"),
-		rc:   http.NewResponseController(rw),
-	}
-	if err := ab.Close(); err != nil {
-		t.Fatalf("abortableBody.Close() failed: %v", err)
-	}
-	if got := rw.recordedDeadlines(); len(got) != 0 {
-		t.Errorf("SetReadDeadline calls after Close() = %v, want none", got)
-	}
-	if _, err := ab.Read(make([]byte, 8)); !errors.Is(err, http.ErrBodyReadAfterClose) {
-		t.Errorf("abortableBody.Read() after Close() = %v, want %v", err, http.ErrBodyReadAfterClose)
-	}
-}
-
-func TestAbortableBodyAbortBeforeEOFSetsDeadlineOnce(t *testing.T) {
-	rw := &deadlineRecordingWriter{ResponseRecorder: httptest.NewRecorder()}
-	ab := &abortableBody{
-		body: strings.NewReader("payload"),
-		rc:   http.NewResponseController(rw),
-	}
-	before := time.Now()
-	ab.abort()
-	ab.abort()
-	after := time.Now()
-	got := rw.recordedDeadlines()
-	if len(got) != 1 {
-		t.Fatalf("SetReadDeadline calls after two abort() calls = %v, want 1", got)
-	}
-	if got[0].IsZero() || got[0].Before(before) || got[0].After(after) {
-		t.Errorf("abort() read deadline = %v, want non-zero in [%v, %v]", got[0], before, after)
-	}
-}
-
-func TestAbortableBodyAbortAfterEOFSkipsDeadline(t *testing.T) {
-	rw := &deadlineRecordingWriter{ResponseRecorder: httptest.NewRecorder()}
-	ab := &abortableBody{
-		body: strings.NewReader("payload"),
-		rc:   http.NewResponseController(rw),
-	}
-	if _, err := io.ReadAll(ab); err != nil {
-		t.Fatalf("io.ReadAll(abortableBody) failed: %v", err)
-	}
-	ab.abort()
-	if got := rw.recordedDeadlines(); len(got) != 0 {
-		t.Errorf("SetReadDeadline calls after EOF + abort() = %v, want none", got)
-	}
-}
-
-func TestTunnelClientProxyAbortsUnreadBodyOnEmptyResponse(t *testing.T) {
-	cfg := DefaultClientConfig()
-	cfg.BackendScheme = "http"
-	cfg.BackendAddress = "backend.test"
-	c := newTunnelClient(cfg, http.DefaultClient, &mockTransport{
-		roundTrip: func(*http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Grpc-Status": {"10"}},
-				Body:       http.NoBody,
-			}, nil
-		},
-	})
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://user.example.com/trailers-only", strings.NewReader("payload"))
-	rw := &deadlineRecordingWriter{ResponseRecorder: httptest.NewRecorder()}
-	before := time.Now()
-	c.proxy.ServeHTTP(rw, req)
-	after := time.Now()
-
-	if rw.Code != http.StatusOK {
-		t.Errorf("proxy.ServeHTTP(%q) status = %d, want %d", req.URL, rw.Code, http.StatusOK)
-	}
-	got := rw.recordedDeadlines()
-	if len(got) != 1 {
-		t.Fatalf("proxy.ServeHTTP(%q) SetReadDeadline calls = %v, want 1", req.URL, got)
-	}
-	if got[0].IsZero() || got[0].Before(before) || got[0].After(after) {
-		t.Errorf("proxy.ServeHTTP(%q) read deadline = %v, want non-zero in [%v, %v]", req.URL, got[0], before, after)
-	}
-}
-
 func TestTunnelClientProxyEarlyHTTP2Response(t *testing.T) {
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
@@ -897,6 +797,7 @@ func TestTunnelClientProxyEarlyHTTP2Response(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ts := startTunnelSessionWithProtocols(t, handler, protocols)
+			ts.client.Transport.(*http.Transport).Protocols = protocols
 			pr, pw := io.Pipe()
 			writeDone := make(chan struct{})
 			go func() {

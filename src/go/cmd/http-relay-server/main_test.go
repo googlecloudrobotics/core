@@ -70,7 +70,11 @@ func TestNewMeterProviderPrometheusOutput(t *testing.T) {
 	}
 
 	openReached := make(chan struct{})
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
 	backendSrv := &http.Server{
+		Protocols: protocols,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/open" {
 				close(openReached)
