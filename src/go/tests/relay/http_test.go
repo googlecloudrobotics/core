@@ -244,7 +244,7 @@ func TestHTTPUpgradeOverWebSocketTunnel(t *testing.T) {
 			if err := rw.Flush(); err != nil {
 				return
 			}
-			_, _ = io.Copy(conn, rw)
+			_, _ = io.Copy(conn, rw) // echo until the client closes the upgraded stream
 		}))
 
 		targetURL := env.RelayURL + "/client/server_name/echo"

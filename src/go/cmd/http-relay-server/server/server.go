@@ -423,14 +423,15 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 	trace.SpanFromContext(r.Context()).SetAttributes(serverNameAttr)
 
 	if s.conf.EnableTunnel {
-		if ts := s.tunnel.acquireOrWaitSession(ctx, backendCtx.ServerName); ts != nil {
+		ts, err := s.tunnel.acquireOrWaitSession(ctx, backendCtx.ServerName)
+		if err != nil {
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return
+		}
+		if ts != nil {
 			defer ts.release()
 			s.tunnel.proxyRequest(ctx, w, r, *backendCtx, ts)
 			recordGRPCStatus(w.Header(), span, trace.SpanFromContext(r.Context()))
-			return
-		}
-		if ctx.Err() != nil || s.tunnel.isDraining() {
-			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 			return
 		}
 	}

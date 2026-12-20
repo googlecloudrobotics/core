@@ -94,7 +94,7 @@ func TestYamuxOverCoderWebSocketNetConn(t *testing.T) {
 		t.Fatalf("io.WriteString(stream) failed: %v", err)
 	}
 	if string(got) != payload {
-		t.Fatal("the echoed payload differs from the payload that was sent")
+		t.Error("the echoed payload differs from the payload that was sent")
 	}
 	if err := stream.Close(); err != nil {
 		t.Fatalf("stream.Close() failed: %v", err)
