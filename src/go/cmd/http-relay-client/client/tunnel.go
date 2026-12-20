@@ -26,8 +26,6 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -96,17 +94,6 @@ func newTunnelClient(cfg ClientConfig, remote *http.Client, localTransport http.
 				pr.Out.Header.Set("Authorization", "Bearer "+token)
 			}
 		},
-		ModifyResponse: func(res *http.Response) error {
-			// Skip 101 responses so ReverseProxy's assertion
-			// for upgraded connections stays intact, and skip empty bodies.
-			if res.StatusCode == http.StatusSwitchingProtocols || res.Body == nil || res.Body == http.NoBody || res.Request == nil {
-				return nil
-			}
-			if ab, ok := res.Request.Context().Value(abortableBodyContextKey{}).(*abortableBody); ok {
-				res.Body = &abortOnCloseBody{ReadCloser: res.Body, abort: ab.abort}
-			}
-			return nil
-		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if !errors.Is(err, context.Canceled) {
 				slog.ErrorContext(r.Context(), "Backend request failed on WebSocket tunnel", slog.String("ServerName", cfg.ServerName), slog.String("Path", r.URL.Path), ilog.Err(err))
@@ -119,21 +106,11 @@ func newTunnelClient(cfg ClientConfig, remote *http.Client, localTransport http.
 		if cfg.AuthenticationTokenFile != "" {
 			token, err := os.ReadFile(cfg.AuthenticationTokenFile)
 			if err != nil {
-				msg := fmt.Sprintf("Failed to read authentication token from %s: %v", cfg.AuthenticationTokenFile, err)
 				slog.ErrorContext(r.Context(), "Failed to read authentication token", slog.String("ServerName", cfg.ServerName), slog.String("File", cfg.AuthenticationTokenFile), ilog.Err(err))
-				http.Error(w, msg, http.StatusInternalServerError)
+				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 				return
 			}
 			r = r.WithContext(context.WithValue(r.Context(), authTokenContextKey{}, string(token)))
-		}
-		if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
-			ab := &abortableBody{
-				body: r.Body,
-				rc:   http.NewResponseController(w),
-			}
-			defer ab.abort()
-			r = r.WithContext(context.WithValue(r.Context(), abortableBodyContextKey{}, ab))
-			r.Body = ab
 		}
 		proxy.ServeHTTP(w, r)
 	})
@@ -275,9 +252,23 @@ func (c *tunnelClient) serve(ctx context.Context, sess *yamux.Session) error {
 	reqCtx, cancelReqs := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelReqs()
 
+	// Accept both HTTP/2 (h2c) for normal/gRPC requests and HTTP/1.1 for
+	// protocol upgrades (101 Switching Protocols).
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
 	srv := &http.Server{
 		Handler:     c.proxy,
+		Protocols:   protocols,
 		BaseContext: func(net.Listener) context.Context { return reqCtx },
+		// Go's HTTP/2 server defaults to a 1 MiB receive window, which limits
+		// upload throughput on high-RTT links. httprelay.YamuxConfig() uses a
+		// 4 MiB per-stream window, and http.HTTP2Config requires values < 4 MiB,
+		// so 3 MiB is the largest whole-MiB window that matches yamux closely.
+		HTTP2: &http.HTTP2Config{
+			MaxReceiveBufferPerConnection: 3 << 20,
+			MaxReceiveBufferPerStream:     3 << 20,
+		},
 	}
 	// Each yamux stream carries one request and is closed with it.
 	srv.SetKeepAlivesEnabled(false)
@@ -333,109 +324,4 @@ func newTunnelHTTPClient(cfg ClientConfig, base *http.Transport, tokenSource oau
 		// Timeout limits the handshake, not the lifetime of the tunnel.
 		Timeout: cfg.RemoteRequestTimeout,
 	}
-}
-
-// abortableBodyContextKey carries the request's *abortableBody from the proxy
-// wrapper to httputil.ReverseProxy.ModifyResponse so closing the response body can wake
-// a blocked request-body read synchronously inside ServeHTTP.
-type abortableBodyContextKey struct{}
-
-// abortableBody wraps an HTTP/1.1 request body read from a yamux stream so a
-// blocked Read can be interrupted once the backend response has been read.
-//
-// In tunnelClient an HTTP/1.1 http.Server feeds httputil.ReverseProxy, which
-// forwards to an HTTP/2 backend via localTransport. When the backend ends a
-// stream early while the user client keeps its send side open, Go's HTTP/2
-// transport stays blocked reading the request body and closes it. Because Go's
-// HTTP/1.1 server request body blocks Close until any in-flight Read returns
-// (https://github.com/golang/go/issues/78939,
-// https://github.com/golang/go/issues/83703), ReverseProxy would hang before
-// flushing the end of the response and trailers.
-//
-// Expiring the stream's read deadline directly inside req.Body.Close is unsafe
-// for two reasons:
-//   - On HTTP/2 responses with status > 299, the transport closes req.Body as
-//     soon as headers arrive. Expiring the read deadline makes net/http cancel
-//     req.Context() as if the client disconnected, aborting the backend stream
-//     and truncating the 4xx/5xx response body.
-//   - The HTTP/2 transport calls req.Body.Close on a detached goroutine that
-//     can run after ServeHTTP returns, violating http.ResponseController's
-//     contract.
-//
-// Deferring abort until after ReverseProxy.ServeHTTP returns is also not enough
-// by itself: for responses with a body, ReverseProxy calls resp.Body.Close
-// before returning, and HTTP/2's resp.Body.Close waits for the outbound
-// request-body writer goroutine to exit. Instead, Close only sets closed, and
-// abort expires the read deadline synchronously inside ServeHTTP.
-//
-// Read and Close may be called concurrently by the outbound transport. Abort
-// must only be called from the goroutine executing ServeHTTP before it returns.
-type abortableBody struct {
-	// body is the underlying HTTP/1.1 request body read from the yamux stream.
-	body io.Reader
-	// rc controls the read deadline on the underlying yamux stream.
-	rc *http.ResponseController
-	// eof records that body has returned io.EOF. Once EOF is reached, net/http
-	// reads the stream only to detect peer disconnect and cancel req.Context(),
-	// so abort skips expiring the read deadline.
-	eof atomic.Bool
-	// closed records that Close or abort has been called, preventing Read from
-	// forwarding further bytes to the backend.
-	closed atomic.Bool
-	// abortOnce ensures the read deadline is expired at most once across
-	// abortOnCloseBody.Close and the deferred abort in the handler.
-	abortOnce sync.Once
-}
-
-// Read delegates to the underlying request body until Close or abort is called,
-// returning http.ErrBodyReadAfterClose afterwards.
-func (b *abortableBody) Read(p []byte) (int, error) {
-	if b.closed.Load() {
-		return 0, http.ErrBodyReadAfterClose
-	}
-	n, err := b.body.Read(p)
-	if errors.Is(err, io.EOF) {
-		b.eof.Store(true)
-	}
-	if b.closed.Load() && err == nil {
-		return 0, http.ErrBodyReadAfterClose
-	}
-	return n, err
-}
-
-// Close marks the body closed without touching the stream's read deadline or
-// calling the underlying body's Close. The caller releases any blocked Read
-// via abort once the response body is done.
-func (b *abortableBody) Close() error {
-	b.closed.Store(true)
-	return nil
-}
-
-// abort marks the body closed and, unless body already reached io.EOF, sets an
-// immediate read deadline on the stream once to unblock any in-flight Read.
-// Must be called synchronously before the enclosing ServeHTTP call returns.
-func (b *abortableBody) abort() {
-	b.closed.Store(true)
-	b.abortOnce.Do(func() {
-		if b.eof.Load() {
-			return
-		}
-		// Best-effort: the stream may already be closed, or the underlying
-		// ResponseWriter (such as httptest.ResponseRecorder) may not support
-		// read deadlines.
-		_ = b.rc.SetReadDeadline(time.Now())
-	})
-}
-
-// abortOnCloseBody wraps a backend response body so abort runs right before
-// ReadCloser.Close.
-type abortOnCloseBody struct {
-	io.ReadCloser
-	abort func()
-}
-
-// Close invokes abort and then closes the wrapped response body.
-func (b *abortOnCloseBody) Close() error {
-	b.abort()
-	return b.ReadCloser.Close()
 }
