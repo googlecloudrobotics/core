@@ -161,6 +161,9 @@ func SetupInMemoryRelay(t testing.TB, config client.ClientConfig, backendHandler
 		opts.SetupHTTPClients(relayHTTPClient, &backendHTTPClient)
 	}
 
+	if config.EnableTunnel && !opts.EnableTunnel {
+		t.Fatal("SetupInMemoryRelay: set SetupRelayOptions.EnableTunnel instead of config.EnableTunnel")
+	}
 	config.EnableTunnel = opts.EnableTunnel
 	if opts.EnableTunnel {
 		config.RelayScheme = "http"
