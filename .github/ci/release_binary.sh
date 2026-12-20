@@ -44,17 +44,18 @@ fi
 CLOUD_ROBOTICS_CONTAINER_REGISTRY="gcr.io/cloud-robotics-releases"
 # DOCKER_TAG is a global variable that is used in release_binary.
 DOCKER_TAG=${DOCKER_TAG:-"crc-${VERSION}-${SHA}"}
+# BUILD_VERSION is used by `bazel --stamp` (workspace-status.sh) for both
+# remote App CRs bundled in crc-binary and the Helm charts pushed to GAR.
+export BUILD_VERSION="${VERSION}-g${SHA}"
 
 release_binary "${GCP_BUCKET}" "crc-${VERSION}/crc-${VERSION}+${SHA}" ${LABELS}
 
-# Push the standalone chart-assignment-controller to GAR:
-# - BUILD_VERSION is used by `bazel --stamp`.
-# - HELM_* are used by the push-chart script to auth to GAR.
-echo "Pushing Helm chart to GAR..."
-export BUILD_VERSION="${VERSION}-g${SHA}"
+# Push Helm charts (chart-assignment-controller and any remote-hosted app charts) to GAR.
+# HELM_* are used by the push-chart scripts to auth to GAR.
+echo "Pushing Helm charts to GAR..."
 export HELM_REGISTRY_USERNAME="oauth2accesstoken"
 export HELM_REGISTRY_PASSWORD=$(gcloud auth print-access-token)
-bazel_ci run //src/app_charts/chart-assignment-controller:push-chart
+bazel_ci run //src/app_charts:push-charts
 
 # Generate release notes comparing against the previous release.
 output=$(curl --fail-with-body -sS \
