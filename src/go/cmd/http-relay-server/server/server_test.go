@@ -1185,13 +1185,16 @@ func TestShutdownDelay(t *testing.T) {
 		const delay = time.Minute
 		ln := bufconn.Listen(64 << 10)
 		ctx, shutdown := context.WithCancel(t.Context())
-		defer shutdown()
 
 		s := NewServer(Config{ShutdownDelay: delay})
 		stopped := make(chan struct{})
 		go func() {
 			defer close(stopped)
 			s.StartOnListener(ctx, ln)
+		}()
+		defer func() {
+			shutdown()
+			<-stopped
 		}()
 
 		hc := &http.Client{Transport: &http.Transport{
@@ -1217,15 +1220,40 @@ func TestShutdownDelay(t *testing.T) {
 		shutdown()
 		start := time.Now()
 
-		// Just before the delay ends, the server still serves.
+		// Just before the delay ends, the server still serves and keeps
+		// request contexts live until stopServing runs at the end of the delay.
 		time.Sleep(delay - time.Nanosecond)
 		if got := get("/healthz"); got != http.StatusOK {
 			t.Errorf("GET /healthz during shutdown delay = %d, want 200", got)
 		}
 
+		type pollResult struct {
+			status int
+			err    error
+		}
+		pollCh := make(chan pollResult, 1)
+		go func() {
+			resp, err := hc.Get("http://relay/server/request?server=foo")
+			if err != nil {
+				pollCh <- pollResult{err: err}
+				return
+			}
+			resp.Body.Close()
+			pollCh <- pollResult{status: resp.StatusCode}
+		}()
+		synctest.Wait()
+		select {
+		case res := <-pollCh:
+			t.Errorf("GET /server/request during shutdown delay returned early: %+v", res)
+		default:
+		}
+
 		<-stopped
 		if got, limit := time.Since(start), delay+time.Second; got > limit {
 			t.Errorf("server stopped %v after shutdown, want at most %v", got, limit)
+		}
+		if res := <-pollCh; res.err != nil || res.status != http.StatusRequestTimeout {
+			t.Errorf("GET /server/request at end of shutdown delay = %+v, want status %d", res, http.StatusRequestTimeout)
 		}
 	})
 }
