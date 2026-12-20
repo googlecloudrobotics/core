@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -81,11 +82,16 @@ type tunnelServer struct {
 	// them, because http.Server.Shutdown does not wait for the connections
 	// that were hijacked for a WebSocket.
 	tunnels sync.WaitGroup
+	// dials tracks in-flight dialStream goroutines waiting on yamux.Session.Open
+	// so wait can ensure they exit during shutdown.
+	dials sync.WaitGroup
 
-	// mu protects sessions. It is also held to close draining and to add to
-	// tunnels, so that tunnels cannot grow once the server drains: an Add must
-	// not run at the same time as the Wait in wait.
+	// mu protects sessions and stopped. It is also held to close draining and
+	// to add to tunnels/dials, so neither WaitGroup can grow once waited on.
 	mu sync.Mutex
+	// stopped is set in wait before awaiting dials so no new dial goroutines
+	// can start concurrently with dials.Wait.
+	stopped bool
 	// sessions holds, by server name, the session that new requests use. When
 	// a server name has several sessions, it is the one that connected last.
 	sessions map[string]*yamux.Session
@@ -97,12 +103,21 @@ func newTunnelServer() *tunnelServer {
 		draining: make(chan struct{}),
 		sessions: make(map[string]*yamux.Session),
 	}
-	transport := &http.Transport{
-		DialContext: s.dialStream,
-		// A stream carries one request and is closed with it.
-		DisableKeepAlives: true,
-		// The response is passed on as the backend sent it.
-		DisableCompression: true,
+	h2Protocols := new(http.Protocols)
+	h2Protocols.SetUnencryptedHTTP2(true)
+	transport := &tunnelTransport{
+		h2: &http.Transport{
+			DialContext:        s.dialStream,
+			Protocols:          h2Protocols,
+			DisableCompression: true,
+		},
+		h1: &http.Transport{
+			DialContext: s.dialStream,
+			// A stream carries one request and is closed with it.
+			DisableKeepAlives: true,
+			// The response is passed on as the backend sent it.
+			DisableCompression: true,
+		},
 	}
 	proxy := &httputil.ReverseProxy{
 		Transport: transport,
@@ -164,11 +179,28 @@ func (s *tunnelServer) trackTunnel() bool {
 	return true
 }
 
-// wait blocks until every active serveTunnel call has returned. The caller must
-// call startDrain and cancel the HTTP server's BaseContext before calling wait,
-// so that no new tunnels can start and open ones close their sessions.
+func (s *tunnelServer) trackDial() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.stopped {
+		return false
+	}
+
+	s.dials.Add(1)
+	return true
+}
+
+// wait blocks until every active serveTunnel call and dialStream goroutine has
+// returned. The caller must call startDrain and cancel the HTTP server's
+// BaseContext before calling wait, so that no new tunnels can start and open
+// ones close their sessions (unblocking any in-flight yamux.Session.Open).
 func (s *tunnelServer) wait() {
 	s.tunnels.Wait()
+	s.mu.Lock()
+	s.stopped = true
+	s.mu.Unlock()
+	s.dials.Wait()
 }
 
 // serveTunnel serves /server/ws. It upgrades the request of a relay
@@ -281,26 +313,61 @@ func (s *tunnelServer) dialStream(ctx context.Context, _, _ string) (net.Conn, e
 	if !ok {
 		return nil, errors.New("missing proxy target in context")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	stream, err := target.session.Open()
-	if err == nil { // if NO error
-		return stream, nil
+	// yamux.Session.Open does not accept a context and can block in rare cases
+	// (stalled socket writes or a full SYN backlog), so run it in a tracked
+	// goroutine to honor ctx cancellation. On server shutdown, serveTunnel
+	// closes every session before wait awaits dials, which unblocks Open
+	// immediately.
+	if !s.trackDial() {
+		return nil, errors.New("relay server is shutting down")
 	}
-	if errors.Is(err, yamux.ErrRemoteGoAway) {
-		// The relay client is shutting down: it takes no new streams and
-		// lets its open requests finish. Stop using the tunnel for new
-		// requests and leave it open.
-		s.unregisterSession(target.server, target.session)
-	} else {
-		// yamux can fail to open a stream and keep the session alive, e.g.
-		// when the first frame of the stream is not written within the
-		// connection write timeout. Close the session so that the relay
-		// client reconnects instead of keeping a tunnel that does not work.
-		if closeErr := target.session.Close(); closeErr != nil {
-			slog.WarnContext(ctx, "Session close error", slog.String("ServerName", target.server), ilog.Err(closeErr))
+
+	type openResult struct {
+		stream net.Conn
+		err    error
+	}
+	ch := make(chan openResult)
+	go func() {
+		defer s.dials.Done()
+		stream, err := target.session.Open()
+		if err != nil {
+			if errors.Is(err, yamux.ErrRemoteGoAway) {
+				// The relay client is shutting down: it takes no new streams and
+				// lets its open requests finish. Stop using the tunnel for new
+				// requests and leave it open.
+				s.unregisterSession(target.server, target.session)
+			} else {
+				// yamux can fail to open a stream and keep the session alive, e.g.
+				// when the first frame of the stream is not written within the
+				// connection write timeout. Close the session so that the relay
+				// client reconnects instead of keeping a tunnel that does not work.
+				if closeErr := target.session.Close(); closeErr != nil {
+					slog.WarnContext(context.WithoutCancel(ctx), "Session close error", slog.String("ServerName", target.server), ilog.Err(closeErr))
+				}
+			}
+			select {
+			case ch <- openResult{err: fmt.Errorf("opening stream to relay client %q: %w", target.server, err)}:
+			case <-ctx.Done():
+			}
+			return
 		}
+		select {
+		case ch <- openResult{stream: stream}:
+		case <-ctx.Done():
+			_ = stream.Close()
+		}
+	}()
+
+	select {
+	case res := <-ch:
+		return res.stream, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	return nil, fmt.Errorf("opening stream to relay client %q: %w", target.server, err)
 }
 
 // proxyRequest sends a user-client request over sess. It puts the target of the
@@ -321,4 +388,40 @@ func (s *tunnelServer) proxyRequest(ctx context.Context, rw http.ResponseWriter,
 	}
 
 	s.proxy.ServeHTTP(rw, r.WithContext(context.WithValue(ctx, proxyTargetContextKey{}, target)))
+}
+
+// tunnelTransport sends each normal request over a fresh unencrypted HTTP/2
+// (h2c) connection on its own yamux stream and routes HTTP/1.1 protocol
+// upgrades (101 Switching Protocols) over h1.
+type tunnelTransport struct {
+	h2 *http.Transport
+	h1 *http.Transport
+}
+
+func (t *tunnelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Header.Get("Upgrade") != "" {
+		return t.h1.RoundTrip(req)
+	}
+	cc, err := t.h2.NewClientConn(req.Context(), "http", "relay-tunnel:80")
+	if err != nil {
+		return nil, err
+	}
+	resp, err := cc.RoundTrip(req)
+	if err != nil {
+		_ = cc.Close()
+		return nil, err
+	}
+	resp.Body = &closeConnBody{ReadCloser: resp.Body, cc: cc}
+	return resp, nil
+}
+
+type closeConnBody struct {
+	io.ReadCloser
+	cc *http.ClientConn
+}
+
+func (b *closeConnBody) Close() error {
+	err := b.ReadCloser.Close()
+	_ = b.cc.Close()
+	return err
 }
