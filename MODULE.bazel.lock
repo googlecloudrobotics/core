@@ -901,8 +901,8 @@
         },
         {
           "importpath": "k8s.io/api",
-          "sha256": "09d6d89afa537d56f50ad6311b25f04f3a694d7f4174a1e98f6782645f62275c",
-          "version": "v0.37.3"
+          "sha256": "98959a74491ae5d6d0c0c669cccb2f5c9bdb0853aca920c1e0199a1ea0298325",
+          "version": "v0.37.4"
         },
         {
           "importpath": "k8s.io/apiextensions-apiserver",
@@ -911,8 +911,8 @@
         },
         {
           "importpath": "k8s.io/apimachinery",
-          "sha256": "2f57e13dca0a0c6ae447007c79f2469bcb0f71560ebb49cfe3393e832389e68e",
-          "version": "v0.37.3"
+          "sha256": "a609573a7a530abfec3d741432ae1cbd725b791d2b5dafe30bd7ec62c8a94cf6",
+          "version": "v0.37.4"
         },
         {
           "importpath": "k8s.io/cli-runtime",
@@ -921,8 +921,8 @@
         },
         {
           "importpath": "k8s.io/client-go",
-          "sha256": "dcd11e43cb1abd9efb12c0c0d84aa8235a8c7f46e6335f71bda1192626d77e59",
-          "version": "v0.37.3"
+          "sha256": "d8bc14be9749b60b97a89456a1b69156f5d6ac1c6d1683478cb0c10affed3ad0",
+          "version": "v0.37.4"
         },
         {
           "importpath": "k8s.io/klog/v2",
