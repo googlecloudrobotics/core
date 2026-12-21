@@ -15,14 +15,11 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -53,115 +50,11 @@ const (
 	// of 5 minutes is far too long for that.
 	streamCloseTimeout = 10 * time.Second
 
-	// controlRequestTimeout bounds how long sendReconnect waits for the relay
-	// client to acknowledge an HTTP control request.
-	controlRequestTimeout = 5 * time.Second
-
-	reconnectReasonShutdown = "shutdown"
-	reconnectReasonRotate   = "rotate"
-
 	tunnelCloseReasonPeerClosed = "peer_closed"
 	tunnelCloseReasonReplaced   = "replaced"
 	tunnelCloseReasonMaxAge     = "max_age"
 	tunnelCloseReasonShutdown   = "shutdown"
 )
-
-// tunnelSession pairs a yamux session with its replacement drain state. Once
-// replaced is set, no new requests acquire the session, and drained is closed
-// as soon as inFlight reaches zero.
-type tunnelSession struct {
-	server string
-	sess   *yamux.Session
-
-	mu       sync.Mutex
-	inFlight int
-	replaced bool
-	drained  chan struct{}
-}
-
-func newTunnelSession(server string, sess *yamux.Session) *tunnelSession {
-	return &tunnelSession{
-		server:  server,
-		sess:    sess,
-		drained: make(chan struct{}),
-	}
-}
-
-func (ts *tunnelSession) acquire() {
-	ts.mu.Lock()
-	ts.inFlight++
-	ts.mu.Unlock()
-}
-
-func (ts *tunnelSession) release() {
-	ts.mu.Lock()
-	ts.inFlight--
-	if ts.replaced && ts.inFlight == 0 {
-		close(ts.drained)
-	}
-	ts.mu.Unlock()
-}
-
-func (ts *tunnelSession) markReplaced() {
-	ts.mu.Lock()
-	if !ts.replaced {
-		ts.replaced = true
-		if ts.inFlight == 0 {
-			close(ts.drained)
-		}
-	}
-	ts.mu.Unlock()
-}
-
-func (ts *tunnelSession) isReplaced() bool {
-	ts.mu.Lock()
-	replaced := ts.replaced
-	ts.mu.Unlock()
-	return replaced
-}
-
-func (ts *tunnelSession) sendReconnect(ctx context.Context, reason string) {
-	if ts.sess.IsClosed() {
-		return
-	}
-	body, err := json.Marshal(httprelay.ReconnectRequest{Reason: reason})
-	if err != nil {
-		slog.WarnContext(ctx, "Failed to marshal tunnel reconnect request", slog.String("ServerName", ts.server), slog.String("Reason", reason), ilog.Err(err))
-		return
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, controlRequestTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://relay-control"+httprelay.ControlReconnectPath, bytes.NewReader(body))
-	if err != nil {
-		slog.WarnContext(ctx, "Failed to build tunnel reconnect request", slog.String("ServerName", ts.server), slog.String("Reason", reason), ilog.Err(err))
-		return
-	}
-	req.Header.Set(httprelay.ControlHeader, "1")
-	req.Header.Set("Content-Type", "application/json")
-	hc := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(context.Context, string, string) (net.Conn, error) {
-				return ts.sess.Open()
-			},
-			DisableKeepAlives: true,
-		},
-	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		slog.DebugContext(ctx, "Failed to send tunnel reconnect request", slog.String("ServerName", ts.server), slog.String("Reason", reason), ilog.Err(err))
-		return
-	}
-	defer resp.Body.Close()
-	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-		slog.DebugContext(ctx, "Failed to read tunnel reconnect response",
-			slog.String("ServerName", ts.server), slog.String("Reason", reason), ilog.Err(err))
-		return
-	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		slog.WarnContext(ctx, "Unexpected status for tunnel reconnect request",
-			slog.String("ServerName", ts.server), slog.String("Reason", reason), slog.Int("StatusCode", resp.StatusCode))
-	}
-}
 
 type proxyTargetContextKey struct{}
 
@@ -170,7 +63,7 @@ type proxyTargetContextKey struct{}
 type proxyTarget struct {
 	server  string
 	path    string
-	session *tunnelSession
+	session *yamux.Session
 }
 
 // tunnelServer accepts WebSocket connections from relay clients on /server/ws
@@ -179,26 +72,17 @@ type proxyTarget struct {
 // the relay client and sends the request over it with httputil.ReverseProxy.
 //
 // New requests for a server name use one session. When a relay client connects
-// with a name that already has a session, the new session takes over. The old
-// one finishes the requests that are open on it and is then closed, at the
-// latest when it reaches its maximum age. A session whose relay client stops
-// answering the yamux keepalives ends as well.
+// with a name that already has a session, the new session takes over and the
+// old one is left open: it finishes the requests that are open on it, and ends
+// when its relay client closes it or stops answering the yamux keepalives.
 //
 // When the server shuts down, startDrain is called first so /server/ws returns
-// 503 and open tunnels ask their relay clients to reconnect elsewhere while
-// continuing to serve. Then the HTTP server's BaseContext is cancelled so each
-// serveTunnel closes its session, and wait waits for the handlers to return.
+// 503 while open tunnels keep serving. Then the HTTP server's BaseContext is
+// cancelled so each serveTunnel closes its session, and wait waits for the
+// handlers to return.
 type tunnelServer struct {
 	// proxy sends a request over the session that is in its context.
 	proxy http.Handler
-
-	// maxAge hard-caps how long a single tunnel may stay open (<= 0 disables
-	// both forced close and periodic rotation).
-	// reconnectAge sets how long a tunnel stays open before asking the relay
-	// client to rotate smoothly and re-authenticate (<= 0 disables; requires
-	// maxAge > 0).
-	maxAge       time.Duration
-	reconnectAge time.Duration
 
 	// waitTimeout bounds how long a caller request waits for a relay client
 	// tunnel to appear again after a disconnect or during the startup window.
@@ -206,10 +90,12 @@ type tunnelServer struct {
 	// startupUntil ends the post-start window in which requests wait even for
 	// servers that have not connected yet.
 	startupUntil time.Time
+	// maxAge bounds how long a single tunnel session stays open before the
+	// server closes it (<= 0 disables the limit).
+	maxAge time.Duration
 
 	// draining is closed when the server starts to shut down. /server/ws
-	// refuses new tunnels, wait queues stop waiting, and open sessions ask
-	// their relay clients to reconnect elsewhere.
+	// refuses new tunnels and wait queues stop waiting from then on.
 	draining chan struct{}
 	// tunnels counts the serveTunnel calls that were let in. wait waits for
 	// them, because http.Server.Shutdown does not wait for the connections
@@ -236,7 +122,7 @@ type tunnelServer struct {
 	stopped bool
 	// sessions holds, by server name, the session that new requests use. When
 	// a server name has several sessions, it is the one that connected last.
-	sessions map[string]*tunnelSession
+	sessions map[string]*yamux.Session
 	// seen tracks the most recent register or unregister time per server so
 	// requests wait briefly across reconnects but fail fast for unknown names.
 	seen map[string]time.Time
@@ -251,25 +137,12 @@ func newTunnelServer(conf Config) *tunnelServer {
 	if conf.TunnelStartupWaitWindow > 0 {
 		startupUntil = time.Now().Add(conf.TunnelStartupWaitWindow)
 	}
-	reconnectAge := conf.TunnelReconnectAge
-	if reconnectAge > 0 {
-		if conf.TunnelMaxAge <= 0 {
-			slog.Warn("TunnelReconnectAge requires TunnelMaxAge > 0; periodic rotation disabled",
-				slog.Duration("TunnelReconnectAge", reconnectAge), slog.Duration("TunnelMaxAge", conf.TunnelMaxAge))
-			reconnectAge = 0
-		} else if reconnectAge >= conf.TunnelMaxAge {
-			slog.Warn("TunnelReconnectAge is >= TunnelMaxAge; tunnels will hit max age before rotating",
-				slog.Duration("TunnelReconnectAge", reconnectAge), slog.Duration("TunnelMaxAge", conf.TunnelMaxAge))
-			reconnectAge = 0
-		}
-	}
 	s := &tunnelServer{
-		maxAge:       conf.TunnelMaxAge,
-		reconnectAge: reconnectAge,
 		waitTimeout:  conf.TunnelWaitTimeout,
 		startupUntil: startupUntil,
+		maxAge:       conf.TunnelMaxAge,
 		draining:     make(chan struct{}),
-		sessions:     make(map[string]*tunnelSession),
+		sessions:     make(map[string]*yamux.Session),
 		seen:         make(map[string]time.Time),
 		sessionAdded: make(chan struct{}),
 	}
@@ -294,7 +167,6 @@ func newTunnelServer(conf Config) *tunnelServer {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			target := pr.In.Context().Value(proxyTargetContextKey{}).(proxyTarget)
 			httprelay.PreserveRequest(pr)
-			pr.Out.Header.Del(httprelay.ControlHeader)
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = target.server
 			pr.Out.URL.Path = target.path
@@ -302,7 +174,7 @@ func newTunnelServer(conf Config) *tunnelServer {
 		},
 		ErrorHandler: func(rw http.ResponseWriter, r *http.Request, err error) {
 			target := r.Context().Value(proxyTargetContextKey{}).(proxyTarget)
-			if target.session.sess.IsClosed() {
+			if target.session.IsClosed() {
 				s.abortedRequests.Add(context.WithoutCancel(r.Context()), 1)
 			}
 			if !errors.Is(err, context.Canceled) {
@@ -357,10 +229,10 @@ func (s *tunnelServer) initMetrics(mp metric.MeterProvider) {
 	}
 }
 
-// startDrain makes /server/ws refuse new tunnels with 503 and signals open
-// sessions to ask their relay clients to reconnect elsewhere. During a rollout
-// the load balancer can still route them to this instance for a moment. Open
-// tunnels keep serving until the server stops serving.
+// startDrain makes /server/ws refuse new tunnels with 503, so that relay
+// clients open their tunnel to an instance that is not shutting down. During a
+// rollout the load balancer can still route them to this one for a moment.
+// Open tunnels are not affected.
 func (s *tunnelServer) startDrain() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -438,6 +310,9 @@ func (s *tunnelServer) serveTunnel(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.maxAge > 0 {
+		rw.Header().Set(httprelay.TunnelMaxAgeHeader, s.maxAge.String())
+	}
 	ws, err := websocket.Accept(rw, r, nil)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to accept relay WebSocket", slog.String("ServerName", server), ilog.Err(err))
@@ -446,9 +321,9 @@ func (s *tunnelServer) serveTunnel(rw http.ResponseWriter, r *http.Request) {
 
 	// Decouple websocket.NetConn from ctx: cancelling a NetConn context closes
 	// the underlying TCP connection abruptly without a WebSocket close frame.
-	// Keeping it uncancelled lets serveTunnel close the session when ctx is
-	// cancelled, sending a normal close frame before tearing down the
-	// connection.
+	// Keeping it uncancelled lets the select below call sess.Close()
+	// when ctx is cancelled, which sends a normal close frame
+	// before tearing down the connection.
 	conn := websocket.NetConn(context.WithoutCancel(ctx), ws, websocket.MessageBinary)
 	cfg := httprelay.YamuxConfig()
 	cfg.StreamCloseTimeout = streamCloseTimeout
@@ -463,18 +338,40 @@ func (s *tunnelServer) serveTunnel(rw http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	ts := newTunnelSession(server, sess)
-	if !s.registerSession(server, ts) {
-		closeSession(ctx, server, sess)
+
+	if !s.registerSession(server, sess) {
+		if err := sess.Close(); err != nil {
+			slog.WarnContext(ctx, "Session close error", slog.String("ServerName", server), ilog.Err(err))
+		}
 		return
 	}
 	opened := time.Now()
 	s.openSessions.Add(1)
 	slog.InfoContext(ctx, "Relay client connected over WebSocket", slog.String("ServerName", server))
 
-	closeReason := s.manageSessionLifecycle(ctx, ts)
-	closeSession(ctx, server, sess)
-	s.unregisterSession(server, ts)
+	var maxAgeC <-chan time.Time
+	if s.maxAge > 0 {
+		timer := time.NewTimer(s.maxAge)
+		defer timer.Stop()
+		maxAgeC = timer.C
+	}
+
+	var closeReason string
+	select {
+	case <-sess.CloseChan():
+		closeReason = tunnelCloseReasonPeerClosed
+	case <-ctx.Done():
+		closeReason = tunnelCloseReasonShutdown
+	case <-maxAgeC:
+		closeReason = tunnelCloseReasonMaxAge
+		slog.InfoContext(ctx, "Closing relay client WebSocket tunnel at max age", slog.String("ServerName", server))
+	}
+	if err := sess.Close(); err != nil {
+		slog.WarnContext(ctx, "Session close error", slog.String("ServerName", server), ilog.Err(err))
+	}
+	if replaced := s.unregisterSession(server, sess); replaced && closeReason == tunnelCloseReasonPeerClosed {
+		closeReason = tunnelCloseReasonReplaced
+	}
 	s.openSessions.Add(-1)
 
 	s.tunnelDuration.Record(context.WithoutCancel(ctx), time.Since(opened).Seconds(),
@@ -483,95 +380,35 @@ func (s *tunnelServer) serveTunnel(rw http.ResponseWriter, r *http.Request) {
 		slog.String("ServerName", server), slog.String("Reason", closeReason))
 }
 
-func closeSession(ctx context.Context, server string, sess *yamux.Session) {
-	if err := sess.Close(); err != nil {
-		slog.WarnContext(ctx, "Session close error", slog.String("ServerName", server), ilog.Err(err))
-	}
-}
-
-// reconnectDelay returns reconnectAge minus up to 10% downward jitter so
-// tunnels do not rotate in lockstep.
-func (s *tunnelServer) reconnectDelay() time.Duration {
-	if maxJitter := s.reconnectAge / 10; maxJitter > 0 {
-		return s.reconnectAge - rand.N(maxJitter)
-	}
-	return s.reconnectAge
-}
-
-func (s *tunnelServer) manageSessionLifecycle(ctx context.Context, ts *tunnelSession) string {
-	var softCh, hardCh <-chan time.Time
-	if s.maxAge > 0 {
-		hardTimer := time.NewTimer(s.maxAge)
-		defer hardTimer.Stop()
-		hardCh = hardTimer.C
-		if s.reconnectAge > 0 && s.reconnectAge < s.maxAge {
-			softTimer := time.NewTimer(s.reconnectDelay())
-			defer softTimer.Stop()
-			softCh = softTimer.C
-		}
-	}
-	drainingCh := s.draining
-
-	for {
-		select {
-		case <-ts.sess.CloseChan():
-			return tunnelCloseReasonPeerClosed
-		case <-ctx.Done():
-			return tunnelCloseReasonShutdown
-		case <-ts.drained:
-			return tunnelCloseReasonReplaced
-		case <-hardCh:
-			slog.InfoContext(ctx, "Closing relay client WebSocket tunnel at max age", slog.String("ServerName", ts.server))
-			return tunnelCloseReasonMaxAge
-		case <-drainingCh:
-			drainingCh = nil
-			if !ts.isReplaced() {
-				slog.InfoContext(ctx, "Notifying relay client to reconnect for server shutdown", slog.String("ServerName", ts.server))
-				ts.sendReconnect(ctx, reconnectReasonShutdown)
-			}
-		case <-softCh:
-			softCh = nil
-			if !s.isDraining() && !ts.isReplaced() {
-				slog.InfoContext(ctx, "Requesting relay client tunnel rotation", slog.String("ServerName", ts.server))
-				ts.sendReconnect(ctx, reconnectReasonRotate)
-			}
-		}
-	}
-}
-
-// registerSession makes ts the session that new requests for server use. It
+// registerSession makes sess the session that new requests for server use. It
 // reports false when the server is draining. A session that server already has
-// is marked as replaced: it finishes its open requests and is then closed.
-func (s *tunnelServer) registerSession(server string, ts *tunnelSession) bool {
+// is replaced but not closed, see tunnelServer.
+func (s *tunnelServer) registerSession(server string, sess *yamux.Session) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.isDraining() {
 		return false
 	}
-	// A previous session that is still alive is not closed immediately: it
-	// keeps serving its open streams while new requests go to the newest
-	// session, and is closed once its in-flight requests finish or at max age.
-	prev := s.sessions[server]
-	s.sessions[server] = ts
+	s.sessions[server] = sess
 	s.seen[server] = time.Now()
 	close(s.sessionAdded)
 	s.sessionAdded = make(chan struct{})
-	if prev != nil && prev != ts {
-		prev.markReplaced()
-	}
 	return true
 }
 
-// unregisterSession removes ts as the session of server, unless a newer
-// session has replaced it. Requests for server then wait for a new tunnel or
-// use polling, even if an older session is still open.
-func (s *tunnelServer) unregisterSession(server string, ts *tunnelSession) {
+// unregisterSession removes sess as the session of server, unless a newer
+// session has replaced it. It reports whether a newer session is active for
+// server. Requests for server then wait for a new tunnel or use polling, even
+// if an older session is still open.
+func (s *tunnelServer) unregisterSession(server string, sess *yamux.Session) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.sessions[server] == ts {
+	if s.sessions[server] == sess {
 		delete(s.sessions, server)
 		s.seen[server] = time.Now()
+		return false
 	}
+	return s.sessions[server] != nil
 }
 
 // reapSeen removes disconnected servers whose last activity is before cutoff.
@@ -593,34 +430,29 @@ func (s *tunnelServer) reapSeen(cutoff time.Time) {
 func (s *tunnelServer) session(server string) *yamux.Session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ts := s.sessionLocked(server)
-	if ts == nil {
-		return nil
-	}
-	return ts.sess
+	return s.sessionLocked(server)
 }
 
-func (s *tunnelServer) sessionLocked(server string) *tunnelSession {
-	ts := s.sessions[server]
-	if ts == nil || ts.sess.IsClosed() {
+func (s *tunnelServer) sessionLocked(server string) *yamux.Session {
+	sess := s.sessions[server]
+	if sess == nil || sess.IsClosed() {
 		return nil
 	}
-	return ts
+	return sess
 }
 
 var errTunnelDraining = errors.New("relay server is shutting down")
 
-// acquireOrWaitSession returns a live tunnelSession for server with inFlight
-// incremented; callers must call ts.release() when done. When no session is
+// acquireOrWaitSession returns a live session for server. When no session is
 // open and waitTimeout > 0, it waits if server was recently seen on this
 // instance or the server is still in its startup window. It returns (nil, nil)
 // when the request should fall back to polling (not eligible to wait or wait
 // timed out), and a non-nil error if an eligible wait is aborted because ctx
 // is cancelled or the server is draining.
-func (s *tunnelServer) acquireOrWaitSession(ctx context.Context, server string) (*tunnelSession, error) {
-	ts, sessionAdded, err := s.sessionOrWait(server)
-	if ts != nil || err != nil || sessionAdded == nil {
-		return ts, err
+func (s *tunnelServer) acquireOrWaitSession(ctx context.Context, server string) (*yamux.Session, error) {
+	sess, sessionAdded, err := s.sessionOrWait(server)
+	if sess != nil || err != nil || sessionAdded == nil {
+		return sess, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -639,19 +471,18 @@ func (s *tunnelServer) acquireOrWaitSession(ctx context.Context, server string) 
 			return nil, errTunnelDraining
 		}
 
-		ts, sessionAdded, err = s.sessionOrWait(server)
-		if ts != nil || err != nil || sessionAdded == nil {
-			return ts, err
+		sess, sessionAdded, err = s.sessionOrWait(server)
+		if sess != nil || err != nil || sessionAdded == nil {
+			return sess, err
 		}
 	}
 }
 
-func (s *tunnelServer) sessionOrWait(server string) (*tunnelSession, <-chan struct{}, error) {
+func (s *tunnelServer) sessionOrWait(server string) (*yamux.Session, <-chan struct{}, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if ts := s.sessionLocked(server); ts != nil {
-		ts.acquire()
-		return ts, nil, nil
+	if sess := s.sessionLocked(server); sess != nil {
+		return sess, nil, nil
 	}
 	if s.waitTimeout <= 0 || !s.shouldWaitLocked(server) {
 		return nil, nil, nil
@@ -699,7 +530,7 @@ func (s *tunnelServer) dialStream(ctx context.Context, _, _ string) (net.Conn, e
 	ch := make(chan openResult)
 	go func() {
 		defer s.dials.Done()
-		stream, err := target.session.sess.Open()
+		stream, err := target.session.Open()
 		if err != nil {
 			if errors.Is(err, yamux.ErrRemoteGoAway) {
 				// The relay client is shutting down: it takes no new streams and
@@ -711,7 +542,9 @@ func (s *tunnelServer) dialStream(ctx context.Context, _, _ string) (net.Conn, e
 				// when the first frame of the stream is not written within the
 				// connection write timeout. Close the session so that the relay
 				// client reconnects instead of keeping a tunnel that does not work.
-				closeSession(context.WithoutCancel(ctx), target.server, target.session.sess)
+				if closeErr := target.session.Close(); closeErr != nil {
+					slog.WarnContext(context.WithoutCancel(ctx), "Session close error", slog.String("ServerName", target.server), ilog.Err(closeErr))
+				}
 			}
 			select {
 			case ch <- openResult{err: fmt.Errorf("opening stream to relay client %q: %w", target.server, err)}:
@@ -734,14 +567,14 @@ func (s *tunnelServer) dialStream(ctx context.Context, _, _ string) (net.Conn, e
 	}
 }
 
-// proxyRequest sends a user-client request over ts. It puts the target of the
+// proxyRequest sends a user-client request over sess. It puts the target of the
 // request (server name, path and session) into the request context, where the
 // Rewrite function of the proxy and dialStream read it.
-func (s *tunnelServer) proxyRequest(ctx context.Context, rw http.ResponseWriter, r *http.Request, backendCtx backendContext, ts *tunnelSession) {
+func (s *tunnelServer) proxyRequest(ctx context.Context, rw http.ResponseWriter, r *http.Request, backendCtx backendContext, sess *yamux.Session) {
 	target := proxyTarget{
 		server:  backendCtx.ServerName,
 		path:    backendCtx.Path,
-		session: ts,
+		session: sess,
 	}
 	s.activeRequests.Add(1)
 	defer s.activeRequests.Add(-1)
@@ -758,7 +591,7 @@ func (s *tunnelServer) proxyRequest(ctx context.Context, rw http.ResponseWriter,
 	// before headers. Track mid-response aborts here without swallowing the panic.
 	completed := false
 	defer func() {
-		if !completed && ts.sess.IsClosed() {
+		if !completed && sess.IsClosed() {
 			s.abortedRequests.Add(context.WithoutCancel(ctx), 1)
 		}
 	}()

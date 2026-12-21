@@ -162,6 +162,7 @@ With `--enable_tunnel`, streaming gRPC (server, client, and interactive bidirect
 - `--inactive_request_timeout`: Timeout for inactive requests (default: 60s). In particular, this sets a limit on how long the backend can wait before writing headers and the response status.
 - `--shutdown_delay`: How long to keep accepting HTTP requests after SIGTERM, so that load balancers can stop sending new ones (default: 2s). With `--enable_tunnel`, `/server/ws` returns `503` meanwhile.
 - `--enable_tunnel`: Accept WebSocket tunnels from relay clients (default: false). If false, relay clients fall back to polling. See [WebSocket tunnel](#websocket-tunnel).
+- `--tunnel_max_age`: Maximum age of a WebSocket tunnel before the server closes it (default: 1h; `<= 0` disables the limit). Advertised on the handshake response so relay clients rotate before it expires.
 
 ## Configuration
 

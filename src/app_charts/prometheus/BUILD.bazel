@@ -4,7 +4,7 @@ load("//bazel:app_chart.bzl", "app_chart")
 
 helm_import(
     name = "prometheus-operator-chart",
-    chart = "//third_party/kube-prometheus-stack:kube-prometheus-stack-87.5.1.tgz",
+    chart = "//third_party/kube-prometheus-stack:kube-prometheus-stack-chart",
     visibility = ["//src/app_charts/grafana:__subpackages__"],
 )
 

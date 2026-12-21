@@ -22,25 +22,16 @@ import (
 )
 
 const (
-	// TunnelPath is the path on the relay server where the relay client opens
-	// the tunnel.
+	// TunnelPath is the path on the relay server where the relay client opens the
+	// tunnel.
 	TunnelPath = "/server/ws"
 
-	// ControlHeader marks an in-band HTTP control request sent from
-	// http-relay-server to http-relay-client over a yamux stream. The relay
-	// server strips it from proxied user requests so callers cannot spoof
-	// control commands.
-	ControlHeader = "X-Relay-Control"
-
-	// ControlReconnectPath is the HTTP path for a reconnect control request
-	// asking the relay client to open a parallel replacement tunnel.
-	ControlReconnectPath = "/reconnect"
+	// TunnelMaxAgeHeader is the response header on the /server/ws handshake in
+	// which the relay server advertises its maximum tunnel age as a Go duration
+	// string (for example "1h0m0s"). When absent, invalid, or non-positive, the
+	// relay client does not rotate tunnels proactively.
+	TunnelMaxAgeHeader = "X-Relay-Tunnel-Max-Age"
 )
-
-// ReconnectRequest is the JSON body of a POST to ControlReconnectPath.
-type ReconnectRequest struct {
-	Reason string `json:"reason,omitempty"`
-}
 
 // yamuxMaxStreamWindowSize raises the max per-stream flow control window from
 // yamux's 256 KiB default to sustain high throughput over WAN RTTs.
