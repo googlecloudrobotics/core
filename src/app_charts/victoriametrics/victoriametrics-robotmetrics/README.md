@@ -12,7 +12,7 @@ flowchart LR
         RA[vmagent-vmr] -->|Scrapes| RT[Robot local targets]
     end
     subgraph Cloud[Cloud - victoriametrics-cloudmetrics]
-        ING[Write route - token-vendor auth] --> CEN[vmagent-central - stream aggregation]
+        ING[Write route - token-vendor auth] --> CEN[vmagent-central - ingest fan-out]
         CEN --> VMC[vmcluster vmc]
         CEN -.-> EXT[External remote-write endpoints, e.g. Mimir]
     end

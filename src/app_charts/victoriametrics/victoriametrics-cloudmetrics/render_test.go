@@ -785,6 +785,61 @@ vmagent:
 			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
 		},
 		{
+			name: "bad-vmagent-hpa-stream-arg",
+			values: `
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+    extraArgs:
+      remoteWrite.streamAggr.config: /etc/aggr.yaml
+`,
+			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
+		},
+		{
+			name: "bad-vmagent-hpa-stream-rw",
+			values: `
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+    remoteWrite:
+      - url: https://example.com/write
+        streamAggrConfig:
+          rules:
+            - match: 'foo'
+              interval: 30s
+              outputs: [total_prometheus]
+`,
+			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
+		},
+		{
+			name: "bad-vmagent-hpa-stream-additional-rw",
+			values: `
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+  additionalRemoteWrites:
+    - url: https://example.com/write
+      streamAggrConfig:
+        rules:
+          - match: 'foo'
+            interval: 30s
+            outputs: [total_prometheus]
+`,
+			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
+		},
+		{
 			name: "bad-vmagent-shards-stream-no-shard-by",
 			values: `
 domain: example.com

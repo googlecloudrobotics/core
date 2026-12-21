@@ -10,14 +10,14 @@
   * `vmagent-vmc`;
   * in-cluster Prometheus remote write, at `http://vmagent-central.<namespace>.svc.cluster.local:8429/victoriametrics/cloud/vmagent-central/api/v1/write`.
 
-  It applies stream aggregation and writes to `vminsert-vmc` and to every entry in `vmagentCentral.externalRemoteWrites`.
+  It fans writes out to `vminsert-vmc` and to every entry in `vmagentCentral.externalRemoteWrites` (applying optional central stream aggregation only when running single-replica; collector-side stream aggregation runs upstream on `vmagent-vmc` and `vmagent-vmr`).
 * **The single vmcluster** (`vminsert-vmc`, `vmstorage-vmc`, `vmselect-vmc`) and **`vmalert-vmc`**, which evaluates all cloud and robot rules.
 
 See the [architecture diagram](../README.md#unified-architecture-diagram) for the data flow.
 
 ---
 
-### Central aggregation vmagent (`vmagentCentral` in `values-cloud.yaml`)
+### Central ingest vmagent (`vmagentCentral` in `values-cloud.yaml`)
 
 * `enabled` (default `true`). When `false`, `vmagent-central` is not deployed: `vmagent-vmc` and the robot write route send to `vminsert-vmc` directly.
 * `inlineRelabelConfig`: global relabeling (`-remoteWrite.relabelConfig`), applied before writing to **every** destination, including `vminsert-vmc`.
