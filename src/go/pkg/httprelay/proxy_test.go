@@ -32,7 +32,7 @@ func TestPreserveRequest(t *testing.T) {
 		Headers map[string][]string
 	}
 	gotCh := make(chan request, 1)
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	backend := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		headers := make(map[string][]string)
 		for _, h := range forwardedHeaders {
 			if v, ok := r.Header[h]; ok {
@@ -41,19 +41,20 @@ func TestPreserveRequest(t *testing.T) {
 		}
 		gotCh <- request{Query: r.URL.RawQuery, Headers: headers}
 	}))
-	defer backend.Close()
+	backendClient := backend.Client()
 	backendURL, err := url.Parse(backend.URL)
 	if err != nil {
 		t.Fatalf("url.Parse(%q) failed: %v", backend.URL, err)
 	}
 
-	proxy := httptest.NewServer(&httputil.ReverseProxy{
+	proxy := httptest.NewTestServer(t, &httputil.ReverseProxy{
+		Transport: backendClient.Transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			PreserveRequest(pr)
 			pr.SetURL(backendURL)
 		},
 	})
-	defer proxy.Close()
+	proxyClient := proxy.Client()
 
 	// ReverseProxy drops query parameters containing semicolons and strips
 	// incoming forwarding headers unless PreserveRequest restores them.
@@ -89,7 +90,7 @@ func TestPreserveRequest(t *testing.T) {
 				t.Fatalf("http.NewRequestWithContext() failed: %v", err)
 			}
 			maps.Copy(req.Header, tc.want.Headers)
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := proxyClient.Do(req)
 			if err != nil {
 				t.Fatalf("GET %s failed: %v", req.URL, err)
 			}
