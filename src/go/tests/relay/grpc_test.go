@@ -1348,9 +1348,6 @@ func TestPeriodicRotationOverWebSocketTunnel(t *testing.T) {
 	// Wait for the client to proactively open a replacement tunnel before TunnelMaxAge.
 	waitEvent(&openedIDs, 2, 5*time.Second, "replacement tunnel open")
 
-	// Wait past the 10% rotate grace (400ms) while keeping BiDiStream open to
-	// verify tunnel 1 stays alive for in-flight streams after GoAway.
-	time.Sleep(450 * time.Millisecond)
 	eventsMu.Lock()
 	earlyClosed := append([]int32(nil), closedIDs...)
 	eventsMu.Unlock()

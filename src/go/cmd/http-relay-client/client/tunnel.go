@@ -53,11 +53,6 @@ const (
 	// tunnelResetBackoffAfter is the minimum time a tunnel must stay open
 	// before a disconnect resets the reconnect backoff and retries immediately.
 	tunnelResetBackoffAfter = 10 * time.Second
-
-	// tunnelRotateGrace bounds how long a replaced session keeps accepting
-	// streams after its replacement connects so the server finishes switching
-	// traffic to the new session before GoAway.
-	tunnelRotateGrace = time.Second
 )
 
 // errTunnelNotFound reports that the relay server answered 404 to the tunnel
@@ -161,10 +156,6 @@ func rotateDelay(maxAge time.Duration) time.Duration {
 	return target
 }
 
-func rotateGrace(maxAge time.Duration) time.Duration {
-	return min(tunnelRotateGrace, maxAge/10)
-}
-
 func sleepContext(ctx context.Context, d time.Duration) {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -223,11 +214,10 @@ func (c *tunnelClient) run(ctx context.Context) {
 			if nextSess, nextMaxAge, ok := c.connectWithBackoff(ctx, newReconnectBackoff(), done); ok {
 				slog.InfoContext(ctx, "Rotated WebSocket tunnel to relay server", slog.String("ServerName", c.config.ServerName))
 				reconnectBackoff.Reset()
-				oldSess, oldDone, oldCancel := sess, done, cancelSess
-				grace := rotateGrace(maxAge)
+				oldDone, oldCancel := done, cancelSess
 				remaining := maxAge - time.Since(connectedAt)
 				retired.Go(func() {
-					c.retireSession(ctx, oldSess, oldDone, oldCancel, grace, remaining)
+					c.retireSession(ctx, oldDone, oldCancel, remaining)
 				})
 				sess = nextSess
 				maxAge = nextMaxAge
@@ -338,9 +328,8 @@ func (c *tunnelClient) connectWithBackoff(ctx context.Context, bo *backoff.Expon
 }
 
 // retireSession lets a replaced session keep serving in-flight streams until
-// the server closes it or remaining expires, calling GoAway after grace so
-// nothing opens new streams on it.
-func (c *tunnelClient) retireSession(ctx context.Context, sess *yamux.Session, done <-chan struct{}, cancel context.CancelFunc, grace, remaining time.Duration) {
+// the server closes it or remaining expires.
+func (c *tunnelClient) retireSession(ctx context.Context, done <-chan struct{}, cancel context.CancelFunc, remaining time.Duration) {
 	defer func() {
 		cancel()
 		<-done
@@ -348,31 +337,11 @@ func (c *tunnelClient) retireSession(ctx context.Context, sess *yamux.Session, d
 	if remaining <= 0 {
 		return
 	}
-	deadline := time.NewTimer(remaining)
-	defer deadline.Stop()
-
-	if grace > 0 && grace < remaining {
-		graceTimer := time.NewTimer(grace)
-		select {
-		case <-graceTimer.C:
-		case <-done:
-			graceTimer.Stop()
-			return
-		case <-deadline.C:
-			graceTimer.Stop()
-			return
-		case <-ctx.Done():
-			graceTimer.Stop()
-			return
-		}
-	}
-	if err := sess.GoAway(); err != nil && !errors.Is(err, yamux.ErrSessionShutdown) {
-		slog.DebugContext(ctx, "Session GoAway error", slog.String("ServerName", c.config.ServerName), ilog.Err(err))
-	}
-
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
 	select {
 	case <-done:
-	case <-deadline.C:
+	case <-timer.C:
 	case <-ctx.Done():
 	}
 }
@@ -417,10 +386,7 @@ func (c *tunnelClient) connect(ctx context.Context) (*yamux.Session, time.Durati
 		return nil, 0, err
 	}
 
-	var maxAge time.Duration
-	if resp != nil {
-		maxAge = parseTunnelMaxAge(ctx, c.config.ServerName, resp.Header.Get(httprelay.TunnelMaxAgeHeader))
-	}
+	maxAge := parseTunnelMaxAge(ctx, c.config.ServerName, resp.Header.Get(httprelay.TunnelMaxAgeHeader))
 
 	// Decouple websocket.NetConn from ctx: cancelling a NetConn context closes
 	// the underlying TCP connection abruptly without a WebSocket close frame.

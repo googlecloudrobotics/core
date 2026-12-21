@@ -1017,24 +1017,6 @@ func TestTunnelClientProactiveRotationDrainsInFlightRequest(t *testing.T) {
 			t.Fatalf("GET /fast on replacement session = (%d, %q, %v), want (200, %q, nil)", status, body, err, "fast-ok")
 		}
 
-		// Before the handoff grace period elapses, sess1 still accepts new streams.
-		time.Sleep(tunnelRotateGrace - time.Millisecond)
-		synctest.Wait()
-		if status, body, err := getTunnelBody(ctx, sess1, "http://bot/fast"); err != nil || status != http.StatusOK || body != "fast-ok" {
-			t.Fatalf("GET /fast on old session during rotate grace = (%d, %q, %v), want (200, %q, nil)", status, body, err, "fast-ok")
-		}
-
-		// After the handoff grace period, sess1 rejects new streams with GoAway
-		// while keeping the in-flight /slow request alive until maxAge.
-		time.Sleep(2 * time.Millisecond)
-		synctest.Wait()
-		if sess1.IsClosed() {
-			t.Fatal("sess1 closed while /slow was still in flight")
-		}
-		if _, err := sess1.Open(); !errors.Is(err, yamux.ErrRemoteGoAway) {
-			t.Errorf("sess1.Open() after rotate grace = %v, want %v", err, yamux.ErrRemoteGoAway)
-		}
-
 		close(release)
 		gotSlow := <-slowCh
 		if gotSlow.err != nil || gotSlow.status != http.StatusOK || gotSlow.body != "slow-ok" {
