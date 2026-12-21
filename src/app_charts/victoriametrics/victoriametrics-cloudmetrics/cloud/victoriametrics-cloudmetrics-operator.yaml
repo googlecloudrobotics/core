@@ -100,7 +100,8 @@
 {{- $remoteWriteURL := printf "http://%s.%s.%s:%s%sapi/v1/write" (include "victoriametrics-cloudmetrics.writeTargetService" .) .Release.Namespace $clusterDomain (include "victoriametrics-cloudmetrics.writeTargetPort" .) (include "victoriametrics-cloudmetrics.writeTargetPathPrefix" .) -}}
 {{- if .Values.victoriametrics_cloudmetrics_remote_write_url -}}
   {{- $overrideURL := toString .Values.victoriametrics_cloudmetrics_remote_write_url -}}
-  {{- if and $isSecondary (contains ".svc.cluster.local" (lower $overrideURL)) -}}
+   {{- $host := lower (regexReplaceAll ":[0-9]+$" (get (urlParse $overrideURL) "host") "") -}}
+    {{- if and $isSecondary (or (hasSuffix ".svc.cluster.local" $host) (hasSuffix ".svc" $host) (not (contains "." $host))) -}}
     {{- fail (printf "victoriametrics-cloudmetrics: victoriametrics_cloudmetrics_remote_write_url (%q) targets a cluster-local .svc.cluster.local Service and cannot be used on secondary regions (leave empty to route to primary via MCS svc.clusterset.local)" $overrideURL) -}}
   {{- end -}}
   {{- $remoteWriteURL = $overrideURL -}}
