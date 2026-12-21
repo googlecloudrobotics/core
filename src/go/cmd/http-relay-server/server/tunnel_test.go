@@ -1035,6 +1035,11 @@ func TestTunnelHandshakeMaxAgeHeader(t *testing.T) {
 			maxAge:  0,
 			wantSet: false,
 		},
+		{
+			name:    "negative",
+			maxAge:  -time.Second,
+			wantSet: false,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
