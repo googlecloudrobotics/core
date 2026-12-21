@@ -99,7 +99,11 @@
 {{- $clusterDomain := ternary "svc.clusterset.local" "svc.cluster.local" (ne $isSecondary "") -}}
 {{- $remoteWriteURL := printf "http://%s.%s.%s:%s%sapi/v1/write" (include "victoriametrics-cloudmetrics.writeTargetService" .) .Release.Namespace $clusterDomain (include "victoriametrics-cloudmetrics.writeTargetPort" .) (include "victoriametrics-cloudmetrics.writeTargetPathPrefix" .) -}}
 {{- if .Values.victoriametrics_cloudmetrics_remote_write_url -}}
-  {{- $remoteWriteURL = toString .Values.victoriametrics_cloudmetrics_remote_write_url -}}
+  {{- $overrideURL := toString .Values.victoriametrics_cloudmetrics_remote_write_url -}}
+  {{- if and $isSecondary (contains ".svc.cluster.local" (lower $overrideURL)) -}}
+    {{- fail (printf "victoriametrics-cloudmetrics: victoriametrics_cloudmetrics_remote_write_url (%q) targets a cluster-local .svc.cluster.local Service and cannot be used on secondary regions (leave empty to route to primary via MCS svc.clusterset.local)" $overrideURL) -}}
+  {{- end -}}
+  {{- $remoteWriteURL = $overrideURL -}}
 {{- end -}}
 {{- $data = $data | replace "\"${CR_VICTORIAMETRICS_CLOUDMETRICS_REMOTE_WRITE_URL}\"" (quote $remoteWriteURL) -}}
 {{- $data = $data | replace "${CR_VICTORIAMETRICS_CLOUDMETRICS_REMOTE_WRITE_URL}" (quote $remoteWriteURL) -}}
@@ -930,10 +934,11 @@
 
 {{- $data = $data | replace "HELM-NAMESPACE" .Release.Namespace -}}
 
-# Expand extra objects if any
-{{- if .Values.extraObjects }}
+# Expand extra objects if any (extraObjects applies to primary; secondaryExtraObjects applies to secondary regions).
+{{- $effectiveExtraObjects := ternary (.Values.secondaryExtraObjects | default list) (.Values.extraObjects | default list) (ne $isSecondary "") -}}
+{{- if $effectiveExtraObjects }}
   {{- $formattedExtraObjects := "" -}}
-  {{- range $index, $obj := .Values.extraObjects -}}
+  {{- range $index, $obj := $effectiveExtraObjects -}}
     {{- if $index -}}
       {{- $formattedExtraObjects = printf "%s\n---\n%s" $formattedExtraObjects (toYaml $obj | nindent 0) -}}
     {{- else -}}
