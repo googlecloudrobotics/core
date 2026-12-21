@@ -628,6 +628,63 @@ vmagentCentral:
 			t.Errorf("secondary no-central remoteWrite[0].url = %q, want %q", got, wantURL)
 		}
 	})
+
+	t.Run("secondary_extra_objects", func(t *testing.T) {
+		t.Parallel()
+		docs := cloudChart.RenderOK(t, `
+domain: europe-west1.portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: europe-west1
+is_primary_region: false
+has_additional_regions: true
+victoriametrics_cloudmetrics_remote_write_url: "http://custom-central.app-victoriametrics-cloudmetrics.svc.clusterset.local:8429/victoriametrics/cloud/vmagent-central/api/v1/write"
+extraObjects:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: primary-only-extra
+secondaryExtraObjects:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: secondary-only-extra
+`)
+		vmagent := charttest.FindDoc(t, docs, "VMAgent", "vmc")
+		rws := charttest.MustSlice(t, vmagent.Object, "spec", "remoteWrite")
+		rw0, ok := rws[0].(map[string]any)
+		if !ok {
+			t.Fatalf("remoteWrite[0] unexpected type %T", rws[0])
+		}
+		wantURL := "http://custom-central.app-victoriametrics-cloudmetrics.svc.clusterset.local:8429/victoriametrics/cloud/vmagent-central/api/v1/write"
+		if got := charttest.MustString(t, rw0, "url"); got != wantURL {
+			t.Errorf("secondary override remoteWrite[0].url = %q, want %q", got, wantURL)
+		}
+		charttest.FindDoc(t, docs, "ConfigMap", "secondary-only-extra")
+		charttest.AssertNoDoc(t, docs, "ConfigMap", "primary-only-extra")
+	})
+
+	t.Run("primary_extra_objects", func(t *testing.T) {
+		t.Parallel()
+		docs := cloudChart.RenderOK(t, `
+domain: portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: us-central1
+is_primary_region: true
+has_additional_regions: true
+extraObjects:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: primary-only-extra
+secondaryExtraObjects:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: secondary-only-extra
+`)
+		charttest.FindDoc(t, docs, "ConfigMap", "primary-only-extra")
+		charttest.AssertNoDoc(t, docs, "ConfigMap", "secondary-only-extra")
+	})
 }
 
 func TestValidationGuardrails(t *testing.T) {
@@ -1191,6 +1248,17 @@ region: ""
 is_primary_region: false
 `,
 			wantErr: "secondary region requires region or vmagent.spec.externalLabels.cluster",
+		},
+		{
+			name: "bad-secondary-local-remote-write",
+			values: `
+domain: europe-west1.portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: europe-west1
+is_primary_region: false
+victoriametrics_cloudmetrics_remote_write_url: "http://vminsert-vmc.app-victoriametrics-cloudmetrics.svc.cluster.local:8480/insert/0/prometheus/api/v1/write"
+`,
+			wantErr: "cannot be used on secondary regions",
 		},
 	}
 
