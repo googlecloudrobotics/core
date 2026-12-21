@@ -1237,9 +1237,10 @@ func TestFallbackToPollingWhenTunnelBlocked(t *testing.T) {
 }
 
 func TestPeriodicRotationOverWebSocketTunnel(t *testing.T) {
+	const tunnelMaxAge = 4 * time.Second
 	relayServer, relayAddr, _ := startRelayServer(t.Context(), t, server.Config{
 		EnableTunnel: true,
-		TunnelMaxAge: 3 * time.Second,
+		TunnelMaxAge: tunnelMaxAge,
 	})
 
 	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1255,14 +1256,48 @@ func TestPeriodicRotationOverWebSocketTunnel(t *testing.T) {
 	// 101 upgrade and close without polling internal server state.
 	type tunnelIDKey struct{}
 	var nextTunnelID atomic.Int32
-	tunnelOpened := make(chan int32, 8)
-	tunnelClosed := make(chan int32, 8)
+	var eventsMu sync.Mutex
+	var openedIDs, closedIDs []int32
+	eventNotify := make(chan struct{}, 1)
+	recordEvent := func(dst *[]int32, id int32) {
+		eventsMu.Lock()
+		*dst = append(*dst, id)
+		eventsMu.Unlock()
+		select {
+		case eventNotify <- struct{}{}:
+		default:
+		}
+	}
+	waitEvent := func(src *[]int32, want int32, timeout time.Duration, desc string) {
+		t.Helper()
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		for {
+			eventsMu.Lock()
+			if len(*src) > 0 {
+				got := (*src)[0]
+				*src = (*src)[1:]
+				eventsMu.Unlock()
+				if got != want {
+					t.Fatalf("%s id = %d, want %d", desc, got, want)
+				}
+				return
+			}
+			eventsMu.Unlock()
+			select {
+			case <-eventNotify:
+			case <-deadline.C:
+				t.Fatalf("timed out waiting for %s %d after %v", desc, want, timeout)
+			}
+		}
+	}
+
 	gwTransport := &http.Transport{}
 	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: relayAddr})
 	proxy.Transport = gwTransport
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		if id, ok := resp.Request.Context().Value(tunnelIDKey{}).(int32); ok && resp.StatusCode == http.StatusSwitchingProtocols {
-			tunnelOpened <- id
+			recordEvent(&openedIDs, id)
 		}
 		return nil
 	}
@@ -1270,7 +1305,7 @@ func TestPeriodicRotationOverWebSocketTunnel(t *testing.T) {
 		if r.URL.Path == httprelay.TunnelPath {
 			id := nextTunnelID.Add(1)
 			r = r.WithContext(context.WithValue(r.Context(), tunnelIDKey{}, id))
-			defer func() { tunnelClosed <- id }()
+			defer func() { recordEvent(&closedIDs, id) }()
 		}
 		proxy.ServeHTTP(w, r)
 	}))
@@ -1291,14 +1326,7 @@ func TestPeriodicRotationOverWebSocketTunnel(t *testing.T) {
 	cfg.NumPendingRequests = 0
 	startRelayClient(t, cfg)
 
-	select {
-	case id := <-tunnelOpened:
-		if id != 1 {
-			t.Fatalf("first tunnel id = %d, want 1", id)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("initial WebSocket tunnel did not open within 5s")
-	}
+	waitEvent(&openedIDs, 1, 5*time.Second, "initial tunnel open")
 	waitForTunnel(t, relayServer, tunnelTestServerName)
 
 	grpcClient := dialRelayGRPC(t, relayAddr)
@@ -1318,22 +1346,18 @@ func TestPeriodicRotationOverWebSocketTunnel(t *testing.T) {
 	}
 
 	// Wait for the client to proactively open a replacement tunnel before TunnelMaxAge.
-	select {
-	case id := <-tunnelOpened:
-		if id != 2 {
-			t.Fatalf("replacement tunnel id = %d, want 2", id)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("relay client did not open a replacement tunnel within 5s")
+	waitEvent(&openedIDs, 2, 5*time.Second, "replacement tunnel open")
+
+	// Wait past the 10% rotate grace (400ms) while keeping BiDiStream open to
+	// verify tunnel 1 stays alive for in-flight streams after GoAway.
+	time.Sleep(450 * time.Millisecond)
+	eventsMu.Lock()
+	earlyClosed := append([]int32(nil), closedIDs...)
+	eventsMu.Unlock()
+	if len(earlyClosed) > 0 {
+		t.Fatalf("tunnel %v closed while BiDiStream was still active before max age", earlyClosed)
 	}
 
-	// The old tunnel must stay open while the in-flight stream is active, and
-	// new unary calls must keep succeeding during the handoff.
-	select {
-	case closedID := <-tunnelClosed:
-		t.Fatalf("tunnel %d closed while BiDiStream was still active", closedID)
-	default:
-	}
 	duringResp, err := grpcClient.Unary(relayCallContext(t), &rt.StringMessage{Value: "during"})
 	if err != nil {
 		t.Fatalf("Unary(%q) during rotation failed: %v", "during", err)
@@ -1342,7 +1366,7 @@ func TestPeriodicRotationOverWebSocketTunnel(t *testing.T) {
 		t.Errorf("Unary(%q) during rotation = %q, want %q", "during", duringResp.GetValue(), want)
 	}
 
-	// Finish the in-flight stream on tunnel 1 and confirm tunnel 1 drains and closes.
+	// Finish the in-flight stream on tunnel 1 and confirm tunnel 1 closes at max age.
 	if err := stream.Send(&rt.StringMessage{Value: "after"}); err != nil {
 		t.Fatalf("BiDiStream.Send(%q) across rotation failed: %v", "after", err)
 	}
@@ -1360,14 +1384,7 @@ func TestPeriodicRotationOverWebSocketTunnel(t *testing.T) {
 		t.Errorf("BiDiStream.Recv() after CloseSend = %v, want io.EOF", err)
 	}
 
-	select {
-	case closedID := <-tunnelClosed:
-		if closedID != 1 {
-			t.Errorf("closed tunnel id = %d, want 1", closedID)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("replaced tunnel 1 did not close within 5s after draining")
-	}
+	waitEvent(&closedIDs, 1, 5*time.Second, "replaced tunnel close")
 
 	// Verify the replacement tunnel continues serving after tunnel 1 is gone.
 	afterResp, err := grpcClient.Unary(relayCallContext(t), &rt.StringMessage{Value: "after-drain"})

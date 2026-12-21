@@ -881,7 +881,7 @@ func TestTunnelClientConnectParsesMaxAge(t *testing.T) {
 				<-done
 				_ = ws.CloseNow()
 			})
-			t.Cleanup(func() { close(done) })
+			defer close(done)
 
 			sess, gotMaxAge, err := c.connect(t.Context())
 			if err != nil {
@@ -943,7 +943,7 @@ func TestTunnelClientProactiveRotationDrainsInFlightRequest(t *testing.T) {
 		}))
 		backendClient := backend.Client()
 
-		sessionsCh := make(chan *yamux.Session, 4)
+		sessionsCh := make(chan *yamux.Session)
 		relay := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(httprelay.TunnelMaxAgeHeader, maxAge.String())
 			ws, err := websocket.Accept(w, r, nil)
@@ -956,7 +956,12 @@ func TestTunnelClientProactiveRotationDrainsInFlightRequest(t *testing.T) {
 				_ = conn.Close()
 				return
 			}
-			sessionsCh <- sess
+			select {
+			case sessionsCh <- sess:
+			case <-r.Context().Done():
+				_ = sess.Close()
+				return
+			}
 			select {
 			case <-sess.CloseChan():
 			case <-r.Context().Done():
@@ -1012,9 +1017,16 @@ func TestTunnelClientProactiveRotationDrainsInFlightRequest(t *testing.T) {
 			t.Fatalf("GET /fast on replacement session = (%d, %q, %v), want (200, %q, nil)", status, body, err, "fast-ok")
 		}
 
+		// Before the handoff grace period elapses, sess1 still accepts new streams.
+		time.Sleep(tunnelRotateGrace - time.Millisecond)
+		synctest.Wait()
+		if status, body, err := getTunnelBody(ctx, sess1, "http://bot/fast"); err != nil || status != http.StatusOK || body != "fast-ok" {
+			t.Fatalf("GET /fast on old session during rotate grace = (%d, %q, %v), want (200, %q, nil)", status, body, err, "fast-ok")
+		}
+
 		// After the handoff grace period, sess1 rejects new streams with GoAway
-		// while keeping the in-flight /slow request alive.
-		time.Sleep(tunnelRotateGrace + time.Millisecond)
+		// while keeping the in-flight /slow request alive until maxAge.
+		time.Sleep(2 * time.Millisecond)
 		synctest.Wait()
 		if sess1.IsClosed() {
 			t.Fatal("sess1 closed while /slow was still in flight")
@@ -1029,11 +1041,14 @@ func TestTunnelClientProactiveRotationDrainsInFlightRequest(t *testing.T) {
 			t.Errorf("in-flight GET /slow across rotation = (%d, %q, %v), want (200, %q, nil)", gotSlow.status, gotSlow.body, gotSlow.err, "slow-ok")
 		}
 
+		// Even when the fake server does not close sess1, the client closes it
+		// once its remaining maxAge elapses.
+		time.Sleep(time.Until(connectedAt.Add(maxAge)) + time.Millisecond)
 		synctest.Wait()
 		select {
 		case <-sess1.CloseChan():
 		default:
-			t.Error("sess1 stayed open after in-flight request drained")
+			t.Error("sess1 stayed open past maxAge")
 		}
 
 		if status, body, err := getTunnelBody(ctx, sess2, "http://bot/fast"); err != nil || status != http.StatusOK || body != "fast-ok" {
@@ -1052,7 +1067,7 @@ func TestTunnelClientRotationFailureKeepsExistingTunnel(t *testing.T) {
 
 		var attempts atomic.Int32
 		rotationFailed := make(chan struct{})
-		sessionsCh := make(chan *yamux.Session, 4)
+		sessionsCh := make(chan *yamux.Session)
 		relay := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if attempts.Add(1) == 2 {
 				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
@@ -1070,7 +1085,12 @@ func TestTunnelClientRotationFailureKeepsExistingTunnel(t *testing.T) {
 				_ = conn.Close()
 				return
 			}
-			sessionsCh <- sess
+			select {
+			case sessionsCh <- sess:
+			case <-r.Context().Done():
+				_ = sess.Close()
+				return
+			}
 			select {
 			case <-sess.CloseChan():
 			case <-r.Context().Done():
@@ -1097,25 +1117,27 @@ func TestTunnelClientRotationFailureKeepsExistingTunnel(t *testing.T) {
 			<-runDone
 		}()
 
+		connectedAt := time.Now()
 		sess1 := <-sessionsCh
 		<-rotationFailed
+		synctest.Wait()
 
 		// A failed rotation attempt must leave the existing tunnel serving.
 		if status, body, err := getTunnelBody(ctx, sess1, "http://bot/ping"); err != nil || status != http.StatusOK || body != "ok" {
 			t.Fatalf("GET /ping on sess1 after failed rotation = (%d, %q, %v), want (200, %q, nil)", status, body, err, "ok")
 		}
 
-		// The retry succeeds and drains sess1.
+		// The retry succeeds and sess1 closes once its remaining maxAge elapses.
 		sess2 := <-sessionsCh
 		if status, body, err := getTunnelBody(ctx, sess2, "http://bot/ping"); err != nil || status != http.StatusOK || body != "ok" {
 			t.Errorf("GET /ping on replacement session = (%d, %q, %v), want (200, %q, nil)", status, body, err, "ok")
 		}
-		time.Sleep(tunnelRotateGrace + time.Millisecond)
+		time.Sleep(time.Until(connectedAt.Add(maxAge)) + time.Millisecond)
 		synctest.Wait()
 		select {
 		case <-sess1.CloseChan():
 		default:
-			t.Error("sess1 stayed open after replacement connected and grace elapsed")
+			t.Error("sess1 stayed open past maxAge after replacement connected")
 		}
 	})
 }

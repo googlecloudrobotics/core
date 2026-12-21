@@ -49,11 +49,12 @@ func TestNewMeterProviderPrometheusOutput(t *testing.T) {
 		EnableTunnel:  true,
 		MeterProvider: mp,
 	})
-	ts := httptest.NewServer(s.Handler())
-	t.Cleanup(ts.Close)
+	ts := httptest.NewTestServer(t, s.Handler())
+	hc := ts.Client()
 
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + httprelay.TunnelPath
 	ws, resp, err := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{
+		HTTPClient: hc,
 		HTTPHeader: http.Header{"X-Server-Name": {"bot"}},
 	})
 	if err != nil {
@@ -96,7 +97,6 @@ func TestNewMeterProviderPrometheusOutput(t *testing.T) {
 		}
 	})
 
-	hc := ts.Client()
 	doGET := func(ctx context.Context, rawURL string) (int, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {

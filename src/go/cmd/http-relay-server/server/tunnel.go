@@ -369,7 +369,7 @@ func (s *tunnelServer) serveTunnel(rw http.ResponseWriter, r *http.Request) {
 	if err := sess.Close(); err != nil {
 		slog.WarnContext(ctx, "Session close error", slog.String("ServerName", server), ilog.Err(err))
 	}
-	if replaced := s.unregisterSession(server, sess); replaced && closeReason == tunnelCloseReasonPeerClosed {
+	if replaced := s.unregisterSession(server, sess); replaced && (closeReason == tunnelCloseReasonPeerClosed || closeReason == tunnelCloseReasonMaxAge) {
 		closeReason = tunnelCloseReasonReplaced
 	}
 	s.openSessions.Add(-1)
