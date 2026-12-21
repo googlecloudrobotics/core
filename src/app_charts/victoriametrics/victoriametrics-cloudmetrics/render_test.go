@@ -405,6 +405,22 @@ vmagentCentral:
 	}
 }
 
+func TestCentralUnshardedPDBMaxUnavailable(t *testing.T) {
+	t.Parallel()
+	docs := cloudChart.RenderOK(t, `
+domain: example.com
+project: test-project
+vmagentCentral:
+  podDisruptionBudget:
+    maxUnavailable: 1
+`)
+	central := charttest.FindDoc(t, docs, "VMAgent", "central")
+	if got := charttest.MustInt64(t, central.Object, "spec", "podDisruptionBudget", "maxUnavailable"); got != 1 {
+		t.Errorf("VMAgent/central spec.podDisruptionBudget.maxUnavailable = %d, want 1", got)
+	}
+	charttest.AssertNoDoc(t, docs, "PodDisruptionBudget", "vmagent-central")
+}
+
 func TestVmagentStreamAggr(t *testing.T) {
 	t.Parallel()
 
@@ -1079,6 +1095,17 @@ vmagentCentral:
     minAvailable: 1
 `,
 			wantErr: "minAvailable (1) must be < initial shard count (1)",
+		},
+		{
+			name: "bad-central-unsharded-pdb-min1",
+			values: `
+domain: example.com
+project: test-project
+vmagentCentral:
+  podDisruptionBudget:
+    minAvailable: 1
+`,
+			wantErr: "minAvailable (1) must be < replicaCount (1)",
 		},
 		{
 			name: "bad-central-hpa-stateful",
