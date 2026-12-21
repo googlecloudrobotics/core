@@ -55,12 +55,10 @@ var (
 		"Timeout for inactive backends. Backends (robots) that have not shown any activity for this duration will be cleaned up along with their metrics.")
 	pprofPort     = flag.Int("pprof_port", 0, "If non-zero, serves pprof endpoints on this port.")
 	shutdownDelay = flag.Duration("shutdown_delay", 2*time.Second,
-		"How long to keep accepting HTTP requests after SIGTERM, so that load balancers can stop sending new ones. With --enable_tunnel, /server/ws returns 503 and relay clients are asked to reconnect meanwhile.")
-	enableTunnel = flag.Bool("enable_tunnel", false, "Accept WebSocket yamux tunnels from relay clients. If false, relay clients fall back to HTTP polling.")
-	tunnelMaxAge = flag.Duration("tunnel_max_age", time.Hour,
-		"Hard maximum lifetime of a single WebSocket tunnel before forced close (<= 0 disables forced close and periodic rotation).")
-	tunnelReconnectAge = flag.Duration("tunnel_reconnect_age", 50*time.Minute,
-		"How long a WebSocket tunnel stays open before asking the relay client to open a replacement (jittered downward up to 10%; <= 0 disables periodic rotation; requires --tunnel_max_age > 0).")
+		"How long to keep accepting HTTP requests after SIGTERM, so that load balancers can stop sending new ones. With --enable_tunnel, /server/ws returns 503 meanwhile.")
+	enableTunnel      = flag.Bool("enable_tunnel", false, "Accept WebSocket yamux tunnels from relay clients. If false, relay clients fall back to HTTP polling.")
+	tunnelMaxAge      = flag.Duration("tunnel_max_age", time.Hour,
+		"Maximum age of a WebSocket tunnel before the server closes it. Advertised in the handshake response so relay clients rotate before it expires (<= 0 disables the limit).")
 	tunnelWaitTimeout = flag.Duration("tunnel_wait_timeout", 10*time.Second,
 		"How long caller requests wait for a WebSocket tunnel to connect on relay-client startup or reconnect (<= 0 disables waiting).")
 	tunnelStartupWaitWindow = flag.Duration("tunnel_startup_wait_window", 30*time.Second,
@@ -104,7 +102,6 @@ func main() {
 		ShutdownDelay:           *shutdownDelay,
 		EnableTunnel:            *enableTunnel,
 		TunnelMaxAge:            *tunnelMaxAge,
-		TunnelReconnectAge:      *tunnelReconnectAge,
 		TunnelWaitTimeout:       *tunnelWaitTimeout,
 		TunnelStartupWaitWindow: *tunnelStartupWaitWindow,
 	})

@@ -30,13 +30,12 @@ import (
 	"strings"
 	"time"
 
-	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
-	"github.com/googlecloudrobotics/ilog"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
-	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
+	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
+	"github.com/googlecloudrobotics/ilog"
+
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -44,6 +43,9 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
+
+	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
+	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
 )
 
 var (
@@ -84,20 +86,16 @@ type Config struct {
 	TracerProvider trace.TracerProvider
 	// ShutdownDelay keeps the HTTP listener accepting requests briefly after
 	// cancellation starts. This covers load-balancer endpoint propagation.
-	// With EnableTunnel, /server/ws returns 503 meanwhile and relay clients
-	// have been asked to reconnect elsewhere.
+	// With EnableTunnel, /server/ws returns 503 meanwhile.
 	ShutdownDelay time.Duration
 	// EnableTunnel lets relay clients connect over a WebSocket yamux tunnel.
 	// Without it they fall back to HTTP polling.
 	EnableTunnel bool
-	// TunnelMaxAge hard-caps how long a single WebSocket tunnel may stay open
-	// before forced close (<= 0 disables forced close and periodic rotation).
+	// TunnelMaxAge bounds how long a WebSocket tunnel stays open before the
+	// server closes it. The server advertises this limit in the
+	// X-Relay-Tunnel-Max-Age handshake response header so relay clients can
+	// rotate before it expires (<= 0 disables the limit).
 	TunnelMaxAge time.Duration
-	// TunnelReconnectAge controls how long a WebSocket tunnel stays open before
-	// asking the relay client to open a replacement (jittered downward up to
-	// 10%; <= 0 disables periodic rotation). Requires TunnelMaxAge > 0 and
-	// TunnelReconnectAge < TunnelMaxAge.
-	TunnelReconnectAge time.Duration
 	// TunnelWaitTimeout bounds how long user requests wait for a WebSocket
 	// tunnel to appear after a disconnect or during TunnelStartupWaitWindow
 	// (<= 0 disables waiting).
@@ -423,14 +421,13 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 	trace.SpanFromContext(r.Context()).SetAttributes(serverNameAttr)
 
 	if s.conf.EnableTunnel {
-		ts, err := s.tunnel.acquireOrWaitSession(ctx, backendCtx.ServerName)
+		sess, err := s.tunnel.acquireOrWaitSession(ctx, backendCtx.ServerName)
 		if err != nil {
 			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 			return
 		}
-		if ts != nil {
-			defer ts.release()
-			s.tunnel.proxyRequest(ctx, w, r, *backendCtx, ts)
+		if sess != nil {
+			s.tunnel.proxyRequest(ctx, w, r, *backendCtx, sess)
 			recordGRPCStatus(w.Header(), span, trace.SpanFromContext(r.Context()))
 			return
 		}
@@ -573,6 +570,9 @@ func (s *Server) serverRequest(w http.ResponseWriter, r *http.Request) {
 	if server == "" {
 		// Fall back to the server query parameter for backwards compatibility with older clients.
 		server = r.URL.Query().Get("server")
+		if server != "" {
+			brokerRequestsMissingServerHeader.WithLabelValues("server_request", server).Inc()
+		}
 	}
 	if server == "" {
 		http.Error(w, "Missing X-Server-Name header or server query parameter", http.StatusBadRequest)
@@ -607,9 +607,9 @@ func (s *Server) serverRequestStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Missing id query parameter", http.StatusBadRequest)
 		return
 	}
-	if r.URL.Query().Get("server") == "" {
+	if r.Header.Get("X-Server-Name") == "" {
 		backendName := strings.SplitN(id, ":", 2)[0]
-		brokerRequestsMissingServerParam.WithLabelValues("server_requeststream", backendName).Inc()
+		brokerRequestsMissingServerHeader.WithLabelValues("server_requeststream", backendName).Inc()
 	}
 	data, ok := s.b.GetRequestStream(id)
 	if !ok {
@@ -640,9 +640,9 @@ func (s *Server) serverResponse(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if r.URL.Query().Get("server") == "" {
+	if r.Header.Get("X-Server-Name") == "" {
 		backendName := strings.SplitN(br.GetId(), ":", 2)[0]
-		brokerRequestsMissingServerParam.WithLabelValues("server_response", backendName).Inc()
+		brokerRequestsMissingServerHeader.WithLabelValues("server_response", backendName).Inc()
 	}
 
 	// Send the response to the actual user-client using our broker.

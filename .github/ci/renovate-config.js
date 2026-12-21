@@ -23,8 +23,12 @@ export default {
   allowedCommands: [
     '^bazel mod deps --lockfile_mode=update$',
     '^python3 -m pip install pyyaml$',
+    '^src/app_charts/base/fluent-bit-helm\\.sh$',
+    '^src/app_charts/prometheus/update_prometheus_adapter\\.sh$',
     '^third_party/cert-manager/update\\.sh$',
     '^third_party/envoy-gateway/update\\.sh$',
+    '^third_party/kube-prometheus-stack/update\\.sh$',
+    '^third_party/victoria-metrics-k8s-stack/update\\.sh$',
   ],
   enabledManagers: [
     'bazel-module',
@@ -100,6 +104,55 @@ export default {
       depNameTemplate: 'envoyproxy/gateway',
     },
     {
+      // The kube-prometheus-stack chart is vendored as a .tgz along with its
+      // CRDs, which update.sh fetches and extracts in the postUpgradeTask below.
+      customType: 'regex',
+      managerFilePatterns: ['third_party/kube-prometheus-stack/BUILD.bazel'],
+      matchStrings: [
+        'KUBE_PROMETHEUS_STACK_VERSION = "(?<currentValue>[^"]+)"',
+      ],
+      datasourceTemplate: 'helm',
+      registryUrlTemplate:
+        'https://prometheus-community.github.io/helm-charts',
+      depNameTemplate: 'kube-prometheus-stack',
+    },
+    {
+      // The victoria-metrics-k8s-stack chart is vendored as a .tgz along with
+      // its CRDs, which update.sh fetches and extracts in the postUpgradeTask
+      // below.
+      customType: 'regex',
+      managerFilePatterns: [
+        'third_party/victoria-metrics-k8s-stack/BUILD.bazel',
+      ],
+      matchStrings: [
+        'VICTORIA_METRICS_K8S_STACK_VERSION = "(?<currentValue>[^"]+)"',
+      ],
+      datasourceTemplate: 'helm',
+      registryUrlTemplate: 'https://victoriametrics.github.io/helm-charts',
+      depNameTemplate: 'victoria-metrics-k8s-stack',
+    },
+    {
+      // Fluent Bit manifests are rendered from the upstream Helm chart by
+      // fluent-bit-helm.sh in the postUpgradeTask below.
+      customType: 'regex',
+      managerFilePatterns: ['src/app_charts/base/fluent-bit-helm.sh'],
+      matchStrings: ['TEMPLATE_VERSION="(?<currentValue>[^"]+)"'],
+      datasourceTemplate: 'helm',
+      registryUrlTemplate: 'https://fluent.github.io/helm-charts',
+      depNameTemplate: 'fluent-bit',
+    },
+    {
+      // Prometheus Adapter manifests are downloaded and adapted by
+      // update_prometheus_adapter.sh in the postUpgradeTask below.
+      customType: 'regex',
+      managerFilePatterns: [
+        'src/app_charts/prometheus/update_prometheus_adapter.sh',
+      ],
+      matchStrings: ['PROMETHEUS_ADAPTER_VERSION="(?<currentValue>[^"]+)"'],
+      datasourceTemplate: 'github-releases',
+      depNameTemplate: 'kubernetes-sigs/prometheus-adapter',
+    },
+    {
       customType: 'regex',
       managerFilePatterns: [
         'src/app_charts/base/cloud/nginx-ingress-controller-shield.yaml',
@@ -168,6 +221,55 @@ export default {
           'third_party/gateway-api/gatewayapi-crds.yaml',
           'third_party/gateway-api/update.sh',
         ],
+        executionMode: 'update',
+      },
+    },
+    {
+      matchManagers: ['custom.regex'],
+      matchDatasources: ['helm'],
+      matchDepNames: ['kube-prometheus-stack'],
+      postUpgradeTasks: {
+        installTools: { helm: {} },
+        commands: ['third_party/kube-prometheus-stack/update.sh'],
+        fileFilters: [
+          'third_party/kube-prometheus-stack/*.tgz',
+          'third_party/kube-prometheus-stack/*.yaml',
+        ],
+        executionMode: 'update',
+      },
+    },
+    {
+      matchManagers: ['custom.regex'],
+      matchDatasources: ['helm'],
+      matchDepNames: ['victoria-metrics-k8s-stack'],
+      postUpgradeTasks: {
+        installTools: { helm: {} },
+        commands: ['third_party/victoria-metrics-k8s-stack/update.sh'],
+        fileFilters: [
+          'third_party/victoria-metrics-k8s-stack/*.tgz',
+          'third_party/victoria-metrics-k8s-stack/*.yaml',
+        ],
+        executionMode: 'update',
+      },
+    },
+    {
+      matchManagers: ['custom.regex'],
+      matchDatasources: ['helm'],
+      matchDepNames: ['fluent-bit'],
+      postUpgradeTasks: {
+        installTools: { helm: {} },
+        commands: ['src/app_charts/base/fluent-bit-helm.sh'],
+        fileFilters: ['src/app_charts/base/robot/fluent-bit.yaml'],
+        executionMode: 'update',
+      },
+    },
+    {
+      matchManagers: ['custom.regex'],
+      matchDatasources: ['github-releases'],
+      matchDepNames: ['kubernetes-sigs/prometheus-adapter'],
+      postUpgradeTasks: {
+        commands: ['src/app_charts/prometheus/update_prometheus_adapter.sh'],
+        fileFilters: ['src/app_charts/prometheus/robot/prometheus-adapter.yaml'],
         executionMode: 'update',
       },
     },

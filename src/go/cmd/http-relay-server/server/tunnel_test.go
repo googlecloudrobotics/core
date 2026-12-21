@@ -16,7 +16,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -81,23 +80,6 @@ func doGET(ctx context.Context, hc *http.Client, rawURL string, header http.Head
 		return httpResult{err: err}
 	}
 	return httpResult{status: resp.StatusCode, body: strings.TrimSpace(string(body))}
-}
-
-// startGET runs doGET asynchronously and cancels and joins the goroutine during
-// test cleanup.
-func startGET(t *testing.T, hc *http.Client, rawURL string) <-chan httpResult {
-	t.Helper()
-	ctx, cancel := context.WithCancel(t.Context())
-	ch := make(chan httpResult, 1)
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		ch <- doGET(ctx, hc, rawURL, nil)
-	})
-	t.Cleanup(func() {
-		cancel()
-		wg.Wait()
-	})
-	return ch
 }
 
 // startWaitingGET sends a GET request and waits until it has been written on
@@ -230,31 +212,6 @@ func connectRelayClient(t *testing.T, s *Server, addr string, handler http.Handl
 	}
 
 	return sess
-}
-
-// connectRelayClientWithControl wraps connectRelayClient to intercept
-// POST /reconnect control requests into the returned channel (answering 204).
-func connectRelayClientWithControl(t *testing.T, s *Server, addr string, handler http.Handler) (*yamux.Session, <-chan string) {
-	t.Helper()
-	// Buffer at most one rotation and one shutdown reconnect per session.
-	reasons := make(chan string, 2)
-	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(httprelay.ControlHeader) != "" && r.Method == http.MethodPost && r.URL.Path == httprelay.ControlReconnectPath {
-			var req httprelay.ReconnectRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			select {
-			case reasons <- req.Reason:
-			default:
-			}
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		handler.ServeHTTP(w, r)
-	})
-	return connectRelayClient(t, s, addr, wrapped), reasons
 }
 
 func TestTunnelRejected(t *testing.T) {
@@ -589,7 +546,7 @@ func TestTunnelRefusesSessionWhileDraining(t *testing.T) {
 
 	s := newTunnelServer(Config{})
 	s.startDrain()
-	if s.registerSession("bot", newTunnelSession("bot", sess)) {
+	if s.registerSession("bot", sess) {
 		t.Errorf("registerSession(%q) = true while draining, want false", "bot")
 	}
 	if got := s.session("bot"); got != nil {
@@ -598,10 +555,8 @@ func TestTunnelRefusesSessionWhileDraining(t *testing.T) {
 }
 
 func TestTunnelKeepsNewestSessionWhenPreviousOneCloses(t *testing.T) {
-	prevSess, _ := newPipeSession(t, nil)
-	newSess, _ := newPipeSession(t, nil)
-	previous := newTunnelSession("bot", prevSess)
-	newest := newTunnelSession("bot", newSess)
+	previous, _ := newPipeSession(t, nil)
+	newest, _ := newPipeSession(t, nil)
 
 	s := newTunnelServer(Config{})
 	if !s.registerSession("bot", previous) {
@@ -610,17 +565,12 @@ func TestTunnelKeepsNewestSessionWhenPreviousOneCloses(t *testing.T) {
 	if !s.registerSession("bot", newest) {
 		t.Fatalf("registerSession(%q, newest) = false, want true", "bot")
 	}
-	if previous.sess.IsClosed() {
-		t.Error("previous.sess.IsClosed() = true after replacement, want false")
-	}
-	select {
-	case <-previous.drained:
-	default:
-		t.Error("previous.drained still open after replacing idle session, want closed")
+	if previous.IsClosed() {
+		t.Error("previous.IsClosed() = true after replacement, want false")
 	}
 	s.unregisterSession("bot", previous)
-	if got := s.session("bot"); got != newest.sess {
-		t.Errorf("session(%q) after unregistering previous = %p, want %p", "bot", got, newest.sess)
+	if got := s.session("bot"); got != newest {
+		t.Errorf("session(%q) after unregistering previous = %p, want %p", "bot", got, newest)
 	}
 	s.unregisterSession("bot", newest)
 	if got := s.session("bot"); got != nil {
@@ -630,8 +580,8 @@ func TestTunnelKeepsNewestSessionWhenPreviousOneCloses(t *testing.T) {
 	if !s.registerSession("bot", newest) {
 		t.Fatalf("second registerSession(%q, newest) = false, want true", "bot")
 	}
-	if err := newest.sess.Close(); err != nil {
-		t.Fatalf("newest.sess.Close() failed: %v", err)
+	if err := newest.Close(); err != nil {
+		t.Fatalf("newest.Close() failed: %v", err)
 	}
 	if got := s.session("bot"); got != nil {
 		t.Errorf("session(%q) after closing session = %p, want nil", "bot", got)
@@ -650,7 +600,7 @@ func TestTunnelClosesSessionWhenStreamCannotBeOpened(t *testing.T) {
 	ctx := context.WithValue(t.Context(), proxyTargetContextKey{}, proxyTarget{
 		server:  "bot",
 		path:    "/",
-		session: newTunnelSession("bot", sess),
+		session: sess,
 	})
 	if _, err := s.dialStream(ctx, "", ""); !errors.Is(err, yamux.ErrConnectionWriteTimeout) {
 		t.Fatalf("dialStream() error = %v, want %v", err, yamux.ErrConnectionWriteTimeout)
@@ -685,7 +635,7 @@ func TestTunnelRequestCancelledWhileStreamOpens(t *testing.T) {
 	s := newTunnelServer(Config{})
 	rw := httptest.NewRecorder()
 	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/client/bot/slow", nil)
-	s.proxyRequest(ctx, rw, req, backendContext{ServerName: "bot", Path: "/slow"}, newTunnelSession("bot", sess))
+	s.proxyRequest(ctx, rw, req, backendContext{ServerName: "bot", Path: "/slow"}, sess)
 	if rw.Code != http.StatusBadGateway {
 		t.Errorf("proxyRequest(%q) status = %d, want %d", "/client/bot/slow", rw.Code, http.StatusBadGateway)
 	}
@@ -776,202 +726,6 @@ func TestTunnelUsesHTTP2ForNormalRequestsAndHTTP1ForUpgrade(t *testing.T) {
 	upgradeHdr := http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}}
 	if got := doGET(t.Context(), hc, upgradeURL, upgradeHdr); got.err != nil || got.status != http.StatusOK || got.body != "HTTP/1" {
 		t.Errorf("GET %q (Upgrade) = %+v, want status %d body %q", upgradeURL, got, http.StatusOK, "HTTP/1")
-	}
-}
-
-func TestTunnelShutdownSendsReconnect(t *testing.T) {
-	ctx, shutdown := context.WithCancel(t.Context())
-	defer shutdown()
-	s, addr, stopped := startTunnelServerWithConfig(ctx, t, Config{
-		EnableTunnel:  true,
-		ShutdownDelay: time.Second,
-	})
-	_, reasons := connectRelayClientWithControl(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/late" {
-			http.NotFound(w, r)
-			return
-		}
-		_, _ = io.WriteString(w, "late-ok")
-	}))
-
-	shutdown()
-	select {
-	case got := <-reasons:
-		if got != reconnectReasonShutdown {
-			t.Errorf("shutdown reconnect reason = %q, want %q", got, reconnectReasonShutdown)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for shutdown reconnect request")
-	}
-
-	// During ShutdownDelay, /server/ws returns 503 while late user requests still succeed.
-	hc := newHTTPClient(t)
-	wsURL := fmt.Sprintf("ws://%s%s", addr, httprelay.TunnelPath)
-	ws, wsResp, err := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{
-		HTTPClient: hc,
-		HTTPHeader: http.Header{serverNameHeader: {"bot"}},
-	})
-	if err == nil { // if NO error
-		_ = ws.CloseNow()
-		t.Fatalf("websocket.Dial(%q) during shutdown delay succeeded, want status %d", wsURL, http.StatusServiceUnavailable)
-	}
-	if wsResp == nil || wsResp.StatusCode != http.StatusServiceUnavailable {
-		t.Errorf("websocket.Dial(%q) during shutdown delay response = %v, want status %d", wsURL, wsResp, http.StatusServiceUnavailable)
-	}
-
-	lateURL := fmt.Sprintf("http://%s/client/bot/late", addr)
-	if got := doGET(t.Context(), hc, lateURL, nil); got.err != nil || got.status != http.StatusOK || got.body != "late-ok" {
-		t.Errorf("GET %q during shutdown delay = %+v, want status %d body %q", lateURL, got, http.StatusOK, "late-ok")
-	}
-
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Error("relay server did not stop within 5s after shutdown")
-	}
-}
-
-func TestTunnelRotationDrainsReplacedSession(t *testing.T) {
-	s, addr, _ := startTunnelServerWithConfig(t.Context(), t, Config{
-		EnableTunnel:       true,
-		TunnelReconnectAge: 200 * time.Millisecond,
-		TunnelMaxAge:       10 * time.Second,
-	})
-	inFlightStarted := make(chan struct{})
-	releaseInFlight := make(chan struct{})
-	oldSess, reasons := connectRelayClientWithControl(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(inFlightStarted)
-		select {
-		case <-releaseInFlight:
-		case <-r.Context().Done():
-			return
-		}
-		_, _ = io.WriteString(w, "old-ok")
-	}))
-
-	hc := newHTTPClient(t)
-	slowURL := fmt.Sprintf("http://%s/client/bot/slow", addr)
-	oldDone := startGET(t, hc, slowURL)
-	select {
-	case <-inFlightStarted:
-	case got := <-oldDone:
-		t.Fatalf("GET %q ended with %+v before reaching backend", slowURL, got)
-	}
-
-	select {
-	case got := <-reasons:
-		if got != reconnectReasonRotate {
-			t.Errorf("rotation reconnect reason = %q, want %q", got, reconnectReasonRotate)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for rotate reconnect request")
-	}
-
-	// Open a replacement tunnel while the slow request is still running on oldSess.
-	connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "new-ok")
-	}))
-
-	fastURL := fmt.Sprintf("http://%s/client/bot/fast", addr)
-	if got := doGET(t.Context(), hc, fastURL, nil); got.err != nil || got.status != http.StatusOK || got.body != "new-ok" {
-		t.Errorf("GET %q on replacement tunnel = %+v, want status %d body %q", fastURL, got, http.StatusOK, "new-ok")
-	}
-
-	close(releaseInFlight)
-	if got := <-oldDone; got.err != nil || got.status != http.StatusOK || got.body != "old-ok" {
-		t.Errorf("GET %q on replaced tunnel = %+v, want status %d body %q", slowURL, got, http.StatusOK, "old-ok")
-	}
-	select {
-	case <-oldSess.CloseChan():
-	case <-time.After(2 * time.Second):
-		t.Error("replaced tunnel stayed open 2s after draining idle")
-	}
-}
-
-func TestTunnelMaxAgeHardClosesSession(t *testing.T) {
-	s, addr, _ := startTunnelServerWithConfig(t.Context(), t, Config{
-		EnableTunnel: true,
-		TunnelMaxAge: 250 * time.Millisecond,
-	})
-	sess := connectRelayClient(t, s, addr, http.NotFoundHandler())
-
-	select {
-	case <-sess.CloseChan():
-	case <-time.After(2 * time.Second):
-		t.Error("tunnel stayed open past TunnelMaxAge")
-	}
-}
-
-func TestTunnelMaxAgeDisabledDisablesRotation(t *testing.T) {
-	s, addr, _ := startTunnelServerWithConfig(t.Context(), t, Config{
-		EnableTunnel:       true,
-		TunnelReconnectAge: 20 * time.Millisecond,
-		TunnelMaxAge:       0,
-	})
-	sess, reasons := connectRelayClientWithControl(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "ok")
-	}))
-
-	select {
-	case got := <-reasons:
-		t.Fatalf("received reconnect request %q with TunnelMaxAge=0, want none", got)
-	case <-sess.CloseChan():
-		t.Fatal("tunnel closed with TunnelMaxAge=0, want open")
-	case <-time.After(200 * time.Millisecond):
-	}
-
-	targetURL := fmt.Sprintf("http://%s/client/bot/hello", addr)
-	if got := doGET(t.Context(), newHTTPClient(t), targetURL, nil); got.err != nil || got.status != http.StatusOK || got.body != "ok" {
-		t.Errorf("GET %q = %+v, want status %d body %q", targetURL, got, http.StatusOK, "ok")
-	}
-}
-
-func TestTunnelReconnectDelayBounds(t *testing.T) {
-	tests := []struct {
-		name         string
-		reconnectAge time.Duration
-		wantMin      time.Duration
-		wantMax      time.Duration
-	}{
-		{name: "default_50m", reconnectAge: 50 * time.Minute, wantMin: 45*time.Minute + time.Nanosecond, wantMax: 50 * time.Minute},
-		{name: "short_100ms", reconnectAge: 100 * time.Millisecond, wantMin: 90*time.Millisecond + time.Nanosecond, wantMax: 100 * time.Millisecond},
-		{name: "tiny_1ns", reconnectAge: time.Nanosecond, wantMin: time.Nanosecond, wantMax: time.Nanosecond},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newTunnelServer(Config{TunnelMaxAge: 2 * tc.reconnectAge, TunnelReconnectAge: tc.reconnectAge})
-			var sawBelowMax bool
-			for range 20 {
-				got := s.reconnectDelay()
-				if got < tc.wantMin || got > tc.wantMax {
-					t.Fatalf("reconnectDelay() (reconnectAge=%v) = %v, want in [%v, %v]", tc.reconnectAge, got, tc.wantMin, tc.wantMax)
-				}
-				if got < tc.wantMax {
-					sawBelowMax = true
-				}
-			}
-			if tc.wantMin < tc.wantMax && !sawBelowMax {
-				t.Errorf("reconnectDelay() (reconnectAge=%v) returned %v on all 20 samples, want downward jitter", tc.reconnectAge, tc.wantMax)
-			}
-		})
-	}
-}
-
-func TestTunnelStripsControlHeaderFromUserRequests(t *testing.T) {
-	s, addr, _ := startTunnelServer(t.Context(), t)
-	gotControl := make(chan string, 1)
-	connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotControl <- r.Header.Get(httprelay.ControlHeader)
-		_, _ = io.WriteString(w, "ok")
-	}))
-
-	targetURL := fmt.Sprintf("http://%s/client/bot/hello", addr)
-	hdr := http.Header{httprelay.ControlHeader: {"1"}}
-	if got := doGET(t.Context(), newHTTPClient(t), targetURL, hdr); got.err != nil || got.status != http.StatusOK || got.body != "ok" {
-		t.Fatalf("GET %q = %+v, want status %d body %q", targetURL, got, http.StatusOK, "ok")
-	}
-	if got := <-gotControl; got != "" {
-		t.Errorf("backend received %s = %q, want stripped", httprelay.ControlHeader, got)
 	}
 }
 
@@ -1175,10 +929,8 @@ func TestTunnelWaitTimeoutFallsThroughToPolling(t *testing.T) {
 
 func TestTunnelReapSeen(t *testing.T) {
 	s := newTunnelServer(Config{TunnelWaitTimeout: 5 * time.Second})
-	activePipe, _ := newPipeSession(t, nil)
-	disconnectedPipe, _ := newPipeSession(t, nil)
-	activeSess := newTunnelSession("active", activePipe)
-	disconnectedSess := newTunnelSession("disconnected", disconnectedPipe)
+	activeSess, _ := newPipeSession(t, nil)
+	disconnectedSess, _ := newPipeSession(t, nil)
 	s.registerSession("active", activeSess)
 	s.registerSession("disconnected", disconnectedSess)
 	s.unregisterSession("disconnected", disconnectedSess)
@@ -1205,8 +957,8 @@ func TestTunnelReapSeen(t *testing.T) {
 	}
 
 	// If the active session closes before unregisterSession runs, it still waits.
-	if err := activeSess.sess.Close(); err != nil {
-		t.Fatalf("activeSess.sess.Close() failed: %v", err)
+	if err := activeSess.Close(); err != nil {
+		t.Fatalf("activeSess.Close() failed: %v", err)
 	}
 	assertWaits("active", "after reapSeen while active")
 }
@@ -1262,5 +1014,116 @@ func TestTunnelPollingClientStillWorksDuringDrain(t *testing.T) {
 	}
 	if rw.Code != http.StatusOK || rw.Body.String() != "polled" {
 		t.Errorf("userClientRequest() for polling-only client during drain = (%d, %q), want (%d, %q)", rw.Code, rw.Body.String(), http.StatusOK, "polled")
+	}
+}
+
+func TestTunnelHandshakeMaxAgeHeader(t *testing.T) {
+	tests := []struct {
+		name       string
+		maxAge     time.Duration
+		wantHeader string
+		wantSet    bool
+	}{
+		{
+			name:       "enabled",
+			maxAge:     45 * time.Minute,
+			wantHeader: "45m0s",
+			wantSet:    true,
+		},
+		{
+			name:    "disabled",
+			maxAge:  0,
+			wantSet: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			_, addr, _ := startTunnelServerWithConfig(ctx, t, Config{
+				EnableTunnel: true,
+				TunnelMaxAge: tc.maxAge,
+			})
+
+			wsURL := fmt.Sprintf("ws://%s%s", addr, httprelay.TunnelPath)
+			ws, resp, err := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{
+				HTTPClient: newHTTPClient(t),
+				HTTPHeader: http.Header{serverNameHeader: {"bot"}},
+			})
+			if err != nil {
+				t.Fatalf("websocket.Dial(%q) failed: %v", wsURL, err)
+			}
+			t.Cleanup(func() {
+				_ = ws.CloseNow() // best-effort teardown
+			})
+
+			vals := resp.Header.Values(httprelay.TunnelMaxAgeHeader)
+			if !tc.wantSet {
+				if len(vals) != 0 {
+					t.Errorf("handshake header %s = %v, want absent", httprelay.TunnelMaxAgeHeader, vals)
+				}
+				return
+			}
+			if got := resp.Header.Get(httprelay.TunnelMaxAgeHeader); got != tc.wantHeader {
+				t.Errorf("handshake header %s = %q, want %q", httprelay.TunnelMaxAgeHeader, got, tc.wantHeader)
+			}
+		})
+	}
+}
+
+func TestTunnelMaxAgeHardClosesSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s, addr, _ := startTunnelServerWithConfig(ctx, t, Config{
+		EnableTunnel: true,
+		TunnelMaxAge: 250 * time.Millisecond,
+	})
+
+	inFlight := make(chan struct{})
+	sess := connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(inFlight)
+		<-r.Context().Done()
+	}))
+
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	reqCh := make(chan httpResult, 1)
+	var wg sync.WaitGroup
+	targetURL := fmt.Sprintf("http://%s/client/bot/slow", addr)
+	hc := newHTTPClient(t)
+	wg.Go(func() {
+		reqCh <- doGET(reqCtx, hc, targetURL, nil)
+	})
+	t.Cleanup(func() {
+		cancelReq()
+		wg.Wait()
+	})
+
+	select {
+	case <-inFlight:
+	case got := <-reqCh:
+		t.Fatalf("GET %q ended early with %+v before reaching backend", targetURL, got)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("GET %q did not reach backend within 2s", targetURL)
+	}
+
+	select {
+	case <-sess.CloseChan():
+	case <-time.After(2 * time.Second):
+		t.Fatal("tunnel stayed open 2s past TunnelMaxAge")
+	}
+
+	select {
+	case got := <-reqCh:
+		if got.err == nil && got.status != http.StatusBadGateway {
+			t.Errorf("GET %q after TunnelMaxAge close = %+v, want error or status %d", targetURL, got, http.StatusBadGateway)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("GET %q stayed open 2s after TunnelMaxAge close", targetURL)
+	}
+
+	if err := wait.PollUntilContextTimeout(t.Context(), 5*time.Millisecond, 2*time.Second, true, func(context.Context) (bool, error) {
+		return !s.HasTunnel("bot"), nil
+	}); err != nil {
+		t.Errorf("HasTunnel(%q) stayed true after TunnelMaxAge close: %v", "bot", err)
 	}
 }
