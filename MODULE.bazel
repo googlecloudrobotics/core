@@ -21,7 +21,7 @@ use_repo(aspect_toolchains, "zstd_linux_amd64")
 # C++ #
 #######
 
-bazel_dep(name = "llvm", version = "0.8.27")
+bazel_dep(name = "llvm", version = "0.8.28")
 
 register_toolchains("@llvm//toolchain:all")
 
