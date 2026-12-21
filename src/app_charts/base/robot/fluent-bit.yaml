@@ -10,10 +10,10 @@ metadata:
   name: fluent-bit
   namespace: default
   labels:
-    helm.sh/chart: fluent-bit-0.48.9
+    helm.sh/chart: fluent-bit-0.59.1
     app.kubernetes.io/name: fluent-bit
     app.kubernetes.io/instance: fluent-bit
-    app.kubernetes.io/version: "3.2.8"
+    app.kubernetes.io/version: "5.2.2"
     app.kubernetes.io/managed-by: Helm
 ---
 # Source: fluent-bit/templates/configmap.yaml
@@ -23,10 +23,10 @@ metadata:
   name: fluent-bit
   namespace: default
   labels:
-    helm.sh/chart: fluent-bit-0.48.9
+    helm.sh/chart: fluent-bit-0.59.1
     app.kubernetes.io/name: fluent-bit
     app.kubernetes.io/instance: fluent-bit
-    app.kubernetes.io/version: "3.2.8"
+    app.kubernetes.io/version: "5.2.2"
     app.kubernetes.io/managed-by: Helm
 data:
   custom_parsers.conf: |
@@ -236,6 +236,7 @@ data:
         k8s_cluster_name {{ .Values.robot.name }}
         k8s_cluster_location europe-west1-c
         Workers 1
+    
 ---
 # Source: fluent-bit/templates/clusterrole.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -243,10 +244,10 @@ kind: ClusterRole
 metadata:
   name: fluent-bit
   labels:
-    helm.sh/chart: fluent-bit-0.48.9
+    helm.sh/chart: fluent-bit-0.59.1
     app.kubernetes.io/name: fluent-bit
     app.kubernetes.io/instance: fluent-bit
-    app.kubernetes.io/version: "3.2.8"
+    app.kubernetes.io/version: "5.2.2"
     app.kubernetes.io/managed-by: Helm
 rules:
   - apiGroups:
@@ -265,10 +266,10 @@ kind: ClusterRoleBinding
 metadata:
   name: fluent-bit
   labels:
-    helm.sh/chart: fluent-bit-0.48.9
+    helm.sh/chart: fluent-bit-0.59.1
     app.kubernetes.io/name: fluent-bit
     app.kubernetes.io/instance: fluent-bit
-    app.kubernetes.io/version: "3.2.8"
+    app.kubernetes.io/version: "5.2.2"
     app.kubernetes.io/managed-by: Helm
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -286,10 +287,10 @@ metadata:
   name: fluent-bit
   namespace: default
   labels:
-    helm.sh/chart: fluent-bit-0.48.9
+    helm.sh/chart: fluent-bit-0.59.1
     app.kubernetes.io/name: fluent-bit
     app.kubernetes.io/instance: fluent-bit
-    app.kubernetes.io/version: "3.2.8"
+    app.kubernetes.io/version: "5.2.2"
     app.kubernetes.io/managed-by: Helm
 spec:
   type: ClusterIP
@@ -301,6 +302,7 @@ spec:
   selector:
     app.kubernetes.io/name: fluent-bit
     app.kubernetes.io/instance: fluent-bit
+
 ---
 # Source: fluent-bit/templates/daemonset.yaml
 apiVersion: apps/v1
@@ -309,10 +311,10 @@ metadata:
   name: fluent-bit
   namespace: default
   labels:
-    helm.sh/chart: fluent-bit-0.48.9
+    helm.sh/chart: fluent-bit-0.59.1
     app.kubernetes.io/name: fluent-bit
     app.kubernetes.io/instance: fluent-bit
-    app.kubernetes.io/version: "3.2.8"
+    app.kubernetes.io/version: "5.2.2"
     app.kubernetes.io/managed-by: Helm
 spec:
   selector:
@@ -325,14 +327,15 @@ spec:
         app.kubernetes.io/name: fluent-bit
         app.kubernetes.io/instance: fluent-bit
       annotations:
-        checksum/config: 62f3260bfeab5914c8b602bc04f3e1aa7bd3fe9691a18590d746d3ddc09fd432
+        checksum/config: 0dfd403f12d80eb179e692ff635369a4ae9b2b87d657217ee2d4d96114e81cf6
     spec:
+      
       serviceAccountName: fluent-bit
       hostNetwork: false
       dnsPolicy: ClusterFirst
       containers:
         - name: fluent-bit
-          image: "cr.fluentbit.io/fluent/fluent-bit:3.2.8"
+          image: "cr.fluentbit.io/fluent/fluent-bit:5.2.2"
           imagePullPolicy: IfNotPresent
           env:
             - name: MY_NODE_NAME
@@ -354,7 +357,7 @@ spec:
               port: http
           readinessProbe:
             httpGet:
-              path: /api/v1/health
+              path: /api/v2/health
               port: http
           volumeMounts:
             - name: config
