@@ -13,44 +13,23 @@ Helm chart archive and extracted Custom Resource Definitions (CRDs) from
 
 ## Upgrading the Chart and CRDs
 
-To upgrade `victoria-metrics-k8s-stack` to a new `<NEW_VERSION>`:
+This chart is updated automatically by Renovate (see
+`.github/ci/renovate-config.js`).
 
-1. Pull the new chart archive in this directory and remove the old `.tgz`:
+To upgrade manually to a specific `<NEW_VERSION>`, run:
 
-   ```bash
-   cd third_party/victoria-metrics-k8s-stack
-   helm repo add vm https://victoriametrics.github.io/helm-charts
-   helm repo update vm
-   helm pull vm/victoria-metrics-k8s-stack --version "<NEW_VERSION>"
-   git rm victoria-metrics-k8s-stack-<OLD_VERSION>.tgz
-   ```
+```bash
+third_party/victoria-metrics-k8s-stack/update.sh <NEW_VERSION>
+```
 
-2. Extract `charts/victoria-metrics-operator/crd.yaml` (which uses
-   `x-kubernetes-preserve-unknown-fields: true` on `spec` to stay within
-   `ChartAssignment` size limits) into `00-crds.yaml`:
+This updates `VICTORIA_METRICS_K8S_STACK_VERSION` in `BUILD.bazel`, replaces
+the vendored chart archive, and extracts
+`charts/victoria-metrics-operator/crd.yaml` (which uses
+`x-kubernetes-preserve-unknown-fields: true` on `spec` to stay within
+`ChartAssignment` size limits) into `00-crds.yaml`.
 
-   ```bash
-   tar -zxvf "victoria-metrics-k8s-stack-<NEW_VERSION>.tgz" \
-     -O victoria-metrics-k8s-stack/charts/victoria-metrics-operator/crd.yaml \
-     > 00-crds.yaml
-   ```
+Verify that the pre-rendered charts build and pass tests cleanly:
 
-3. Update the `.tgz` version in `BUILD.bazel` and the VictoriaMetrics app
-   charts:
-
-   ```bash
-   OLD_TGZ="victoria-metrics-k8s-stack-<OLD_VERSION>\.tgz"
-   NEW_TGZ="victoria-metrics-k8s-stack-<NEW_VERSION>.tgz"
-   VM_DIR="../../src/app_charts/victoriametrics"
-   sed -i "s/${OLD_TGZ}/${NEW_TGZ}/g" \
-     BUILD.bazel \
-     "${VM_DIR}/victoriametrics-operator/BUILD.bazel" \
-     "${VM_DIR}/victoriametrics-cloudmetrics/BUILD.bazel" \
-     "${VM_DIR}/victoriametrics-robotmetrics/BUILD.bazel"
-   ```
-
-4. Verify that the pre-rendered charts build cleanly:
-
-   ```bash
-   bazel build //src/app_charts/victoriametrics/...
-   ```
+```bash
+bazel test //src/app_charts/victoriametrics/...
+```

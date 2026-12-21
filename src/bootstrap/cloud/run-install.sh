@@ -22,6 +22,15 @@ DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 BUCKET_URI=${BUCKET_URI:-"https://storage.googleapis.com/cloud-robotics-releases"}
 GCP_PROJECT_ID="$1"
 
+function fetch_uri {
+  local uri="$1"
+  if [[ "${uri}" == gs://* ]]; then
+    gcloud storage cat "${uri}"
+  else
+    curl --silent --show-error --fail "${uri}"
+  fi
+}
+
 if [[ -z "${GCP_PROJECT_ID}" || "${GCP_PROJECT_ID}" == -* ]]; then
   echo "Usage: $0 <project id> [<version-file>|<tarball>] [<command>] [deploy-args...]"
   echo "Supported commands:"
@@ -50,12 +59,12 @@ fi
 
 if [[ ! "${TARGET}" = *.tar.gz ]]; then
   echo "Downloading version file ${BUCKET_URI}/${TARGET}"
-  TARGET=$( curl --silent --show-error --fail "${BUCKET_URI}/${TARGET}" )
+  TARGET=$( fetch_uri "${BUCKET_URI}/${TARGET}" )
 fi
 
 echo "Downloading tarball ${BUCKET_URI}/${TARGET}"
 TMPDIR="$( mktemp -d )"
-curl --silent --show-error --fail "${BUCKET_URI}/${TARGET}" | tar xz -C "${TMPDIR}"
+fetch_uri "${BUCKET_URI}/${TARGET}" | tar xz -C "${TMPDIR}"
 cd ${TMPDIR}/cloud-robotics-core
 
 # Pass xtrace on to subshells if set for this shell.

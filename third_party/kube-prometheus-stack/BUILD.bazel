@@ -2,13 +2,20 @@
 # Apache license
 licenses(["notice"])
 
-# To update this chart and regenerate 00-crds.yaml / 01-crds.yaml, run:
-#   ./update.sh
+# Updated by Renovate. To update manually, run:
+#   third_party/kube-prometheus-stack/update.sh <version>
+KUBE_PROMETHEUS_STACK_VERSION = "87.5.1"
+
+alias(
+    name = "kube-prometheus-stack-chart",
+    actual = "kube-prometheus-stack-%s.tgz" % KUBE_PROMETHEUS_STACK_VERSION,
+    visibility = ["//visibility:public"],
+)
 
 exports_files(
-    glob([
-        "*.tgz",
-        "*.yaml",
-    ]),
+    [
+        "00-crds.yaml",
+        "01-crds.yaml",
+    ],
     visibility = ["//visibility:public"],
 )

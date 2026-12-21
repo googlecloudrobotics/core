@@ -35,7 +35,7 @@ func TestYamuxOverCoderWebSocketNetConn(t *testing.T) {
 	ctx := t.Context()
 	serverErr := make(chan error, 1)
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			serverErr <- err
@@ -61,10 +61,10 @@ func TestYamuxOverCoderWebSocketNetConn(t *testing.T) {
 		}
 		serverErr <- nil
 	}))
-	defer srv.Close()
 
+	httpClient := srv.Client()
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
-	ws, _, err := websocket.Dial(ctx, wsURL, nil)
+	ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: httpClient})
 	if err != nil {
 		t.Fatalf("websocket.Dial(%q) failed: %v", wsURL, err)
 	}
