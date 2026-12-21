@@ -104,6 +104,9 @@
 {{- $centralHPAMap := $central.hpa | default dict -}}
 {{- $centralHPAEnabled := and $centralEnabled (gt (len $centralHPAMap) 0) -}}
 {{- $centralStatefulMode := or (not (hasKey $central "statefulMode")) $central.statefulMode -}}
+{{- if and $centralEnabled (hasKey $central "replicaCount") (not (kindIs "invalid" $central.replicaCount)) }}
+  {{- fail "victoriametrics-cloudmetrics: vmagentCentral.replicaCount is not supported (vmagent-central always runs replicaCount=1 per shard; use vmagentCentral.hpa or vmagentCentral.shardCount to scale horizontally)" }}
+{{- end }}
 {{- if and $centralHPAEnabled (not (kindIs "invalid" $central.shardCount)) }}
   {{- fail "victoriametrics-cloudmetrics: do not set both vmagentCentral.hpa and vmagentCentral.shardCount (VMAgent HPA manages spec.shardCount)" }}
 {{- end }}
@@ -127,13 +130,10 @@
     {{- $centralCanScaleHorizontally = true -}}
   {{- end }}
 {{- else if $centralEnabled }}
-  {{- if and (not (kindIs "invalid" $central.replicaCount)) (lt (int $central.replicaCount) 1) }}
-    {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.replicaCount must be >= 1, got %d" (int $central.replicaCount)) }}
-  {{- end }}
   {{- if and (not (kindIs "invalid" $central.shardCount)) (lt (int $central.shardCount) 1) }}
     {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.shardCount must be >= 1, got %d" (int $central.shardCount)) }}
   {{- end }}
-  {{- if or (gt (int ($central.replicaCount | default 1)) 1) (gt (int ($central.shardCount | default 1)) 1) }}
+  {{- if gt (int ($central.shardCount | default 1)) 1 }}
     {{- $centralCanScaleHorizontally = true -}}
   {{- end }}
 {{- end }}
@@ -980,7 +980,7 @@
 {{- if $centralEnabled }}
 {{- if $centralCanScaleHorizontally }}
   {{- if $central.streamAggrConfig }}
-    {{- fail "victoriametrics-cloudmetrics: vmagentCentral.streamAggrConfig cannot be used when vmagent-central scales horizontally (HPA or replicas/shards > 1)" }}
+    {{- fail "victoriametrics-cloudmetrics: vmagentCentral.streamAggrConfig cannot be used when vmagent-central scales horizontally (HPA or shardCount > 1)" }}
   {{- end }}
   {{- range $k, $_ := ($central.extraArgs | default dict) }}
     {{- if contains "streamAggr" $k }}
@@ -1082,20 +1082,16 @@
   {{- fail "victoriametrics-cloudmetrics: cannot determine the vmagent-central image tag from the vmagent-vmc VMAgent; set vmagentCentral.image.tag" }}
 {{- end }}
 
-{{- $centralSpec := dict "ingestOnlyMode" true "selectAllByDefault" false "port" $centralPort "remoteWrite" $centralRW "extraArgs" $centralArgs "image" $centralImage "serviceAccountName" "vmagent-central" -}}
+{{- $centralSpec := dict "ingestOnlyMode" true "selectAllByDefault" false "port" $centralPort "remoteWrite" $centralRW "extraArgs" $centralArgs "image" $centralImage "serviceAccountName" "vmagent-central" "replicaCount" 1 -}}
 {{- if $centralHPAEnabled }}
   {{- /* Initialize spec.shardCount so the VMAgent /scale subresource resolves cleanly (VM operator #2229/#2473). */ -}}
   {{- $_ := set $centralSpec "shardCount" $minCentral -}}
-  {{- $_ := set $centralSpec "replicaCount" 1 -}}
   {{- $_ := set $centralSpec "hpa" $centralHPAMap -}}
   {{- if not (hasKey $central "terminationGracePeriodSeconds") }}
     {{- $_ := set $centralSpec "terminationGracePeriodSeconds" 60 -}}
   {{- end }}
-{{- else }}
-  {{- $_ := set $centralSpec "replicaCount" (int ($central.replicaCount | default 1)) -}}
-  {{- if not (kindIs "invalid" $central.shardCount) }}
-    {{- $_ := set $centralSpec "shardCount" (int $central.shardCount) -}}
-  {{- end }}
+{{- else if not (kindIs "invalid" $central.shardCount) }}
+  {{- $_ := set $centralSpec "shardCount" (int $central.shardCount) -}}
 {{- end }}
 {{- range $key := list "resources" "nodeSelector" "tolerations" "inlineRelabelConfig" "initContainers" "containers" "volumes" "volumeMounts" "rollingUpdate" "terminationGracePeriodSeconds" "affinity" }}
   {{- with index $central $key }}
@@ -1103,10 +1099,10 @@
   {{- end }}
 {{- end }}
 {{- $centralPDBMap := $central.podDisruptionBudget | default dict -}}
-{{- $centralShardedSingleReplica := and (or $centralHPAEnabled (not (kindIs "invalid" $central.shardCount))) (lt (int ($central.replicaCount | default 1)) 2) -}}
-{{- if and $centralPDBMap (not $centralShardedSingleReplica) }}
+{{- $centralSharded := or $centralHPAEnabled (not (kindIs "invalid" $central.shardCount)) -}}
+{{- if and $centralPDBMap (not $centralSharded) }}
   {{- $_ := set $centralSpec "podDisruptionBudget" $centralPDBMap -}}
-{{- else if and $centralPDBMap $centralShardedSingleReplica }}
+{{- else if and $centralPDBMap $centralSharded }}
   {{- $centralMinPods := int ($centralSpec.shardCount | default 1) -}}
   {{- if and (hasKey $centralPDBMap "minAvailable") (not (kindIs "string" $centralPDBMap.minAvailable)) (ge (int $centralPDBMap.minAvailable) $centralMinPods) }}
     {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.podDisruptionBudget.minAvailable (%d) must be < initial shard count (%d) to avoid blocking node drains (disruptionsAllowed=0)" (int $centralPDBMap.minAvailable) $centralMinPods) }}
@@ -1175,7 +1171,7 @@ metadata:
     app.kubernetes.io/component: central-aggregator
 spec:
   {{- toYaml $centralSpec | nindent 2 }}
-{{ if and $centralPDBMap $centralShardedSingleReplica -}}
+{{ if and $centralPDBMap $centralSharded -}}
 {{- $centralPDBSpec := deepCopy $centralPDBMap -}}
 {{- $_ := set $centralPDBSpec "selector" (dict "matchLabels" (dict "app.kubernetes.io/component" "monitoring" "app.kubernetes.io/instance" "central" "app.kubernetes.io/name" "vmagent" "managed-by" "vm-operator")) -}}
 ---

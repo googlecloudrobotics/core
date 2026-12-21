@@ -426,18 +426,40 @@ vmagentCentral:
 EOF
 render_fail bad-central-hpa-stream-aggr "${TMPDIR_TEST}/bad-central-hpa-stream-aggr.yaml" "vmagentCentral.streamAggrConfig cannot be used when vmagent-central scales horizontally"
 
-cat > "${TMPDIR_TEST}/bad-central-replicas-stream-aggr.yaml" <<'EOF'
+cat > "${TMPDIR_TEST}/bad-central-shards-stream-aggr.yaml" <<'EOF'
 domain: example.com
 project: test-project
 vmagentCentral:
-  replicaCount: 2
+  shardCount: 2
   streamAggrConfig:
     rules:
       - match: 'foo'
         interval: 1m
         outputs: [total]
 EOF
-render_fail bad-central-replicas-stream-aggr "${TMPDIR_TEST}/bad-central-replicas-stream-aggr.yaml" "vmagentCentral.streamAggrConfig cannot be used when vmagent-central scales horizontally"
+render_fail bad-central-shards-stream-aggr "${TMPDIR_TEST}/bad-central-shards-stream-aggr.yaml" "vmagentCentral.streamAggrConfig cannot be used when vmagent-central scales horizontally"
+
+cat > "${TMPDIR_TEST}/bad-central-replica-count.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagentCentral:
+  replicaCount: 2
+EOF
+render_fail bad-central-replica-count "${TMPDIR_TEST}/bad-central-replica-count.yaml" "vmagentCentral.replicaCount is not supported"
+
+cat > "${TMPDIR_TEST}/bad-central-hpa-and-replica-count.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagentCentral:
+  statefulMode: false
+  replicaCount: 2
+  hpa:
+    minReplicas: 2
+    maxReplicas: 4
+  podDisruptionBudget:
+    minAvailable: 1
+EOF
+render_fail bad-central-hpa-and-replica-count "${TMPDIR_TEST}/bad-central-hpa-and-replica-count.yaml" "vmagentCentral.replicaCount is not supported"
 
 cat > "${TMPDIR_TEST}/bad-central-hpa-and-shards.yaml" <<'EOF'
 domain: example.com
