@@ -35,6 +35,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/client-go/discovery"
+	cacheddiscovery "k8s.io/client-go/discovery/cached"
+	discoveryfake "k8s.io/client-go/discovery/fake"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/scheme"
 	k8stest "k8s.io/client-go/testing"
@@ -1156,6 +1158,34 @@ spec:
 	}
 	if cr1.GetNamespace() != "ns2" {
 		t.Errorf("unexpected namesapce %q on cr1", cr1.GetNamespace())
+	}
+}
+
+// The REST mapper keeps its own copy of the discovery data, so a kind that
+// starts being served later is only mappable after the mapper is reset.
+func TestSynk_populateNamespacesResetsMapper(t *testing.T) {
+	fd := &discoveryfake.FakeDiscovery{Fake: &k8stest.Fake{}}
+	fd.Resources = []*metav1.APIResourceList{{
+		GroupVersion: "v1",
+		APIResources: []metav1.APIResource{{Name: "pods", Kind: "Pod", Namespaced: true}},
+	}}
+	s := New(nil, cacheddiscovery.NewMemCacheClient(fd))
+
+	// Build the mapper before the Example kind is served.
+	if _, err := s.mapper.RESTMapping(schema.GroupKind{Kind: "Pod"}, "v1"); err != nil {
+		t.Fatal(err)
+	}
+	fd.Resources = append(fd.Resources, &metav1.APIResourceList{
+		GroupVersion: "example.org/v1",
+		APIResources: []metav1.APIResource{{Name: "examples", Kind: "Example", Namespaced: true}},
+	})
+
+	if err := s.populateNamespaces(t.Context(), "ns1", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.mapper.RESTMapping(schema.GroupKind{Group: "example.org", Kind: "Example"}, "v1"); err != nil {
+		t.Errorf("RESTMapping after discovery refresh: %v", err)
 	}
 }
 
