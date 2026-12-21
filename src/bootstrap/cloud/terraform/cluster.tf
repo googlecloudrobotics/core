@@ -14,7 +14,10 @@ resource "google_container_cluster" "cloud-robotics" {
   name                  = "cloud-robotics"
   location              = var.cluster_type == "zonal" ? var.zone : var.region
   enable_shielded_nodes = true
-  depends_on            = [google_project_service.project-services["container.googleapis.com"]]
+  depends_on = [
+    google_project_service.project-services["container.googleapis.com"],
+    google_project_iam_member.gke_node_roles,
+  ]
 
   # TODO(ensonic): this is temporary for the zonal -> regional switch
   deletion_protection = false
@@ -34,6 +37,18 @@ resource "google_container_cluster" "cloud-robotics" {
   remove_default_node_pool = true
 
   initial_node_count = 1
+
+  # Use the dedicated gke-node SA for the temporary bootstrap default node pool
+  # so new clusters do not depend on the default Compute Engine SA having Editor
+  # grants (e.g. under constraints/iam.automaticIamGrantsForDefaultServiceAccounts).
+  # Ignored after creation to avoid recreating existing clusters.
+  node_config {
+    service_account = google_service_account.gke_node.email
+    oauth_scopes = [
+      "https://www.googleapis.com/auth/cloud-platform",
+      "https://www.googleapis.com/auth/userinfo.email",
+    ]
+  }
 
   addons_config {
     gcs_fuse_csi_driver_config {
@@ -80,6 +95,12 @@ resource "google_container_cluster" "cloud-robotics" {
   workload_identity_config {
     workload_pool = "${data.google_project.project.project_id}.svc.id.goog"
   }
+
+  lifecycle {
+    ignore_changes = [
+      node_config,
+    ]
+  }
 }
 
 resource "google_container_cluster" "cloud-robotics-ar" {
@@ -88,7 +109,10 @@ resource "google_container_cluster" "cloud-robotics-ar" {
   name                  = format("%s-%s", each.key, "ar-cloud-robotics")
   location              = var.cluster_type == "zonal" ? each.value.zone : each.value.region
   enable_shielded_nodes = true
-  depends_on            = [google_project_service.project-services["container.googleapis.com"]]
+  depends_on = [
+    google_project_service.project-services["container.googleapis.com"],
+    google_project_iam_member.gke_node_roles,
+  ]
 
   # TODO(ensonic): this is temporary for the zonal -> regional switch
   deletion_protection = false
@@ -105,6 +129,18 @@ resource "google_container_cluster" "cloud-robotics-ar" {
   remove_default_node_pool = true
 
   initial_node_count = 1
+
+  # Use the dedicated gke-node SA for the temporary bootstrap default node pool
+  # so new clusters do not depend on the default Compute Engine SA having Editor
+  # grants (e.g. under constraints/iam.automaticIamGrantsForDefaultServiceAccounts).
+  # Ignored after creation to avoid recreating existing clusters.
+  node_config {
+    service_account = google_service_account.gke_node.email
+    oauth_scopes = [
+      "https://www.googleapis.com/auth/cloud-platform",
+      "https://www.googleapis.com/auth/userinfo.email",
+    ]
+  }
 
   gateway_api_config {
     channel = "CHANNEL_STANDARD"
@@ -137,6 +173,12 @@ resource "google_container_cluster" "cloud-robotics-ar" {
 
   workload_identity_config {
     workload_pool = "${data.google_project.project.project_id}.svc.id.goog"
+  }
+
+  lifecycle {
+    ignore_changes = [
+      node_config,
+    ]
   }
 }
 
@@ -212,6 +254,7 @@ resource "google_container_node_pool" "cloud_robotics_base_pool_ar" {
 resource "google_service_account" "gke_node" {
   account_id   = "gke-node"
   display_name = "gke-node"
+  depends_on   = [google_project_service.project-services["iam.googleapis.com"]]
 }
 
 resource "google_project_iam_member" "gke_node_roles" {

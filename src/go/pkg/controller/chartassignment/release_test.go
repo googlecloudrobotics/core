@@ -18,7 +18,9 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -31,8 +33,10 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/google/go-cmp/cmp"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"go.opentelemetry.io/otel/trace"
 	"helm.sh/helm/v3/pkg/chartutil"
+	"helm.sh/helm/v3/pkg/registry"
 	"helm.sh/helm/v3/pkg/repo"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1026,5 +1030,286 @@ entries:
 	})
 	if status.err != nil {
 		t.Errorf("Expected nil error after recovery, got %v", status.err)
+	}
+}
+
+func Test_loadAndExpandChart_OCIRepo(t *testing.T) {
+	chartTgz, err := base64.StdEncoding.DecodeString(kubetest.BuildInlineChart(t, ChartName, `
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: test-cfg
+data:
+  key: "{{ .Values.key }}"
+`, `key: from-oci`))
+	if err != nil {
+		t.Fatalf("decode test chart: %v", err)
+	}
+	badTgz := []byte("not-a-valid-gzip-archive")
+
+	sha256Digest := func(b []byte) string {
+		sum := sha256.Sum256(b)
+		return fmt.Sprintf("sha256:%x", sum)
+	}
+
+	configBlob := []byte(`{"apiVersion":"v2","name":"` + ChartName + `","version":"0.1.0"}`)
+	configDigest := sha256Digest(configBlob)
+	chartDigest := sha256Digest(chartTgz)
+	badChartDigest := sha256Digest(badTgz)
+
+	buildManifest := func(layerDigest string, layerSize int) []byte {
+		m := map[string]any{
+			"schemaVersion": 2,
+			"mediaType":     ocispec.MediaTypeImageManifest,
+			"config": map[string]any{
+				"mediaType": registry.ConfigMediaType,
+				"digest":    configDigest,
+				"size":      len(configBlob),
+			},
+			"layers": []map[string]any{
+				{
+					"mediaType": registry.ChartLayerMediaType,
+					"digest":    layerDigest,
+					"size":      layerSize,
+				},
+			},
+		}
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatalf("marshal OCI manifest: %v", err)
+		}
+		return b
+	}
+
+	validManifest := buildManifest(chartDigest, len(chartTgz))
+	validManifestDigest := sha256Digest(validManifest)
+	badManifest := buildManifest(badChartDigest, len(badTgz))
+	badManifestDigest := sha256Digest(badManifest)
+
+	blobs := map[string]struct {
+		mediaType string
+		data      []byte
+	}{
+		configDigest:   {mediaType: registry.ConfigMediaType, data: configBlob},
+		chartDigest:    {mediaType: registry.ChartLayerMediaType, data: chartTgz},
+		badChartDigest: {mediaType: registry.ChartLayerMediaType, data: badTgz},
+	}
+
+	serveManifest := func(w http.ResponseWriter, r *http.Request, digest string, data []byte) {
+		w.Header().Set("Content-Type", ocispec.MediaTypeImageManifest)
+		w.Header().Set("Docker-Content-Digest", digest)
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+		if r.Method != http.MethodHead {
+			w.Write(data)
+		}
+	}
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/":
+			w.WriteHeader(http.StatusOK)
+		case "/v2/charts/" + ChartName + "/manifests/0.1.0",
+			"/v2/charts/" + ChartName + "/manifests/" + validManifestDigest:
+			serveManifest(w, r, validManifestDigest, validManifest)
+		case "/v2/charts/" + ChartName + "/manifests/0.1.1-bad":
+			serveManifest(w, r, badManifestDigest, badManifest)
+		case "/v2/charts/" + ChartName + "/manifests/0.1.2-401":
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		case "/v2/charts/" + ChartName + "/manifests/0.1.2-403":
+			http.Error(w, "forbidden", http.StatusForbidden)
+		case "/v2/charts/" + ChartName + "/manifests/0.1.2-408":
+			http.Error(w, "timeout", http.StatusRequestTimeout)
+		case "/v2/charts/" + ChartName + "/manifests/0.1.2-429":
+			http.Error(w, "rate limited", http.StatusTooManyRequests)
+		case "/v2/charts/" + ChartName + "/manifests/0.1.2-501":
+			http.Error(w, "not implemented", http.StatusNotImplemented)
+		case "/v2/charts/" + ChartName + "/manifests/0.1.3-503":
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		default:
+			if digest, ok := strings.CutPrefix(r.URL.Path, "/v2/charts/"+ChartName+"/blobs/"); ok {
+				if blob, ok := blobs[digest]; ok {
+					w.Header().Set("Content-Type", blob.mediaType)
+					w.Header().Set("Docker-Content-Digest", digest)
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", len(blob.data)))
+					if r.Method != http.MethodHead {
+						w.Write(blob.data)
+					}
+					return
+				}
+			}
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	origNewRegistryClient := newRegistryClient
+	newRegistryClient = func() (*registry.Client, error) {
+		return registry.NewClient(registry.ClientOptHTTPClient(srv.Client()))
+	}
+	t.Cleanup(func() {
+		newRegistryClient = origNewRegistryClient
+	})
+
+	ociBase := "oci://" + strings.TrimPrefix(srv.URL, "https://") + "/charts"
+
+	// Closed server to exercise connection-refused network errors.
+	closedSrv := httptest.NewTLSServer(http.NotFoundHandler())
+	closedOCIBase := "oci://" + strings.TrimPrefix(closedSrv.URL, "https://") + "/charts"
+	closedSrv.Close()
+
+	tests := []struct {
+		name            string
+		repoURL         string
+		chartName       string
+		version         string
+		wantErr         bool
+		wantRetry       bool
+		wantErrContains string
+	}{
+		{
+			name:      "valid chart by tag",
+			repoURL:   ociBase,
+			chartName: ChartName,
+			version:   "0.1.0",
+		},
+		{
+			name:      "valid chart with trailing slash in repository",
+			repoURL:   ociBase + "/",
+			chartName: ChartName,
+			version:   "0.1.0",
+		},
+		{
+			name:      "valid chart by digest",
+			repoURL:   ociBase,
+			chartName: ChartName,
+			version:   validManifestDigest,
+		},
+		{
+			name:            "missing tag is permanent",
+			repoURL:         ociBase,
+			chartName:       ChartName,
+			version:         "9.9.9",
+			wantErr:         true,
+			wantRetry:       false,
+			wantErrContains: "not found",
+		},
+		{
+			name:            "401 unauthorized is permanent",
+			repoURL:         ociBase,
+			chartName:       ChartName,
+			version:         "0.1.2-401",
+			wantErr:         true,
+			wantRetry:       false,
+			wantErrContains: "401",
+		},
+		{
+			name:            "403 forbidden is permanent",
+			repoURL:         ociBase,
+			chartName:       ChartName,
+			version:         "0.1.2-403",
+			wantErr:         true,
+			wantRetry:       false,
+			wantErrContains: "403",
+		},
+		{
+			name:            "408 request timeout is transient",
+			repoURL:         ociBase,
+			chartName:       ChartName,
+			version:         "0.1.2-408",
+			wantErr:         true,
+			wantRetry:       true,
+			wantErrContains: "408",
+		},
+		{
+			name:            "429 too many requests is transient",
+			repoURL:         ociBase,
+			chartName:       ChartName,
+			version:         "0.1.2-429",
+			wantErr:         true,
+			wantRetry:       true,
+			wantErrContains: "429",
+		},
+		{
+			name:            "501 not implemented is permanent",
+			repoURL:         ociBase,
+			chartName:       ChartName,
+			version:         "0.1.2-501",
+			wantErr:         true,
+			wantRetry:       false,
+			wantErrContains: "501",
+		},
+		{
+			name:            "503 unavailable is transient",
+			repoURL:         ociBase,
+			chartName:       ChartName,
+			version:         "0.1.3-503",
+			wantErr:         true,
+			wantRetry:       true,
+			wantErrContains: "503",
+		},
+		{
+			name:      "invalid OCI reference is permanent",
+			repoURL:   ociBase,
+			chartName: "INVALID_UPPERCASE",
+			version:   "0.1.0",
+			wantErr:   true,
+			wantRetry: false,
+		},
+		{
+			name:      "corrupt chart tarball in OCI layer is permanent",
+			repoURL:   ociBase,
+			chartName: ChartName,
+			version:   "0.1.1-bad",
+			wantErr:   true,
+			wantRetry: false,
+		},
+		{
+			name:      "connection refused is transient",
+			repoURL:   closedOCIBase,
+			chartName: ChartName,
+			version:   "0.1.0",
+			wantErr:   true,
+			wantRetry: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			as := &apps.ChartAssignment{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-oci-assignment"},
+				Spec: apps.ChartAssignmentSpec{
+					NamespaceName: "ns1",
+					Chart: apps.AssignedChart{
+						Repository: tc.repoURL,
+						Name:       tc.chartName,
+						Version:    tc.version,
+					},
+				},
+			}
+			resources, err := loadAndExpandChart(as)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("loadAndExpandChart() succeeded, want error")
+				}
+				if got := isTransientChartErr(err); got != tc.wantRetry {
+					t.Errorf("isTransientChartErr() = %v, want %v (err: %v)", got, tc.wantRetry, err)
+				}
+				if tc.wantErrContains != "" && !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Errorf("loadAndExpandChart() err = %q, want substring %q", err.Error(), tc.wantErrContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("loadAndExpandChart() unexpected error: %v", err)
+			}
+			if len(resources) != 1 {
+				t.Fatalf("loadAndExpandChart() returned %d resources, want 1", len(resources))
+			}
+			got, _, _ := unstructured.NestedStringMap(resources[0].Object, "data")
+			want := map[string]string{"key": "from-oci"}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("rendered values mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

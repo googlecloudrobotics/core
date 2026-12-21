@@ -6,5 +6,15 @@
 
 ## Update the chart
 
-Run `./update.sh` to create a commit that update the chart and the CRDs.
-Next push the resulting change for review.
+This chart is updated automatically by Renovate (see
+`.github/ci/renovate-config.js`).
+
+To update manually to a specific version, run:
+
+```bash
+third_party/kube-prometheus-stack/update.sh <version>
+```
+
+This updates `KUBE_PROMETHEUS_STACK_VERSION` in `BUILD.bazel`, replaces the
+vendored chart archive, and regenerates `00-crds.yaml` and `01-crds.yaml`. Then
+commit and push the resulting change for review.
