@@ -55,14 +55,12 @@ function release_binary {
   cd ${oldPwd}
 
   gcloud storage cp \
-      --predefined-acl=publicRead \
       bazel-bin/src/bootstrap/cloud/crc-binary.tar.gz \
       "gs://${bucket}/${name}.tar.gz"
 
   # Overwrite cache control as we want changes to run-install.sh and version files to be visible
   # right away.
   gcloud storage cp \
-      --predefined-acl=publicRead \
       --cache-control="private, max-age=0, no-transform" \
       src/bootstrap/cloud/run-install.sh \
       "gs://${bucket}/"
@@ -76,7 +74,6 @@ function release_binary {
   # Loop over remianing args in $* and creat alias files.
   for label; do
     gcloud storage cp \
-        --predefined-acl=publicRead \
         --cache-control="private, max-age=0, no-transform" \
         ${vfile} "gs://${bucket}/${label}"
   done
