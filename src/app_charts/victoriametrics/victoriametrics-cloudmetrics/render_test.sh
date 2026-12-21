@@ -198,7 +198,7 @@ vmcluster:
         minAvailable: 1
     vmselect:
       hpa:
-        minReplicas: 2
+        minReplicas: 3
         maxReplicas: 8
         metrics:
           - type: Resource
@@ -208,7 +208,7 @@ vmcluster:
                 type: Utilization
                 averageUtilization: 70
       podDisruptionBudget:
-        minAvailable: 1
+        minAvailable: 2
 vmagent:
   spec:
     hpa:
@@ -224,8 +224,8 @@ vmagent:
 vmagentCentral:
   statefulMode: false
   hpa:
-    minReplicas: 2
-    maxReplicas: 10
+    minReplicas: 4
+    maxReplicas: 12
     metrics:
       - type: Resource
         resource:
@@ -234,24 +234,50 @@ vmagentCentral:
             type: Utilization
             averageUtilization: 70
   podDisruptionBudget:
-    minAvailable: 1
+    minAvailable: 3
 EOF
 out="$(render_ok hpa-all "${TMPDIR_TEST}/hpa-all.yaml")"
-assert_contains "${out}" "maxReplicas: 10" "vminsert/central hpa"
+assert_contains "${out}" "maxReplicas: 10" "vminsert hpa"
 assert_contains "${out}" "maxReplicas: 8" "vmselect hpa"
 assert_contains "${out}" "maxReplicas: 4" "vmagent-vmc hpa"
+assert_contains "${out}" "maxReplicas: 12" "vmagent-central hpa"
 assert_contains "${out}" "shardCount: 1" "vmagent-vmc init shardCount"
-assert_contains "${out}" "shardCount: 2" "vmagent-central init shardCount"
+assert_contains "${out}" "shardCount: 4" "vmagent-central init shardCount"
 assert_contains "${out}" "statefulMode: false" "vmagent-central stateless HPA"
 assert_contains "${out}" "terminationGracePeriodSeconds: 60" "vmagent-central default drain grace period"
-assert_contains "${out}" "minAvailable: 1" "PDBs"
+assert_contains "${out}" "minAvailable: 1" "vminsert PDB"
+assert_contains "${out}" "minAvailable: 2" "vmselect PDB"
+assert_contains "${out}" "minAvailable: 3" "vmagent-central PDB"
 assert_contains "${out}" "kind: PodDisruptionBudget" "cross-shard central PDB emitted"
 assert_contains "${out}" "name: vmagent-central" "cross-shard central PDB name"
 assert_contains "${out}" "app.kubernetes.io/instance: central" "cross-shard central PDB selector"
 assert_not_contains "${out}" "shard-num:" "cross-shard central PDB omits shard-num"
 assert_not_contains "${out}" "statefulStorage:" "stateless central omits statefulStorage"
+# Verify VMCluster injects vminsert/vmselect HPA & PDB and strips static replicaCount while keeping vmstorage.replicaCount.
+awk '
+  /^---[[:space:]]*$/ { in_vmc = 0; sec = "" }
+  /^kind: VMCluster[[:space:]]*$/ { in_vmc = 1; found_vmc = 1; sec = ""; next }
+  in_vmc && /^  (vminsert|vmselect|vmstorage):[[:space:]]*$/ { sec = $1; sub(/:$/, "", sec); next }
+  in_vmc && /^  [a-zA-Z0-9_-]+:/ { sec = ""; next }
+  in_vmc && sec == "vminsert" {
+    if ($0 ~ /^    replicaCount:/) bad_ins_rc = 1
+    if ($0 ~ /^      maxReplicas: 10[[:space:]]*$/) ins_hpa = 1
+    if ($0 ~ /^      minAvailable: 1[[:space:]]*$/) ins_pdb = 1
+  }
+  in_vmc && sec == "vmselect" {
+    if ($0 ~ /^    replicaCount:/) bad_sel_rc = 1
+    if ($0 ~ /^      maxReplicas: 8[[:space:]]*$/) sel_hpa = 1
+    if ($0 ~ /^      minAvailable: 2[[:space:]]*$/) sel_pdb = 1
+  }
+  in_vmc && sec == "vmstorage" {
+    if ($0 ~ /^    replicaCount: 2[[:space:]]*$/) sto_rc = 1
+  }
+  END {
+    exit !(found_vmc && ins_hpa && ins_pdb && !bad_ins_rc && sel_hpa && sel_pdb && !bad_sel_rc && sto_rc)
+  }
+' "${out}" || fail "hpa-all: expected VMCluster vminsert/vmselect HPA+PDB without replicaCount and vmstorage.replicaCount=2"
 # Verify VMAgent/central and PodDisruptionBudget/vmagent-central are separate YAML docs and VMAgent/central omits spec.podDisruptionBudget.
-awk 'BEGIN{RS="\n---"} /kind: VMAgent/ && /name: central/ {found_vmagent=1; if (/podDisruptionBudget:/) bad_pdb=1} /kind: PodDisruptionBudget/ && /name: vmagent-central/ {found_pdb=1} END{exit !(found_vmagent && found_pdb && !bad_pdb)}' "${out}" \
+awk 'BEGIN{RS="\n---"} /kind: VMAgent/ && /name: central/ {found_vmagent=1; if (/podDisruptionBudget:/) bad_pdb=1; if (/maxReplicas: 12/) central_hpa=1; if (/shardCount: 4/) central_shards=1} /kind: PodDisruptionBudget/ && /name: vmagent-central/ {found_pdb=1; if (/minAvailable: 3/) central_pdb=1} END{exit !(found_vmagent && central_hpa && central_shards && found_pdb && central_pdb && !bad_pdb)}' "${out}" \
   || fail "hpa-all: expected separate VMAgent/central (without spec.podDisruptionBudget) and PodDisruptionBudget/vmagent-central docs"
 echo "PASS: hpa-all"
 
