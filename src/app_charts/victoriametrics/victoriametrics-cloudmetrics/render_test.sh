@@ -291,6 +291,77 @@ vmcluster:
 EOF
 render_fail bad-vminsert-hpa-bounds "${TMPDIR_TEST}/bad-vminsert-hpa-bounds.yaml" "maxReplicas (2) must be >= minReplicas (4)"
 
+cat > "${TMPDIR_TEST}/bad-vminsert-hpa-min0.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmcluster:
+  spec:
+    vminsert:
+      hpa:
+        minReplicas: 0
+        maxReplicas: 4
+EOF
+render_fail bad-vminsert-hpa-min0 "${TMPDIR_TEST}/bad-vminsert-hpa-min0.yaml" "vmcluster.spec.vminsert.hpa.minReplicas must be >= 1, got 0"
+
+cat > "${TMPDIR_TEST}/bad-vmselect-hpa-min0.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmcluster:
+  spec:
+    vmselect:
+      hpa:
+        minReplicas: 0
+        maxReplicas: 4
+EOF
+render_fail bad-vmselect-hpa-min0 "${TMPDIR_TEST}/bad-vmselect-hpa-min0.yaml" "vmcluster.spec.vmselect.hpa.minReplicas must be >= 1, got 0"
+
+cat > "${TMPDIR_TEST}/bad-vmagent-hpa-min0.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 0
+      maxReplicas: 4
+EOF
+render_fail bad-vmagent-hpa-min0 "${TMPDIR_TEST}/bad-vmagent-hpa-min0.yaml" "vmagent.spec.hpa.minReplicas must be >= 1, got 0"
+
+cat > "${TMPDIR_TEST}/bad-central-hpa-min0.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagentCentral:
+  statefulMode: false
+  hpa:
+    minReplicas: 0
+    maxReplicas: 4
+EOF
+render_fail bad-central-hpa-min0 "${TMPDIR_TEST}/bad-central-hpa-min0.yaml" "vmagentCentral.hpa.minReplicas must be >= 1, got 0"
+
+cat > "${TMPDIR_TEST}/hpa-omitted-min.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmcluster:
+  spec:
+    vminsert:
+      hpa:
+        maxReplicas: 4
+    vmselect:
+      hpa:
+        minReplicas: null
+        maxReplicas: 4
+vmagent:
+  spec:
+    hpa:
+      maxReplicas: 4
+vmagentCentral:
+  statefulMode: false
+  hpa:
+    maxReplicas: 4
+EOF
+out="$(render_ok hpa-omitted-min "${TMPDIR_TEST}/hpa-omitted-min.yaml")"
+assert_contains "${out}" "shardCount: 1" "omitted minReplicas defaults shardCount to 1"
+echo "PASS: hpa-omitted-min"
+
 cat > "${TMPDIR_TEST}/bad-vmagent-hpa-and-shards.yaml" <<'EOF'
 domain: example.com
 project: test-project

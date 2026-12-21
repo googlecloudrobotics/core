@@ -26,7 +26,10 @@
   {{- $data = $data | replace "${CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_SHARD_COUNT}" (toString (int $vmagentSpec.shardCount)) -}}
 {{- else if $vmagentHPAMap }}
   {{- /* Initialize spec.shardCount so the VMAgent /scale subresource resolves cleanly (VM operator #2229/#2473). */ -}}
-  {{- $initShards := int ($vmagentHPAMap.minReplicas | default 1) -}}
+  {{- $initShards := 1 -}}
+  {{- if and (hasKey $vmagentHPAMap "minReplicas") (not (kindIs "invalid" $vmagentHPAMap.minReplicas)) -}}
+    {{- $initShards = int $vmagentHPAMap.minReplicas -}}
+  {{- end -}}
   {{- $maxShards := int ($vmagentHPAMap.maxReplicas | default 0) -}}
   {{- if lt $initShards 1 }}
     {{- fail (printf "victoriametrics-robotmetrics: vmagent.spec.hpa.minReplicas must be >= 1, got %d." $initShards) }}

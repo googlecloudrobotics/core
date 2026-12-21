@@ -21,7 +21,10 @@
 {{- end }}
 {{- range $comp := list (dict "name" "vminsert" "hpa" $vminsertHPAMap) (dict "name" "vmselect" "hpa" $vmselectHPAMap) }}
   {{- if $comp.hpa }}
-    {{- $minR := int ($comp.hpa.minReplicas | default 1) -}}
+    {{- $minR := 1 -}}
+    {{- if and (hasKey $comp.hpa "minReplicas") (not (kindIs "invalid" $comp.hpa.minReplicas)) -}}
+      {{- $minR = int $comp.hpa.minReplicas -}}
+    {{- end -}}
     {{- $maxR := int ($comp.hpa.maxReplicas | default 0) -}}
     {{- if lt $minR 1 }}
       {{- fail (printf "victoriametrics-cloudmetrics: vmcluster.spec.%s.hpa.minReplicas must be >= 1, got %d" $comp.name $minR) }}
@@ -105,8 +108,11 @@
   {{- fail "victoriametrics-cloudmetrics: do not set both vmagentCentral.hpa and vmagentCentral.shardCount (VMAgent HPA manages spec.shardCount)" }}
 {{- end }}
 {{- $centralCanScaleHorizontally := false -}}
+{{- $minCentral := 1 -}}
 {{- if $centralHPAEnabled }}
-  {{- $minCentral := int ($centralHPAMap.minReplicas | default 1) -}}
+  {{- if and (hasKey $centralHPAMap "minReplicas") (not (kindIs "invalid" $centralHPAMap.minReplicas)) -}}
+    {{- $minCentral = int $centralHPAMap.minReplicas -}}
+  {{- end -}}
   {{- $maxCentral := int ($centralHPAMap.maxReplicas | default 0) -}}
   {{- if lt $minCentral 1 }}
     {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.hpa.minReplicas must be >= 1, got %d" $minCentral) }}
@@ -329,7 +335,10 @@
   {{- $data = $data | replace "${CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_SHARD_COUNT}" (toString (int $vmagentSpec.shardCount)) -}}
 {{- else if $vmagentHPAMap }}
   {{- /* Initialize spec.shardCount so the VMAgent /scale subresource resolves cleanly (VM operator #2229/#2473). */ -}}
-  {{- $initShards := int ($vmagentHPAMap.minReplicas | default 1) -}}
+  {{- $initShards := 1 -}}
+  {{- if and (hasKey $vmagentHPAMap "minReplicas") (not (kindIs "invalid" $vmagentHPAMap.minReplicas)) -}}
+    {{- $initShards = int $vmagentHPAMap.minReplicas -}}
+  {{- end -}}
   {{- $maxShards := int ($vmagentHPAMap.maxReplicas | default 0) -}}
   {{- if lt $initShards 1 }}
     {{- fail (printf "victoriametrics-cloudmetrics: vmagent.spec.hpa.minReplicas must be >= 1, got %d" $initShards) }}
@@ -1076,7 +1085,7 @@
 {{- $centralSpec := dict "ingestOnlyMode" true "selectAllByDefault" false "port" $centralPort "remoteWrite" $centralRW "extraArgs" $centralArgs "image" $centralImage "serviceAccountName" "vmagent-central" -}}
 {{- if $centralHPAEnabled }}
   {{- /* Initialize spec.shardCount so the VMAgent /scale subresource resolves cleanly (VM operator #2229/#2473). */ -}}
-  {{- $_ := set $centralSpec "shardCount" (int ($centralHPAMap.minReplicas | default 1)) -}}
+  {{- $_ := set $centralSpec "shardCount" $minCentral -}}
   {{- $_ := set $centralSpec "replicaCount" 1 -}}
   {{- $_ := set $centralSpec "hpa" $centralHPAMap -}}
   {{- if not (hasKey $central "terminationGracePeriodSeconds") }}

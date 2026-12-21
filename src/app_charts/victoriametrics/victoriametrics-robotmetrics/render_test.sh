@@ -197,6 +197,27 @@ vmagent:
 EOF
 render_fail bad-hpa-bounds "${TMPDIR_TEST}/bad-hpa-bounds.yaml" "maxReplicas (2) must be >= minReplicas (4)"
 
+cat > "${TMPDIR_TEST}/bad-hpa-min0.yaml" <<'EOF'
+robot: {name: r1}
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 0
+      maxReplicas: 4
+EOF
+render_fail bad-hpa-min0 "${TMPDIR_TEST}/bad-hpa-min0.yaml" "vmagent.spec.hpa.minReplicas must be >= 1, got 0."
+
+cat > "${TMPDIR_TEST}/robot-hpa-omitted-min.yaml" <<'EOF'
+robot: {name: r1}
+vmagent:
+  spec:
+    hpa:
+      maxReplicas: 4
+EOF
+out="$(render_ok robot-hpa-omitted-min "${TMPDIR_TEST}/robot-hpa-omitted-min.yaml")"
+assert_contains "${out}" "shardCount: 1" "robot omitted minReplicas defaults shardCount to 1"
+echo "PASS: robot-hpa-omitted-min"
+
 cat > "${TMPDIR_TEST}/bad-stream-spec.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:
