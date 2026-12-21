@@ -16,6 +16,7 @@ import (
 
 	"github.com/googlecloudrobotics/core/src/go/cmd/token-vendor/app"
 	"github.com/googlecloudrobotics/core/src/go/cmd/token-vendor/oauth"
+	"github.com/googlecloudrobotics/core/src/go/cmd/token-vendor/repository"
 	"github.com/googlecloudrobotics/core/src/go/cmd/token-vendor/repository/k8s"
 	"github.com/googlecloudrobotics/core/src/go/cmd/token-vendor/tokensource"
 	corev1 "k8s.io/api/core/v1"
@@ -94,6 +95,26 @@ func TestPublicKeyConfigureHandlerWithK8s(t *testing.T) {
 			deviceID:       "testdevice",
 			body:           "{}",
 			wantStatusCode: http.StatusNotFound,
+		},
+		{
+			desc: "invalid service account email, bad request",
+			configmaps: []*corev1.ConfigMap{
+				{
+					TypeMeta: metav1.TypeMeta{
+						Kind:       "ConfigMap",
+						APIVersion: "v1",
+					},
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "testdevice",
+						Namespace: "default",
+					},
+					Data: map[string]string{"pubKey": "testkey"},
+				},
+			},
+			method:         http.MethodPost,
+			deviceID:       "testdevice",
+			body:           `{"service-account":"not-an-email"}`,
+			wantStatusCode: http.StatusBadRequest,
 		},
 	}
 	for _, test := range cases {
@@ -492,6 +513,344 @@ func TestPublicKeyPublishHandlerRobotName(t *testing.T) {
 				t.Errorf("ConfigMap robot-name label = %q, want %q", got, test.wantLabel)
 			}
 		})
+	}
+}
+
+func TestPublicKeyPublishHandlerJSON(t *testing.T) {
+	const deviceID = "robot-node-1234"
+	validKey := mustFileToString(t, testPubKey)
+	marshalReq := func(t *testing.T, v any) string {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	cases := []struct {
+		desc           string
+		contentType    string
+		queryRobotName string
+		body           string
+		wantStatusCode int
+		wantLabel      string
+		wantSA         string
+		wantSADelegate string
+	}{
+		{
+			desc:        "key with service account and delegate",
+			contentType: "application/json",
+			body: marshalReq(t, PublishKeyRequest{
+				PublicKey: validKey,
+				Options: &repository.KeyOptions{
+					ServiceAccount:         "svc@example.com",
+					ServiceAccountDelegate: "ipc-access@ds-project.iam.gserviceaccount.com",
+				},
+			}),
+			wantStatusCode: http.StatusOK,
+			wantSA:         "svc@example.com",
+			wantSADelegate: "ipc-access@ds-project.iam.gserviceaccount.com",
+		},
+		{
+			desc:           "content-type with charset parameter and robot-name query param",
+			contentType:    "application/json; charset=utf-8",
+			queryRobotName: "my-cluster",
+			body: marshalReq(t, PublishKeyRequest{
+				PublicKey: validKey,
+				Options: &repository.KeyOptions{
+					ServiceAccountDelegate: "ipc-access@ds-project.iam.gserviceaccount.com",
+				},
+			}),
+			wantStatusCode: http.StatusOK,
+			wantLabel:      "my-cluster",
+			wantSADelegate: "ipc-access@ds-project.iam.gserviceaccount.com",
+		},
+		{
+			desc:           "json body without options",
+			contentType:    "application/json",
+			queryRobotName: "my-cluster",
+			body: marshalReq(t, PublishKeyRequest{
+				PublicKey: validKey,
+			}),
+			wantStatusCode: http.StatusOK,
+			wantLabel:      "my-cluster",
+		},
+		{
+			desc:        "robot-name in json body rejected as unknown field",
+			contentType: "application/json",
+			body: marshalReq(t, map[string]string{
+				"public-key": validKey,
+				"robot-name": "my-cluster",
+			}),
+			wantStatusCode: http.StatusBadRequest,
+		},
+		{
+			desc:           "malformed content-type header",
+			contentType:    "application/json; ;invalid",
+			body:           marshalReq(t, PublishKeyRequest{PublicKey: validKey}),
+			wantStatusCode: http.StatusBadRequest,
+		},
+		{
+			desc:           "malformed json body",
+			contentType:    "application/json",
+			body:           "{not-json",
+			wantStatusCode: http.StatusBadRequest,
+		},
+		{
+			desc:           "raw pem with application/json content-type rejected",
+			contentType:    "application/json",
+			body:           validKey,
+			wantStatusCode: http.StatusBadRequest,
+		},
+		{
+			desc:           "json body with pem content-type rejected",
+			contentType:    "application/x-pem-file",
+			body:           marshalReq(t, PublishKeyRequest{PublicKey: validKey}),
+			wantStatusCode: http.StatusBadRequest,
+		},
+		{
+			desc:        "unknown json field rejected",
+			contentType: "application/json",
+			body: marshalReq(t, map[string]any{
+				"public-key": validKey,
+				"options": map[string]string{
+					"service_account_delegate": "ipc-access@ds-project.iam.gserviceaccount.com",
+				},
+			}),
+			wantStatusCode: http.StatusBadRequest,
+		},
+		{
+			desc:           "missing public-key in json",
+			contentType:    "application/json",
+			body:           `{"options":{"service-account":"svc@example.com"}}`,
+			wantStatusCode: http.StatusBadRequest,
+		},
+		{
+			desc:        "invalid service-account email",
+			contentType: "application/json",
+			body: marshalReq(t, PublishKeyRequest{
+				PublicKey: validKey,
+				Options: &repository.KeyOptions{
+					ServiceAccount: "not-an-email",
+				},
+			}),
+			wantStatusCode: http.StatusBadRequest,
+		},
+		{
+			desc:        "invalid service-account-delegate email",
+			contentType: "application/json",
+			body: marshalReq(t, PublishKeyRequest{
+				PublicKey: validKey,
+				Options: &repository.KeyOptions{
+					ServiceAccountDelegate: "bad@",
+				},
+			}),
+			wantStatusCode: http.StatusBadRequest,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			ctx := t.Context()
+			cs := fake.NewSimpleClientset()
+			kcl, err := k8s.NewK8sRepository(ctx, cs, nil, "default", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tv, err := app.NewTokenVendor(ctx, kcl, nil, nil, "aud", saName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := HandlerContext{tv: tv}
+
+			rr := httptest.NewRecorder()
+			req := mustNewRequest(t, http.MethodPost, "/anything", strings.NewReader(tc.body))
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+			q := req.URL.Query()
+			q.Add("device-id", deviceID)
+			if tc.queryRobotName != "" {
+				q.Add("robot-name", tc.queryRobotName)
+			}
+			req.URL.RawQuery = q.Encode()
+			h.publicKeyPublishHandler(rr, req)
+
+			if rr.Code != tc.wantStatusCode {
+				t.Fatalf("publicKeyPublishHandler() status = %d, want %d (body: %s)", rr.Code, tc.wantStatusCode, rr.Body.String())
+			}
+			cm, err := cs.CoreV1().ConfigMaps("default").Get(ctx, deviceID, metav1.GetOptions{})
+			if tc.wantStatusCode != http.StatusOK {
+				if err == nil {
+					t.Errorf("ConfigMap %q was created despite status code %d", deviceID, rr.Code)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cm.Data["pubKey"]; got != validKey {
+				t.Errorf("ConfigMap pubKey = %q, want %q", got, validKey)
+			}
+			if got := cm.Labels["cloudrobotics.com/robot-name"]; got != tc.wantLabel {
+				t.Errorf("ConfigMap robot-name label = %q, want %q", got, tc.wantLabel)
+			}
+			if got := cm.Annotations["cloudrobotics.com/gcp-service-account"]; got != tc.wantSA {
+				t.Errorf("ConfigMap gcp-service-account = %q, want %q", got, tc.wantSA)
+			}
+			if got := cm.Annotations["cloudrobotics.com/gcp-service-account-delegate"]; got != tc.wantSADelegate {
+				t.Errorf("ConfigMap gcp-service-account-delegate = %q, want %q", got, tc.wantSADelegate)
+			}
+			key, err := kcl.LookupKey(ctx, deviceID)
+			if err != nil {
+				t.Fatalf("LookupKey() error = %v", err)
+			}
+			if key.SAName != tc.wantSA || key.SADelegateName != tc.wantSADelegate {
+				t.Errorf("LookupKey() = %+v, want SAName=%q SADelegateName=%q", key, tc.wantSA, tc.wantSADelegate)
+			}
+		})
+	}
+}
+
+func TestPublicKeyPublishHandlerUpdateAnnotations(t *testing.T) {
+	ctx := t.Context()
+	cs := fake.NewSimpleClientset()
+	kcl, err := k8s.NewK8sRepository(ctx, cs, nil, "default", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tv, err := app.NewTokenVendor(ctx, kcl, nil, nil, "aud", saName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := HandlerContext{tv: tv}
+
+	const deviceID = "robot-update-test"
+	validKey := mustFileToString(t, testPubKey)
+
+	post := func(ct, body string) {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		req := mustNewRequest(t, http.MethodPost, "/anything", strings.NewReader(body))
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		q := req.URL.Query()
+		q.Add("device-id", deviceID)
+		req.URL.RawQuery = q.Encode()
+		h.publicKeyPublishHandler(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("publicKeyPublishHandler() status = %d, want 200 (body: %s)", rr.Code, rr.Body.String())
+		}
+	}
+	assertKey := func(wantSA, wantDelegate string) {
+		t.Helper()
+		key, err := kcl.LookupKey(ctx, deviceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key.SAName != wantSA || key.SADelegateName != wantDelegate {
+			t.Fatalf("LookupKey() = {SA:%q Delegate:%q}, want {SA:%q Delegate:%q}", key.SAName, key.SADelegateName, wantSA, wantDelegate)
+		}
+	}
+
+	// 1. Initial publish via JSON sets SA and delegate.
+	b, err := json.Marshal(PublishKeyRequest{
+		PublicKey: validKey,
+		Options: &repository.KeyOptions{
+			ServiceAccount:         "svc@example.com",
+			ServiceAccountDelegate: "del1@example.com",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post("application/json", string(b))
+	assertKey("svc@example.com", "del1@example.com")
+
+	// 2. Re-publish with raw PEM preserves existing SA and delegate annotations.
+	post("application/x-pem-file", validKey)
+	assertKey("svc@example.com", "del1@example.com")
+
+	// 3. Re-publish with JSON omitting options preserves existing annotations.
+	b, err = json.Marshal(PublishKeyRequest{PublicKey: validKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post("application/json", string(b))
+	assertKey("svc@example.com", "del1@example.com")
+
+	// 4. Re-publish with explicit "options": null preserves existing annotations.
+	b, err = json.Marshal(map[string]any{
+		"public-key": validKey,
+		"options":    nil,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post("application/json", string(b))
+	assertKey("svc@example.com", "del1@example.com")
+
+	// 5. Re-publish with JSON options replaces options (clearing empty delegate while keeping SA).
+	b, err = json.Marshal(PublishKeyRequest{
+		PublicKey: validKey,
+		Options: &repository.KeyOptions{
+			ServiceAccount: "svc@example.com",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post("application/json", string(b))
+	assertKey("svc@example.com", "")
+
+	// 6. Re-publish with empty options object clears all SA annotations.
+	b, err = json.Marshal(PublishKeyRequest{
+		PublicKey: validKey,
+		Options:   &repository.KeyOptions{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post("application/json", string(b))
+	assertKey("", "")
+}
+
+func TestHandlersRejectUnmanagedConfigMap(t *testing.T) {
+	ctx := t.Context()
+	unmanaged := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "kube-root-ca.crt",
+			Namespace: "default",
+		},
+		Data: map[string]string{"ca.crt": "cert-data"},
+	}
+	cs := fake.NewSimpleClientset(unmanaged)
+	kcl, err := k8s.NewK8sRepository(ctx, cs, nil, "default", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tv, err := app.NewTokenVendor(ctx, kcl, nil, nil, "aud", saName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := HandlerContext{tv: tv}
+
+	// Publish against an unmanaged ConfigMap returns 409 Conflict.
+	rr := httptest.NewRecorder()
+	req := mustNewRequest(t, http.MethodPost, "/anything?device-id=kube-root-ca.crt", mustFileOpen(t, testPubKey))
+	h.publicKeyPublishHandler(rr, req)
+	if rr.Code != http.StatusConflict {
+		t.Errorf("publicKeyPublishHandler() status = %d, want %d (body: %s)", rr.Code, http.StatusConflict, rr.Body.String())
+	}
+
+	// Configure against an unmanaged ConfigMap returns 404 Not Found.
+	rr = httptest.NewRecorder()
+	req = mustNewRequest(t, http.MethodPost, "/anything?device-id=kube-root-ca.crt", strings.NewReader(`{"service-account":"svc@example.com"}`))
+	h.publicKeyConfigureHandler(rr, req)
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("publicKeyConfigureHandler() status = %d, want %d (body: %s)", rr.Code, http.StatusNotFound, rr.Body.String())
 	}
 }
 

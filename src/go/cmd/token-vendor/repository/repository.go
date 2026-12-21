@@ -23,6 +23,9 @@ import (
 var (
 	// ErrNotFound indicates that the requested key is not known.
 	ErrNotFound = errors.New("key not found")
+	// ErrConflict indicates that a resource with the same device identifier
+	// already exists and is not managed by the token vendor.
+	ErrConflict = errors.New("device id conflicts with an unmanaged resource")
 )
 
 // Key holds data + metadata of a public key entry
@@ -47,6 +50,10 @@ type PublishOptions struct {
 	// is deleted together with the Robot. If empty, the Robot's name is
 	// derived from the device identifier (robot-<robot-name>).
 	RobotName string
+	// KeyOptions optionally configures the key's service account settings,
+	// mirroring ConfigureKey. When nil, existing key options are preserved when
+	// updating an existing key.
+	KeyOptions *KeyOptions
 }
 
 // PubKeyRepository defines the api for the pub key stores

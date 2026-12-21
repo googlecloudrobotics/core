@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -120,6 +121,81 @@ func TestKeyOptions(t *testing.T) {
 				} else {
 					t.Fatalf("validateKeyOptions returned %v, but wanted no error", err)
 				}
+			}
+			if test.wantError && !errors.Is(err, ErrInvalidKeyOptions) {
+				t.Fatalf("validateKeyOptions error = %v, want wrapped ErrInvalidKeyOptions", err)
+			}
+		})
+	}
+}
+
+func TestPublishPublicKeyValidation(t *testing.T) {
+	ctx := t.Context()
+	cases := []struct {
+		desc      string
+		opts      repository.PublishOptions
+		wantError bool
+	}{
+		{
+			desc: "nil options",
+			opts: repository.PublishOptions{},
+		},
+		{
+			desc: "valid service account and delegate",
+			opts: repository.PublishOptions{
+				KeyOptions: &repository.KeyOptions{
+					ServiceAccount:         "svc@example.com",
+					ServiceAccountDelegate: "del@example.com",
+				},
+			},
+		},
+		{
+			desc: "empty KeyOptions clears options",
+			opts: repository.PublishOptions{
+				KeyOptions: &repository.KeyOptions{},
+			},
+		},
+		{
+			desc: "invalid service account",
+			opts: repository.PublishOptions{
+				KeyOptions: &repository.KeyOptions{
+					ServiceAccount: "not-an-email",
+				},
+			},
+			wantError: true,
+		},
+		{
+			desc: "invalid service account delegate",
+			opts: repository.PublishOptions{
+				KeyOptions: &repository.KeyOptions{
+					ServiceAccountDelegate: "bad@",
+				},
+			},
+			wantError: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			repo, err := memory.NewMemoryRepository(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tv, err := NewTokenVendor(ctx, repo, nil, nil, "testaud", "robot-service@test.iam.gserviceaccount.com")
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = tv.PublishPublicKey(ctx, "robot-foo", "test-key", tc.opts)
+			if tc.wantError {
+				if !errors.Is(err, ErrInvalidKeyOptions) {
+					t.Fatalf("PublishPublicKey() error = %v, want ErrInvalidKeyOptions", err)
+				}
+				if _, lookupErr := repo.LookupKey(ctx, "robot-foo"); !errors.Is(lookupErr, repository.ErrNotFound) {
+					t.Fatalf("key was persisted despite validation error; LookupKey err = %v", lookupErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("PublishPublicKey() unexpected error: %v", err)
 			}
 		})
 	}

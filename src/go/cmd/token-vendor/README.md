@@ -58,7 +58,16 @@ refuse eg. robots to register other robots.
     only learns that name from its configuration. If it authenticates as
     robot-node-1234 to download the configuration, publish that key with
     device-id=robot-node-1234&robot-name=lab-pc-01.
-* Body: application/x-pem-file
+* Body:
+  * `application/x-pem-file` (default when `Content-Type` is omitted or not `application/json`): PEM-encoded public key. When updating an existing key, previously configured key options are preserved.
+  * `application/json`: json {
+    public-key: str, PEM-encoded public key (required)
+    options: optional object matching `/public-key.configure` {
+      service-account: str, defaults to robot-service@<gcp-project>.iam.gserviceaccount.com
+      service-account-delegate: str, optional intermediate delegate
+    }
+  }
+  When `options` is omitted or `null`, existing key options are preserved on update; when `options` is provided, it replaces the key's service account options just like `/public-key.configure`.
 * Response: only http status code
 
 ### /public-key.configure: Customize robot registration
@@ -178,6 +187,12 @@ Publish a key for the device `robot-dev-testuser`:
 
 ```shell
 curl -D - --max-time 3 --data-binary "@api/v1/testdata/rsa_cert.pem" -H "Authorization: Bearer $(gcloud auth application-default print-access-token)" -H "Content-type: application/x-pem-file" https://www.endpoints.${PROJECT}.cloud.goog/apis/core.token-vendor/v1/public-key.publish?device-id=robot-dev-testuser
+```
+
+Or publish a key together with optional key options in a single JSON request:
+
+```shell
+curl -D - --max-time 3 -d "{\"public-key\":$(jq -Rs . < api/v1/testdata/rsa_cert.pem),\"options\":{\"service-account\":\"svc@${PROJECT}.iam.gserviceaccount.com\"}}" -H "Authorization: Bearer $(gcloud auth application-default print-access-token)" -H "Content-Type: application/json" https://www.endpoints.${PROJECT}.cloud.goog/apis/core.token-vendor/v1/public-key.publish?device-id=robot-dev-testuser
 ```
 
 Optionally set extra options for the device:
