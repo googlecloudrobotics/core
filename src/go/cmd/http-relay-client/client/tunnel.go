@@ -149,26 +149,23 @@ func rotateDelay(maxAge time.Duration) time.Duration {
 	return target
 }
 
-// waitForRotation blocks until done closes, ctx is cancelled, or the proactive
-// rotation delay for maxAge elapses. It reports true only when it is time to
-// dial a replacement tunnel.
-func waitForRotation(ctx context.Context, done <-chan struct{}, maxAge time.Duration) bool {
-	if maxAge <= 0 {
-		select {
-		case <-done:
-		case <-ctx.Done():
-		}
-		return false
+// waitForRotation blocks until serveErr receives, ctx is cancelled, or the
+// proactive rotation delay for maxAge elapses. It reports (true, nil) when it
+// is time to dial a replacement tunnel, and (false, err) otherwise.
+func waitForRotation(ctx context.Context, serveErr <-chan error, maxAge time.Duration) (bool, error) {
+	var rotateC <-chan time.Time
+	if maxAge > 0 {
+		timer := time.NewTimer(rotateDelay(maxAge))
+		defer timer.Stop()
+		rotateC = timer.C
 	}
-	timer := time.NewTimer(rotateDelay(maxAge))
-	defer timer.Stop()
 	select {
-	case <-done:
-		return false
+	case err := <-serveErr:
+		return false, err
 	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
+		return false, nil
+	case <-rotateC:
+		return true, nil
 	}
 }
 
@@ -236,21 +233,20 @@ func (c *tunnelClient) run(ctx context.Context) {
 		if maxAge > 0 {
 			sessCtx, cancelSess = context.WithTimeout(ctx, maxAge)
 		}
-		done := make(chan struct{})
-		var serveErr error
+		serveErr := make(chan error, 1)
 		activeSessions.Add(1)
 		wg.Go(func() {
-			defer close(done)
 			defer cancelSess()
-			defer activeSessions.Add(-1)
-			serveErr = c.serve(sessCtx, sess)
+			err := c.serve(sessCtx, sess)
+			activeSessions.Add(-1)
+			serveErr <- err
 		})
 
-		if waitForRotation(ctx, done, maxAge) {
+		rotated, err := waitForRotation(ctx, serveErr, maxAge)
+		if rotated {
 			reconnectBackoff.Reset()
 			continue
 		}
-		<-done
 		if ctx.Err() != nil {
 			return
 		}
@@ -258,13 +254,13 @@ func (c *tunnelClient) run(ctx context.Context) {
 		if time.Since(connectedAt) >= tunnelResetBackoffAfter {
 			reconnectBackoff.Reset()
 			slog.WarnContext(ctx, "WebSocket tunnel closed, reconnecting immediately",
-				slog.String("ServerName", c.config.ServerName), ilog.Err(serveErr))
+				slog.String("ServerName", c.config.ServerName), ilog.Err(err))
 			continue
 		}
 
 		delay := reconnectBackoff.NextBackOff()
 		slog.WarnContext(ctx, "WebSocket tunnel closed shortly after connecting, backing off",
-			slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(serveErr))
+			slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
 
 		select {
 		case <-ctx.Done():
