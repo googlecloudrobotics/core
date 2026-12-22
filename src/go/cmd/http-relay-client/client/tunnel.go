@@ -358,8 +358,6 @@ func (c *tunnelClient) serve(ctx context.Context, sess *yamux.Session) error {
 			MaxReceiveBufferPerStream:     3 << 20,
 		},
 	}
-	// Each yamux stream carries one request and is closed with it.
-	srv.SetKeepAlivesEnabled(false)
 
 	var serveErr error
 	done := make(chan struct{})
