@@ -107,6 +107,13 @@
   {{- if and (not (hasKey $extLabels "cluster")) (not $regionVal) }}
     {{- fail "victoriametrics-cloudmetrics: secondary region requires region or vmagent.spec.externalLabels.cluster" }}
   {{- end }}
+  {{- if .Values.victoriametrics_cloudmetrics_remote_write_url }}
+    {{- $overrideURL := toString .Values.victoriametrics_cloudmetrics_remote_write_url -}}
+    {{- $host := trimSuffix "." (lower (regexReplaceAll ":[0-9]+$" (get (urlParse $overrideURL) "host") "")) -}}
+    {{- if or (hasSuffix ".cluster.local" $host) (hasSuffix ".svc" $host) (not (contains "." $host)) }}
+      {{- fail (printf "victoriametrics-cloudmetrics: victoriametrics_cloudmetrics_remote_write_url (%q) targets a cluster-local Service host (*.cluster.local, *.svc, or bare hostname) and cannot be used on secondary regions (leave empty to route to primary via MCS svc.clusterset.local)" $overrideURL) }}
+    {{- end }}
+  {{- end }}
 {{- end }}
 
 {{- $central := .Values.vmagentCentral | default dict -}}
