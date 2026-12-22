@@ -428,6 +428,59 @@ vmagent:
 			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
 		},
 		{
+			name: "bad-hpa-stream-additional-rw",
+			values: `
+robot: {name: r1}
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+  additionalRemoteWrites:
+    - url: https://example.com/write
+      streamAggrConfig:
+        rules:
+          - match: 'foo'
+            interval: 30s
+            outputs: [total_prometheus]
+`,
+			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
+		},
+		{
+			name: "bad-shards-stream-no-shard-by",
+			values: `
+robot: {name: r1}
+vmagent:
+  spec:
+    shardCount: 2
+    streamAggrConfig:
+      rules:
+        - match: 'foo'
+          interval: 30s
+          outputs: [total_prometheus]
+`,
+			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
+		},
+		{
+			name: "bad-hpa-stream-whitespace-shard-by",
+			values: `
+robot: {name: r1}
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+    extraArgs:
+      promscrape.cluster.shardByLabels: "   "
+    streamAggrConfig:
+      rules:
+        - match: 'foo'
+          interval: 30s
+          outputs: [total_prometheus]
+`,
+			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
+		},
+		{
 			name: "bad-replicas-stream",
 			values: `
 robot: {name: r1}

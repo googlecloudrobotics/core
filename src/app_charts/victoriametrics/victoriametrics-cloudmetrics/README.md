@@ -45,7 +45,7 @@ See the [architecture diagram](../README.md#unified-architecture-diagram) for th
 ### vmagent-vmc remote write target & collector-side stream aggregation
 
 * `victoriametrics_cloudmetrics_remote_write_url` overrides where `vmagent-vmc` writes. Empty (default) means `vmagent-central` when it is enabled, otherwise `vminsert-vmc`.
-* `vmagent.spec.inlineRelabelConfig` and `vmagent.spec.streamAggrConfig`: optional collector-side relabeling (`-remoteWrite.relabelConfig`) and stream aggregation (`-remoteWrite.streamAggr.config`) on `vmagent-vmc` (keeps `vmagent-central` stateless and horizontally autoscalable). When `streamAggrConfig` is enabled together with `hpa` (`maxReplicas > 1`) or `shardCount > 1`, `vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]` (e.g. `"job,namespace,node"`) is required so multi-pod services stay on one shard and cannot emit colliding aggregates. `replicaCount > 1` is disallowed with `streamAggrConfig`.
+* `vmagent.spec.inlineRelabelConfig` and `vmagent.spec.streamAggrConfig`: optional collector-side relabeling (`-remoteWrite.relabelConfig`) and stream aggregation (`-remoteWrite.streamAggr.config`) on `vmagent-vmc` (keeps `vmagent-central` stateless and horizontally autoscalable). When `streamAggrConfig` is enabled together with `hpa` (`maxReplicas > 1`) or `shardCount > 1`, `vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]` (e.g. `"job,namespace,node"`) is required so multi-pod services stay on one shard and cannot emit colliding aggregates, and aggregation rules must keep shard-key labels in their output. `replicaCount > 1` is disallowed with `streamAggrConfig`.
 
 ### Rule selection
 
