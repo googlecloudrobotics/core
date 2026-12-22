@@ -33,7 +33,7 @@ The chart refuses to render:
 
 * both `vmagent.spec.hpa` and `vmagent.spec.shardCount` together, or invalid replica/shard/HPA bounds;
 * `vmagent.spec.podDisruptionBudget` on sharded or HPA-enabled `vmagent-vmr` when `replicaCount < 2` (per-shard PDBs leave `disruptionsAllowed=0`), or any PDB with `maxUnavailable: 0` / `"0%"` or integer `minAvailable >= replicaCount`;
-* `vmagent.spec.streamAggrConfig` (or `streamAggr*` flags / per-`remoteWrite` / `additionalRemoteWrites` `streamAggrConfig`) with `replicaCount > 1`, or with sharding/HPA (`maxReplicas > 1` or `shardCount > 1`) unless `vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]` is set (e.g. `"job,namespace,node"`).
+* `vmagent.spec.streamAggrConfig` (or `streamAggr*` flags / per-`remoteWrite` / `additionalRemoteWrites` `streamAggrConfig`) with `replicaCount > 1`, or with sharding/HPA (`maxReplicas > 1` or `shardCount > 1`) unless `vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]` is set (e.g. `"job,namespace,node"`; aggregation rules must also keep shard-key labels in output).
 
 ## Build
 

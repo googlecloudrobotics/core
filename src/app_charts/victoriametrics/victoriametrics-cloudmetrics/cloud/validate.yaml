@@ -96,7 +96,7 @@
 {{- if and $vmagentHasStreamAggr $vmagentCanShard }}
   {{- $shardByLabels := trim (toString (index ($vmagentSpec.extraArgs | default dict) "promscrape.cluster.shardByLabels" | default "")) -}}
   {{- if not $shardByLabels }}
-    {{- fail "victoriametrics-cloudmetrics: vmagent stream aggregation with sharding/HPA (maxReplicas > 1 or shardCount > 1) requires vmagent.spec.extraArgs[\"promscrape.cluster.shardByLabels\"] (e.g. \"job,namespace,node\") so multi-pod services stay on one shard and do not emit colliding aggregated series" }}
+    {{- fail "victoriametrics-cloudmetrics: vmagent stream aggregation with sharding/HPA (maxReplicas > 1 or shardCount > 1) requires vmagent.spec.extraArgs[\"promscrape.cluster.shardByLabels\"] (e.g. \"job,namespace,node\") so multi-pod services stay on one shard and do not emit colliding aggregated series (streamAggrConfig rules must also keep shard-key labels in output)" }}
   {{- end }}
 {{- end }}
 
