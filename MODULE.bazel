@@ -100,7 +100,10 @@ img_pull = use_repo_rule("@rules_img//img:pull.bzl", "pull")
 img_pull(
     name = "distroless_base",
     digest = "sha256:923cd61432dc06a56a66d41059814c462411d341c2e5aec92f3f281667a6dd69",
-    platforms = ["linux/amd64"],
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
     registry = "gcr.io",
     repository = "distroless/base",
 )
@@ -112,9 +115,15 @@ img_pull(
 helm = use_extension("@rules_helm//helm:extensions.bzl", "helm")
 
 # TODO(koonpeng): Let Renovate bump the Helm version (or drop the override once
-# migrated to Helm v4) together when bumping rules_helm.
+# migrated to Helm v4) together when bumping rules_helm. Keep 3.19.3 in sync
+# with .bazelrc and src/go/cmd/setup-robot/BUILD.bazel.
 helm.host_tools(
     name = "helm",
     version = "3.19.3",
 )
-use_repo(helm, "helm")
+use_repo(
+    helm,
+    "helm",
+    "helm_toolchains__3.19.3_linux_amd64_bin",
+    "helm_toolchains__3.19.3_linux_arm64_bin",
+)

@@ -37,4 +37,16 @@ platform(
         "OSFamily": "Linux",
     },
     parents = ["@local_config_platform//:host"],
+    visibility = ["//visibility:public"],
+)
+
+platform(
+    name = "linux_arm64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:arm64",
+        "@bazel_tools//tools/cpp:clang",
+        "@llvm//constraints/libc:gnu.2.31",
+    ],
+    visibility = ["//visibility:public"],
 )

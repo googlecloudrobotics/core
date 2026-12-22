@@ -1,5 +1,5 @@
 load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library")
-load("@rules_img//img:image.bzl", "image_manifest")
+load("@rules_img//img:image.bzl", "image_index", "image_manifest")
 load("@rules_img//img:layer.bzl", "image_layer")
 load("@rules_img//img:load.bzl", "image_load")
 
@@ -32,6 +32,7 @@ go_library(
 go_binary(
     name = "chart-assignment-controller-app",
     embed = [":go_default_library"],
+    pure = "on",
 )
 
 image_layer(
@@ -42,10 +43,19 @@ image_layer(
 )
 
 image_manifest(
-    name = "chart-assignment-controller-image",
+    name = "chart-assignment-controller-manifest",
     base = "@distroless_base",
     entrypoint = ["/chart-assignment-controller-app"],
     layers = [":chart-assignment-controller-layer"],
+)
+
+image_index(
+    name = "chart-assignment-controller-image",
+    manifests = [":chart-assignment-controller-manifest"],
+    platforms = [
+        "//bazel:linux_x86_64",
+        "//bazel:linux_arm64",
+    ],
 )
 
 image_load(
