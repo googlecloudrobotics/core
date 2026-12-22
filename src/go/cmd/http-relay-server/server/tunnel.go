@@ -200,7 +200,7 @@ func (s *tunnelServer) trackTunnel() bool {
 	return true
 }
 
-func (s *tunnelServer) trackDial() bool {
+func (s *tunnelServer) startDial(fn func()) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -208,7 +208,7 @@ func (s *tunnelServer) trackDial() bool {
 		return false
 	}
 
-	s.dials.Add(1)
+	s.dials.Go(fn)
 	return true
 }
 
@@ -425,17 +425,12 @@ func (s *tunnelServer) dialStream(ctx context.Context, _, _ string) (net.Conn, e
 	// goroutine to honor ctx cancellation. On server shutdown, serveTunnel
 	// closes every session before wait awaits dials, which unblocks Open
 	// immediately.
-	if !s.trackDial() {
-		return nil, errors.New("relay server is shutting down")
-	}
-
 	type openResult struct {
 		stream net.Conn
 		err    error
 	}
 	ch := make(chan openResult)
-	go func() {
-		defer s.dials.Done()
+	started := s.startDial(func() {
 		stream, err := target.session.Open()
 		if err != nil {
 			if errors.Is(err, yamux.ErrRemoteGoAway) {
@@ -463,7 +458,10 @@ func (s *tunnelServer) dialStream(ctx context.Context, _, _ string) (net.Conn, e
 		case <-ctx.Done():
 			_ = stream.Close()
 		}
-	}()
+	})
+	if !started {
+		return nil, errors.New("relay server is shutting down")
+	}
 
 	select {
 	case res := <-ch:
