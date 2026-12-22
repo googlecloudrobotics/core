@@ -1287,6 +1287,39 @@ victoriametrics_cloudmetrics_remote_write_url: "http://vminsert-vmc.app-victoria
 `,
 			wantErr: "cannot be used on secondary regions",
 		},
+		{
+			name: "bad-secondary-trailing-dot-remote-write",
+			values: `
+domain: europe-west1.portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: europe-west1
+is_primary_region: false
+victoriametrics_cloudmetrics_remote_write_url: "http://vminsert-vmc.app-victoriametrics-cloudmetrics.svc.cluster.local.:8480/insert/0/prometheus/api/v1/write"
+`,
+			wantErr: "targets a cluster-local Service host",
+		},
+		{
+			name: "bad-secondary-svc-remote-write",
+			values: `
+domain: europe-west1.portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: europe-west1
+is_primary_region: false
+victoriametrics_cloudmetrics_remote_write_url: "http://vminsert-vmc.app-victoriametrics-cloudmetrics.svc:8480/insert/0/prometheus/api/v1/write"
+`,
+			wantErr: "targets a cluster-local Service host",
+		},
+		{
+			name: "bad-secondary-bare-host-remote-write",
+			values: `
+domain: europe-west1.portal-dev.intrinsic.ai
+project: intrinsic-portal-dev
+region: europe-west1
+is_primary_region: false
+victoriametrics_cloudmetrics_remote_write_url: "http://vminsert-vmc:8480/insert/0/prometheus/api/v1/write"
+`,
+			wantErr: "targets a cluster-local Service host",
+		},
 	}
 
 	for _, tc := range cases {

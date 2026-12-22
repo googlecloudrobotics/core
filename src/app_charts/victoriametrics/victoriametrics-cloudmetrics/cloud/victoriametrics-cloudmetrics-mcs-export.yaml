@@ -3,6 +3,9 @@
 # Export the primary cluster's VictoriaMetrics write target over GKE Multi-Cluster
 # Services (MCS) so non-primary region clusters in the same fleet/VPC can remote-write
 # to {{ $targetService }}.{{ .Release.Namespace }}.svc.clusterset.local.
+# Trust boundary: MCS exposes this plain-HTTP write endpoint to all clusters in
+# the fleet/VPC without token-vendor auth; add a NetworkPolicy if restricting
+# writers to secondary vmagent-vmc pods.
 apiVersion: net.gke.io/v1
 kind: ServiceExport
 metadata:

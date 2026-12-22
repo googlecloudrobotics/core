@@ -99,12 +99,7 @@
 {{- $clusterDomain := ternary "svc.clusterset.local" "svc.cluster.local" (ne $isSecondary "") -}}
 {{- $remoteWriteURL := printf "http://%s.%s.%s:%s%sapi/v1/write" (include "victoriametrics-cloudmetrics.writeTargetService" .) .Release.Namespace $clusterDomain (include "victoriametrics-cloudmetrics.writeTargetPort" .) (include "victoriametrics-cloudmetrics.writeTargetPathPrefix" .) -}}
 {{- if .Values.victoriametrics_cloudmetrics_remote_write_url -}}
-  {{- $overrideURL := toString .Values.victoriametrics_cloudmetrics_remote_write_url -}}
-   {{- $host := lower (regexReplaceAll ":[0-9]+$" (get (urlParse $overrideURL) "host") "") -}}
-    {{- if and $isSecondary (or (hasSuffix ".svc.cluster.local" $host) (hasSuffix ".svc" $host) (not (contains "." $host))) -}}
-    {{- fail (printf "victoriametrics-cloudmetrics: victoriametrics_cloudmetrics_remote_write_url (%q) targets a cluster-local .svc.cluster.local Service and cannot be used on secondary regions (leave empty to route to primary via MCS svc.clusterset.local)" $overrideURL) -}}
-  {{- end -}}
-  {{- $remoteWriteURL = $overrideURL -}}
+  {{- $remoteWriteURL = toString .Values.victoriametrics_cloudmetrics_remote_write_url -}}
 {{- end -}}
 {{- $data = $data | replace "\"${CR_VICTORIAMETRICS_CLOUDMETRICS_REMOTE_WRITE_URL}\"" (quote $remoteWriteURL) -}}
 {{- $data = $data | replace "${CR_VICTORIAMETRICS_CLOUDMETRICS_REMOTE_WRITE_URL}" (quote $remoteWriteURL) -}}
@@ -824,6 +819,13 @@
     {{- end }}
   {{- end }}
 {{- end }}
+{{- /*
+  Multi-region label stamping: enabling has_additional_regions injects
+  cluster="cloud" and region on the primary cluster's vmagent-vmc series so
+  primary and secondary regions stay distinguishable in vmstorage. Note that
+  enabling this on an existing single-region project changes primary series
+  identity for label-exact queries and alerts.
+*/ -}}
 {{- if or $isSecondary $mcsExportEnabled }}
   {{- $regionVal := trim (toString (.Values.region | default "")) -}}
   {{- if not (hasKey $externalLabelsMap "cluster") }}
