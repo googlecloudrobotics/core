@@ -160,6 +160,35 @@ vmagent:
       minAvailable: 1
 EOF
 render_fail bad-hpa-pdb "${TMPDIR_TEST}/bad-hpa-pdb.yaml" "vmagent.spec.podDisruptionBudget cannot be used on sharded/HPA vmagent-vmr"
+
+cat > "${TMPDIR_TEST}/bad-pdb-maxunavail-0.yaml" <<'EOF'
+robot: {name: r1}
+vmagent:
+  spec:
+    replicaCount: 2
+    podDisruptionBudget:
+      maxUnavailable: 0
+EOF
+render_fail bad-pdb-maxunavail-0 "${TMPDIR_TEST}/bad-pdb-maxunavail-0.yaml" "vmagent.spec.podDisruptionBudget.maxUnavailable (0) must be > 0"
+
+cat > "${TMPDIR_TEST}/bad-pdb-maxunavail-0pct.yaml" <<'EOF'
+robot: {name: r1}
+vmagent:
+  spec:
+    replicaCount: 2
+    podDisruptionBudget:
+      maxUnavailable: "0%"
+EOF
+render_fail bad-pdb-maxunavail-0pct "${TMPDIR_TEST}/bad-pdb-maxunavail-0pct.yaml" "vmagent.spec.podDisruptionBudget.maxUnavailable (0%) must be > 0"
+
+cat > "${TMPDIR_TEST}/bad-pdb-minavail-unsharded.yaml" <<'EOF'
+robot: {name: r1}
+vmagent:
+  spec:
+    podDisruptionBudget:
+      minAvailable: 1
+EOF
+render_fail bad-pdb-minavail-unsharded "${TMPDIR_TEST}/bad-pdb-minavail-unsharded.yaml" "vmagent.spec.podDisruptionBudget.minAvailable (1) must be < replicaCount (1)"
 cat > "${TMPDIR_TEST}/bad-replicas-0.yaml" <<'EOF'
 robot: {name: r1}
 vmagent:

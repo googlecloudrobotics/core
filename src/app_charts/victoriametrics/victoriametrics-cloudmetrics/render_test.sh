@@ -317,6 +317,108 @@ vmcluster:
 EOF
 render_fail bad-vminsert-hpa-bounds "${TMPDIR_TEST}/bad-vminsert-hpa-bounds.yaml" "maxReplicas (2) must be >= minReplicas (4)"
 
+cat > "${TMPDIR_TEST}/bad-vmagent-hpa-bounds.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 4
+      maxReplicas: 2
+EOF
+render_fail bad-vmagent-hpa-bounds "${TMPDIR_TEST}/bad-vmagent-hpa-bounds.yaml" "vmagent.spec.hpa.maxReplicas (2) must be >= minReplicas (4)"
+
+cat > "${TMPDIR_TEST}/bad-central-hpa-bounds.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagentCentral:
+  statefulMode: false
+  hpa:
+    minReplicas: 4
+    maxReplicas: 2
+EOF
+render_fail bad-central-hpa-bounds "${TMPDIR_TEST}/bad-central-hpa-bounds.yaml" "vmagentCentral.hpa.maxReplicas (2) must be >= minReplicas (4)"
+
+cat > "${TMPDIR_TEST}/bad-central-shard-count-0.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagentCentral:
+  shardCount: 0
+EOF
+render_fail bad-central-shard-count-0 "${TMPDIR_TEST}/bad-central-shard-count-0.yaml" "vmagentCentral.shardCount must be >= 1, got 0"
+
+cat > "${TMPDIR_TEST}/bad-vminsert-pdb-min-hpa.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmcluster:
+  spec:
+    vminsert:
+      hpa:
+        minReplicas: 2
+        maxReplicas: 6
+      podDisruptionBudget:
+        minAvailable: 2
+EOF
+render_fail bad-vminsert-pdb-min-hpa "${TMPDIR_TEST}/bad-vminsert-pdb-min-hpa.yaml" "vmcluster.spec.vminsert.podDisruptionBudget.minAvailable (2) must be < hpa.minReplicas (2)"
+
+cat > "${TMPDIR_TEST}/bad-vminsert-pdb-min-static.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmcluster:
+  spec:
+    vminsert:
+      replicaCount: 2
+      podDisruptionBudget:
+        minAvailable: 2
+EOF
+render_fail bad-vminsert-pdb-min-static "${TMPDIR_TEST}/bad-vminsert-pdb-min-static.yaml" "vmcluster.spec.vminsert.podDisruptionBudget.minAvailable (2) must be < replicaCount (2)"
+
+cat > "${TMPDIR_TEST}/bad-vmselect-pdb-maxunavail-0.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmcluster:
+  spec:
+    vmselect:
+      podDisruptionBudget:
+        maxUnavailable: 0
+EOF
+render_fail bad-vmselect-pdb-maxunavail-0 "${TMPDIR_TEST}/bad-vmselect-pdb-maxunavail-0.yaml" "vmcluster.spec.vmselect.podDisruptionBudget.maxUnavailable (0) must be > 0"
+
+cat > "${TMPDIR_TEST}/bad-vmselect-pdb-maxunavail-0pct.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmcluster:
+  spec:
+    vmselect:
+      podDisruptionBudget:
+        maxUnavailable: "0%"
+EOF
+render_fail bad-vmselect-pdb-maxunavail-0pct "${TMPDIR_TEST}/bad-vmselect-pdb-maxunavail-0pct.yaml" "vmcluster.spec.vmselect.podDisruptionBudget.maxUnavailable (0%) must be > 0"
+
+cat > "${TMPDIR_TEST}/bad-vmagent-pdb-maxunavail-0.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    replicaCount: 2
+    podDisruptionBudget:
+      maxUnavailable: 0
+EOF
+render_fail bad-vmagent-pdb-maxunavail-0 "${TMPDIR_TEST}/bad-vmagent-pdb-maxunavail-0.yaml" "vmagent.spec.podDisruptionBudget.maxUnavailable (0) must be > 0"
+
+cat > "${TMPDIR_TEST}/bad-central-pdb-maxunavail-0.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagentCentral:
+  statefulMode: false
+  hpa:
+    minReplicas: 2
+    maxReplicas: 4
+  podDisruptionBudget:
+    maxUnavailable: 0
+EOF
+render_fail bad-central-pdb-maxunavail-0 "${TMPDIR_TEST}/bad-central-pdb-maxunavail-0.yaml" "vmagentCentral.podDisruptionBudget.maxUnavailable (0) must be > 0"
+
 cat > "${TMPDIR_TEST}/bad-vminsert-hpa-min0.yaml" <<'EOF'
 domain: example.com
 project: test-project
@@ -464,6 +566,37 @@ vmagentCentral:
         outputs: [total]
 EOF
 render_fail bad-central-shards-stream-aggr "${TMPDIR_TEST}/bad-central-shards-stream-aggr.yaml" "vmagentCentral.streamAggrConfig cannot be used when vmagent-central scales horizontally"
+
+cat > "${TMPDIR_TEST}/bad-central-hpa-stream-arg.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagentCentral:
+  statefulMode: false
+  hpa:
+    minReplicas: 2
+    maxReplicas: 4
+  extraArgs:
+    remoteWrite.streamAggr.config: /etc/aggr.yaml
+EOF
+render_fail bad-central-hpa-stream-arg "${TMPDIR_TEST}/bad-central-hpa-stream-arg.yaml" "vmagentCentral.extraArgs.remoteWrite.streamAggr.config cannot be used when vmagent-central scales horizontally"
+
+cat > "${TMPDIR_TEST}/bad-central-hpa-external-stream-aggr.yaml" <<'EOF'
+domain: example.com
+project: test-project
+vmagentCentral:
+  statefulMode: false
+  hpa:
+    minReplicas: 2
+    maxReplicas: 4
+  externalRemoteWrites:
+    - url: https://mimir.example.com/api/v1/push
+      streamAggrConfig:
+        rules:
+          - match: 'foo'
+            interval: 1m
+            outputs: [total]
+EOF
+render_fail bad-central-hpa-external-stream-aggr "${TMPDIR_TEST}/bad-central-hpa-external-stream-aggr.yaml" "vmagentCentral.externalRemoteWrites[0].streamAggrConfig cannot be used when vmagent-central scales horizontally"
 
 cat > "${TMPDIR_TEST}/bad-central-replica-count.yaml" <<'EOF'
 domain: example.com

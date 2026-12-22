@@ -284,6 +284,24 @@
 {{- end }}
 {{- $vminsertPDBMap := $vminsertSpec.podDisruptionBudget | default dict -}}
 {{- if $vminsertPDBMap }}
+  {{- $vminsertMinPods := int ($vminsertSpec.replicaCount | default 1) -}}
+  {{- $vminsertCountLabel := "replicaCount" -}}
+  {{- if $vminsertHPAMap -}}
+    {{- $vminsertMinPods = 1 -}}
+    {{- if and (hasKey $vminsertHPAMap "minReplicas") (not (kindIs "invalid" $vminsertHPAMap.minReplicas)) -}}
+      {{- $vminsertMinPods = int $vminsertHPAMap.minReplicas -}}
+    {{- end -}}
+    {{- $vminsertCountLabel = "hpa.minReplicas" -}}
+  {{- end -}}
+  {{- if and (hasKey $vminsertPDBMap "minAvailable") (not (kindIs "invalid" $vminsertPDBMap.minAvailable)) (not (kindIs "string" $vminsertPDBMap.minAvailable)) (ge (int $vminsertPDBMap.minAvailable) $vminsertMinPods) }}
+    {{- fail (printf "victoriametrics-cloudmetrics: vmcluster.spec.vminsert.podDisruptionBudget.minAvailable (%d) must be < %s (%d) to avoid blocking node drains (disruptionsAllowed=0)" (int $vminsertPDBMap.minAvailable) $vminsertCountLabel $vminsertMinPods) }}
+  {{- end }}
+  {{- if and (hasKey $vminsertPDBMap "maxUnavailable") (not (kindIs "invalid" $vminsertPDBMap.maxUnavailable)) -}}
+    {{- $maxU := trim (toString $vminsertPDBMap.maxUnavailable) -}}
+    {{- if or (eq (trimSuffix "%" $maxU) "0") (and (not (kindIs "string" $vminsertPDBMap.maxUnavailable)) (le (int $vminsertPDBMap.maxUnavailable) 0)) }}
+      {{- fail (printf "victoriametrics-cloudmetrics: vmcluster.spec.vminsert.podDisruptionBudget.maxUnavailable (%v) must be > 0 to avoid blocking node drains (disruptionsAllowed=0)" $vminsertPDBMap.maxUnavailable) }}
+    {{- end }}
+  {{- end }}
   {{- $formatted := toYaml $vminsertPDBMap | nindent 6 -}}
   {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_VMINSERT_PDB_OBJECT: REMOVE_ME" (trimPrefix "      " (trimPrefix "\n" $formatted)) -}}
 {{- else }}
@@ -297,6 +315,24 @@
 {{- end }}
 {{- $vmselectPDBMap := $vmselectSpec.podDisruptionBudget | default dict -}}
 {{- if $vmselectPDBMap }}
+  {{- $vmselectMinPods := int ($vmselectSpec.replicaCount | default 1) -}}
+  {{- $vmselectCountLabel := "replicaCount" -}}
+  {{- if $vmselectHPAMap -}}
+    {{- $vmselectMinPods = 1 -}}
+    {{- if and (hasKey $vmselectHPAMap "minReplicas") (not (kindIs "invalid" $vmselectHPAMap.minReplicas)) -}}
+      {{- $vmselectMinPods = int $vmselectHPAMap.minReplicas -}}
+    {{- end -}}
+    {{- $vmselectCountLabel = "hpa.minReplicas" -}}
+  {{- end -}}
+  {{- if and (hasKey $vmselectPDBMap "minAvailable") (not (kindIs "invalid" $vmselectPDBMap.minAvailable)) (not (kindIs "string" $vmselectPDBMap.minAvailable)) (ge (int $vmselectPDBMap.minAvailable) $vmselectMinPods) }}
+    {{- fail (printf "victoriametrics-cloudmetrics: vmcluster.spec.vmselect.podDisruptionBudget.minAvailable (%d) must be < %s (%d) to avoid blocking node drains (disruptionsAllowed=0)" (int $vmselectPDBMap.minAvailable) $vmselectCountLabel $vmselectMinPods) }}
+  {{- end }}
+  {{- if and (hasKey $vmselectPDBMap "maxUnavailable") (not (kindIs "invalid" $vmselectPDBMap.maxUnavailable)) -}}
+    {{- $maxU := trim (toString $vmselectPDBMap.maxUnavailable) -}}
+    {{- if or (eq (trimSuffix "%" $maxU) "0") (and (not (kindIs "string" $vmselectPDBMap.maxUnavailable)) (le (int $vmselectPDBMap.maxUnavailable) 0)) }}
+      {{- fail (printf "victoriametrics-cloudmetrics: vmcluster.spec.vmselect.podDisruptionBudget.maxUnavailable (%v) must be > 0 to avoid blocking node drains (disruptionsAllowed=0)" $vmselectPDBMap.maxUnavailable) }}
+    {{- end }}
+  {{- end }}
   {{- $formatted := toYaml $vmselectPDBMap | nindent 6 -}}
   {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_VMSELECT_PDB_OBJECT: REMOVE_ME" (trimPrefix "      " (trimPrefix "\n" $formatted)) -}}
 {{- else }}
@@ -370,8 +406,18 @@
 {{- end }}
 {{- $vmagentPDBMap := $vmagentSpec.podDisruptionBudget | default dict -}}
 {{- if $vmagentPDBMap }}
-  {{- if and (or $vmagentHPAMap (not (kindIs "invalid" $vmagentSpec.shardCount))) (lt (int ($vmagentSpec.replicaCount | default 1)) 2) }}
+  {{- $vmagentReplicas := int ($vmagentSpec.replicaCount | default 1) -}}
+  {{- if and (or $vmagentHPAMap (not (kindIs "invalid" $vmagentSpec.shardCount))) (lt $vmagentReplicas 2) }}
     {{- fail "victoriametrics-cloudmetrics: vmagent.spec.podDisruptionBudget cannot be used on sharded/HPA vmagent-vmc with replicaCount < 2 (vm-operator creates per-shard PDBs, leaving disruptionsAllowed=0 and blocking node drains)" }}
+  {{- end }}
+  {{- if and (hasKey $vmagentPDBMap "minAvailable") (not (kindIs "invalid" $vmagentPDBMap.minAvailable)) (not (kindIs "string" $vmagentPDBMap.minAvailable)) (ge (int $vmagentPDBMap.minAvailable) $vmagentReplicas) }}
+    {{- fail (printf "victoriametrics-cloudmetrics: vmagent.spec.podDisruptionBudget.minAvailable (%d) must be < replicaCount (%d) to avoid blocking node drains (disruptionsAllowed=0)" (int $vmagentPDBMap.minAvailable) $vmagentReplicas) }}
+  {{- end }}
+  {{- if and (hasKey $vmagentPDBMap "maxUnavailable") (not (kindIs "invalid" $vmagentPDBMap.maxUnavailable)) -}}
+    {{- $maxU := trim (toString $vmagentPDBMap.maxUnavailable) -}}
+    {{- if or (eq (trimSuffix "%" $maxU) "0") (and (not (kindIs "string" $vmagentPDBMap.maxUnavailable)) (le (int $vmagentPDBMap.maxUnavailable) 0)) }}
+      {{- fail (printf "victoriametrics-cloudmetrics: vmagent.spec.podDisruptionBudget.maxUnavailable (%v) must be > 0 to avoid blocking node drains (disruptionsAllowed=0)" $vmagentPDBMap.maxUnavailable) }}
+    {{- end }}
   {{- end }}
   {{- $formattedPDB := toYaml $vmagentPDBMap | nindent 4 -}}
   {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_PDB_OBJECT: REMOVE_ME" (trimPrefix "    " (trimPrefix "\n" $formattedPDB)) -}}
@@ -1100,12 +1146,23 @@
 {{- end }}
 {{- $centralPDBMap := $central.podDisruptionBudget | default dict -}}
 {{- $centralSharded := or $centralHPAEnabled (not (kindIs "invalid" $central.shardCount)) -}}
-{{- if and $centralPDBMap (not $centralSharded) }}
-  {{- $_ := set $centralSpec "podDisruptionBudget" $centralPDBMap -}}
-{{- else if and $centralPDBMap $centralSharded }}
+{{- if $centralPDBMap }}
+  {{- if and (hasKey $centralPDBMap "maxUnavailable") (not (kindIs "invalid" $centralPDBMap.maxUnavailable)) -}}
+    {{- $maxU := trim (toString $centralPDBMap.maxUnavailable) -}}
+    {{- if or (eq (trimSuffix "%" $maxU) "0") (and (not (kindIs "string" $centralPDBMap.maxUnavailable)) (le (int $centralPDBMap.maxUnavailable) 0)) }}
+      {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.podDisruptionBudget.maxUnavailable (%v) must be > 0 to avoid blocking node drains (disruptionsAllowed=0)" $centralPDBMap.maxUnavailable) }}
+    {{- end }}
+  {{- end }}
   {{- $centralMinPods := int ($centralSpec.shardCount | default 1) -}}
-  {{- if and (hasKey $centralPDBMap "minAvailable") (not (kindIs "string" $centralPDBMap.minAvailable)) (ge (int $centralPDBMap.minAvailable) $centralMinPods) }}
-    {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.podDisruptionBudget.minAvailable (%d) must be < initial shard count (%d) to avoid blocking node drains (disruptionsAllowed=0)" (int $centralPDBMap.minAvailable) $centralMinPods) }}
+  {{- if and (hasKey $centralPDBMap "minAvailable") (not (kindIs "invalid" $centralPDBMap.minAvailable)) (not (kindIs "string" $centralPDBMap.minAvailable)) (ge (int $centralPDBMap.minAvailable) $centralMinPods) }}
+    {{- $countLabel := "replicaCount" -}}
+    {{- if $centralSharded -}}
+      {{- $countLabel = "initial shard count" -}}
+    {{- end -}}
+    {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.podDisruptionBudget.minAvailable (%d) must be < %s (%d) to avoid blocking node drains (disruptionsAllowed=0)" (int $centralPDBMap.minAvailable) $countLabel $centralMinPods) }}
+  {{- end }}
+  {{- if not $centralSharded }}
+    {{- $_ := set $centralSpec "podDisruptionBudget" $centralPDBMap -}}
   {{- end }}
 {{- end }}
 
