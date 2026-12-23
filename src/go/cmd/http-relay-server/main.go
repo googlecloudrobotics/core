@@ -39,6 +39,8 @@ import (
 	"github.com/googlecloudrobotics/ilog"
 	otelprom "go.opentelemetry.io/otel/exporters/prometheus"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/resource"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/semconv/v1.43.0/httpconv"
 )
 
@@ -103,7 +105,7 @@ func main() {
 
 	// Serve OpenTelemetry metrics on /metrics alongside the broker_* metrics
 	// via the default Prometheus registry.
-	mp, err := newMeterProvider()
+	mp, err := newMeterProvider(ctx)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to set up metrics", ilog.Err(err))
 		os.Exit(1)
@@ -131,16 +133,23 @@ func main() {
 	server.Start(ctx)
 }
 
-func newMeterProvider() (*sdkmetric.MeterProvider, error) {
-	exporter, err := otelprom.New(
-		otelprom.WithoutScopeInfo(),
-		otelprom.WithoutTargetInfo(),
+func newMeterProvider(ctx context.Context) (*sdkmetric.MeterProvider, error) {
+	exporter, err := otelprom.New()
+	if err != nil {
+		return nil, err
+	}
+	res, err := resource.New(
+		ctx,
+		resource.WithAttributes(semconv.ServiceName("http-relay-server")),
+		resource.WithFromEnv(),
+		resource.WithTelemetrySDK(),
 	)
 	if err != nil {
 		return nil, err
 	}
 	return sdkmetric.NewMeterProvider(
 		sdkmetric.WithReader(exporter),
+		sdkmetric.WithResource(res),
 		sdkmetric.WithView(
 			sdkmetric.NewView(
 				sdkmetric.Instrument{Name: httpconv.ServerRequestBodySize{}.Name()},

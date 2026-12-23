@@ -24,7 +24,6 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -105,11 +104,11 @@ type tunnelServer struct {
 	// so wait can ensure they exit during shutdown.
 	dials sync.WaitGroup
 
-	// openSessions is the number of currently open WebSocket tunnel sessions,
+	// openSessions tracks currently open WebSocket tunnel sessions,
 	// including replaced sessions still draining in-flight requests.
-	openSessions atomic.Int64
-	// activeRequests is the number of requests currently open on tunnels.
-	activeRequests atomic.Int64
+	openSessions metric.Int64UpDownCounter
+	// activeRequests tracks requests currently open on tunnels.
+	activeRequests metric.Int64UpDownCounter
 	// tunnelDuration records how long each tunnel was open.
 	tunnelDuration metric.Float64Histogram
 	// abortedRequests counts user requests disrupted by tunnel close.
@@ -211,21 +210,17 @@ func (s *tunnelServer) initMetrics(mp metric.MeterProvider) {
 		slog.Error("Failed to register tunnel metric", slog.String("Metric", "relay.tunnel.aborted_requests"), ilog.Err(err))
 		s.abortedRequests = metricnoop.Int64Counter{}
 	}
-	if _, err := meter.Int64ObservableGauge("relay.tunnel.sessions",
-		metric.WithDescription("Open WebSocket tunnel sessions, including replaced sessions still draining."),
-		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
-			o.Observe(s.openSessions.Load())
-			return nil
-		})); err != nil {
+	s.openSessions, err = meter.Int64UpDownCounter("relay.tunnel.sessions",
+		metric.WithDescription("Open WebSocket tunnel sessions, including replaced sessions still draining."))
+	if err != nil {
 		slog.Error("Failed to register tunnel metric", slog.String("Metric", "relay.tunnel.sessions"), ilog.Err(err))
+		s.openSessions = metricnoop.Int64UpDownCounter{}
 	}
-	if _, err := meter.Int64ObservableGauge("relay.tunnel.active_requests",
-		metric.WithDescription("Requests that are open on WebSocket tunnels."),
-		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
-			o.Observe(s.activeRequests.Load())
-			return nil
-		})); err != nil {
+	s.activeRequests, err = meter.Int64UpDownCounter("relay.tunnel.active_requests",
+		metric.WithDescription("Requests that are open on WebSocket tunnels."))
+	if err != nil {
 		slog.Error("Failed to register tunnel metric", slog.String("Metric", "relay.tunnel.active_requests"), ilog.Err(err))
+		s.activeRequests = metricnoop.Int64UpDownCounter{}
 	}
 }
 
@@ -346,7 +341,7 @@ func (s *tunnelServer) serveTunnel(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	opened := time.Now()
-	s.openSessions.Add(1)
+	s.openSessions.Add(context.WithoutCancel(ctx), 1)
 	slog.InfoContext(ctx, "Relay client connected over WebSocket", slog.String("ServerName", server))
 
 	var maxAgeC <-chan time.Time
@@ -372,7 +367,7 @@ func (s *tunnelServer) serveTunnel(rw http.ResponseWriter, r *http.Request) {
 	if replaced := s.unregisterSession(server, sess); replaced && (closeReason == tunnelCloseReasonPeerClosed || closeReason == tunnelCloseReasonMaxAge) {
 		closeReason = tunnelCloseReasonReplaced
 	}
-	s.openSessions.Add(-1)
+	s.openSessions.Add(context.WithoutCancel(ctx), -1)
 
 	s.tunnelDuration.Record(context.WithoutCancel(ctx), time.Since(opened).Seconds(),
 		metric.WithAttributes(attribute.String("close_reason", closeReason)))
@@ -576,8 +571,8 @@ func (s *tunnelServer) proxyRequest(ctx context.Context, rw http.ResponseWriter,
 		path:    backendCtx.Path,
 		session: sess,
 	}
-	s.activeRequests.Add(1)
-	defer s.activeRequests.Add(-1)
+	s.activeRequests.Add(ctx, 1)
+	defer s.activeRequests.Add(context.WithoutCancel(ctx), -1)
 
 	// Bidirectional streaming needs the response to be written while the
 	// request body is still being read. An HTTP/1.1 server does not allow that

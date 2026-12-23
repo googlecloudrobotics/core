@@ -641,10 +641,6 @@ func collectMetrics(t *testing.T, reader *sdkmetric.ManualReader) metricSnapshot
 				for _, dp := range data.DataPoints {
 					add(m.Name, dp.Attributes, dp.Value)
 				}
-			case metricdata.Gauge[int64]:
-				for _, dp := range data.DataPoints {
-					add(m.Name, dp.Attributes, dp.Value)
-				}
 			default:
 				t.Fatalf("metric %q has unexpected data type %T", m.Name, m.Data)
 			}
@@ -1556,79 +1552,150 @@ func TestTunnelReplacedSessionMetrics(t *testing.T) {
 		closePeer bool
 	}{
 		{name: "peer_closed", closePeer: true},
-		{name: "max_age", maxAge: 400 * time.Millisecond},
+		{name: "max_age", maxAge: time.Minute},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			reader, mp := newTestMeterProvider(t)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			s, addr, _ := startTunnelServerWithConfig(ctx, t, Config{
-				EnableTunnel:  true,
-				TunnelMaxAge:  tc.maxAge,
-				MeterProvider: mp,
-			})
+			tunnelSyncTest(t, func(t *testing.T) {
+				reader, mp := newTestMeterProvider(t)
+				ln := bufconn.Listen(64 << 10)
+				srvCtx, stopServer := context.WithCancel(t.Context())
+				s := NewServer(Config{
+					EnableTunnel:  true,
+					TunnelMaxAge:  tc.maxAge,
+					MeterProvider: mp,
+				})
+				stopped := make(chan struct{})
+				go func() {
+					defer close(stopped)
+					s.StartOnListener(srvCtx, ln)
+				}()
+				defer func() {
+					stopServer()
+					<-stopped
+				}()
 
-			inFlight := make(chan struct{})
-			release := make(chan struct{})
-			oldSess := connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				close(inFlight)
+				hc := &http.Client{Transport: &http.Transport{
+					DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+						return ln.DialContext(ctx)
+					},
+					DisableKeepAlives: true,
+				}}
+				connect := func(handler http.Handler) (*yamux.Session, func()) {
+					t.Helper()
+					wsURL := "ws://relay" + httprelay.TunnelPath
+					ws, _, err := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{
+						HTTPClient: hc,
+						HTTPHeader: http.Header{serverNameHeader: {"bot"}},
+					})
+					if err != nil {
+						t.Fatalf("websocket.Dial(%q) failed: %v", wsURL, err)
+					}
+					sess, err := yamux.Server(websocket.NetConn(context.WithoutCancel(t.Context()), ws, websocket.MessageBinary), httprelay.YamuxConfig())
+					if err != nil {
+						_ = ws.CloseNow() // setup error fails test below
+						t.Fatalf("yamux.Server() failed: %v", err)
+					}
+					backendCtx, cancelBackend := context.WithCancel(t.Context())
+					protocols := new(http.Protocols)
+					protocols.SetHTTP1(true)
+					protocols.SetUnencryptedHTTP2(true)
+					backend := &http.Server{
+						Handler:     handler,
+						Protocols:   protocols,
+						BaseContext: func(net.Listener) context.Context { return backendCtx },
+					}
+					var backendWG sync.WaitGroup
+					backendWG.Go(func() {
+						_ = backend.Serve(sess) // returns close error on teardown
+					})
+					return sess, func() {
+						cancelBackend()
+						_ = backend.Close() // may already be closed
+						_ = sess.Close()    // may already be closed
+						backendWG.Wait()
+					}
+				}
+
+				inFlight := make(chan struct{})
+				release := make(chan struct{})
+				oldSess, cleanupOld := connect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					close(inFlight)
+					select {
+					case <-release:
+						_, _ = io.WriteString(w, "old-ok") // client checks response body
+					case <-r.Context().Done():
+					}
+				}))
+				defer cleanupOld()
+				synctest.Wait()
+
+				const slowURL = "http://relay/client/bot/slow"
+				reqCtx, cancelReq := context.WithCancel(t.Context())
+				oldDone := make(chan httpResult, 1)
+				var reqWG sync.WaitGroup
+				reqWG.Go(func() {
+					oldDone <- doGET(reqCtx, hc, slowURL, nil)
+				})
+				defer func() {
+					cancelReq()
+					reqWG.Wait()
+				}()
+
 				select {
-				case <-release:
-					_, _ = io.WriteString(w, "old-ok") // client checks response body
-				case <-r.Context().Done():
+				case <-inFlight:
+				case got := <-oldDone:
+					t.Fatalf("GET %q ended early with %+v before reaching backend", slowURL, got)
 				}
-			}))
+				synctest.Wait()
 
-			hc := newHTTPClient(t)
-			slowURL := fmt.Sprintf("http://%s/client/bot/slow", addr)
-			oldDone := startGET(t, hc, slowURL)
-			select {
-			case <-inFlight:
-			case got := <-oldDone:
-				t.Fatalf("GET %q ended early with %+v before reaching backend", slowURL, got)
-			case <-time.After(2 * time.Second):
-				t.Fatalf("GET %q did not reach backend within 2s", slowURL)
-			}
-
-			// Open a replacement tunnel while the slow request is still running on oldSess.
-			connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.WriteString(w, "new-ok") // client checks response body
-			}))
-
-			// Both the replacement and the draining replaced session count as open.
-			if err := wait.PollUntilContextTimeout(t.Context(), 5*time.Millisecond, 2*time.Second, true, func(context.Context) (bool, error) {
-				return collectMetrics(t, reader).values["relay.tunnel.sessions"] == 2, nil
-			}); err != nil {
-				t.Fatalf("waiting for relay.tunnel.sessions == 2 during handoff: %v", err)
-			}
-
-			fastURL := fmt.Sprintf("http://%s/client/bot/fast", addr)
-			if got := doGET(t.Context(), hc, fastURL, nil); got.err != nil || got.status != http.StatusOK || got.body != "new-ok" {
-				t.Errorf("GET %q on replacement tunnel = %+v, want status %d body %q", fastURL, got, http.StatusOK, "new-ok")
-			}
-
-			close(release)
-			if got := <-oldDone; got.err != nil || got.status != http.StatusOK || got.body != "old-ok" {
-				t.Errorf("GET %q on replaced tunnel = %+v, want status %d body %q", slowURL, got, http.StatusOK, "old-ok")
-			}
-			if tc.closePeer {
-				if err := oldSess.Close(); err != nil {
-					t.Fatalf("oldSess.Close() failed: %v", err)
+				// Advance fake time before connecting the replacement so oldSess
+				// expires well ahead of the replacement session under max_age.
+				if tc.maxAge > 0 {
+					time.Sleep(tc.maxAge / 2)
 				}
-			}
 
-			var drainedSnap metricSnapshot
-			if err := wait.PollUntilContextTimeout(t.Context(), 5*time.Millisecond, 2*time.Second, true, func(context.Context) (bool, error) {
-				drainedSnap = collectMetrics(t, reader)
-				return drainedSnap.values["relay.tunnel.sessions"] == 1 &&
-					drainedSnap.values["relay.tunnel.duration replaced"] >= 1, nil
-			}); err != nil {
-				t.Fatalf("waiting for relay.tunnel.duration (replaced) and sessions == 1 after clean drain (last=%v): %v", drainedSnap.values, err)
-			}
-			if got := drainedSnap.values["relay.tunnel.aborted_requests"]; got != 0 {
-				t.Errorf("metric %q after clean drain = %d, want 0", "relay.tunnel.aborted_requests", got)
-			}
+				// Open a replacement tunnel while the slow request is still running on oldSess.
+				_, cleanupNew := connect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.WriteString(w, "new-ok") // client checks response body
+				}))
+				defer cleanupNew()
+				synctest.Wait()
+
+				// Both the replacement and the draining replaced session count as open.
+				if got := collectMetrics(t, reader).values["relay.tunnel.sessions"]; got != 2 {
+					t.Fatalf("metric %q during handoff = %d, want 2", "relay.tunnel.sessions", got)
+				}
+
+				const fastURL = "http://relay/client/bot/fast"
+				if got := doGET(t.Context(), hc, fastURL, nil); got.err != nil || got.status != http.StatusOK || got.body != "new-ok" {
+					t.Errorf("GET %q on replacement tunnel = %+v, want status %d body %q", fastURL, got, http.StatusOK, "new-ok")
+				}
+
+				close(release)
+				if got := <-oldDone; got.err != nil || got.status != http.StatusOK || got.body != "old-ok" {
+					t.Errorf("GET %q on replaced tunnel = %+v, want status %d body %q", slowURL, got, http.StatusOK, "old-ok")
+				}
+				if tc.closePeer {
+					if err := oldSess.Close(); err != nil {
+						t.Fatalf("oldSess.Close() failed: %v", err)
+					}
+				} else {
+					time.Sleep(tc.maxAge/2 + time.Millisecond)
+				}
+				synctest.Wait()
+
+				drainedSnap := collectMetrics(t, reader)
+				if got := drainedSnap.values["relay.tunnel.sessions"]; got != 1 {
+					t.Errorf("metric %q after clean drain = %d, want 1", "relay.tunnel.sessions", got)
+				}
+				if got := drainedSnap.values["relay.tunnel.duration replaced"]; got != 1 {
+					t.Errorf("metric %q after clean drain = %d, want 1", "relay.tunnel.duration replaced", got)
+				}
+				if got := drainedSnap.values["relay.tunnel.aborted_requests"]; got != 0 {
+					t.Errorf("metric %q after clean drain = %d, want 0", "relay.tunnel.aborted_requests", got)
+				}
+			})
 		})
 	}
 }
