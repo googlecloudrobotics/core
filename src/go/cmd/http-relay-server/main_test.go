@@ -53,20 +53,17 @@ func TestNewMeterProviderPrometheusOutput(t *testing.T) {
 	hc := ts.Client()
 
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + httprelay.TunnelPath
-	ws, resp, err := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{
+	ws, _, err := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{
 		HTTPClient: hc,
 		HTTPHeader: http.Header{"X-Server-Name": {"bot"}},
 	})
 	if err != nil {
 		t.Fatalf("websocket.Dial(%q) failed: %v", wsURL, err)
 	}
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
-	}
 	conn := websocket.NetConn(context.Background(), ws, websocket.MessageBinary)
 	sess, err := yamux.Server(conn, httprelay.YamuxConfig())
 	if err != nil {
-		_ = conn.Close()
+		_ = conn.Close() // setup error fails test below
 		t.Fatalf("yamux.Server() failed: %v", err)
 	}
 
@@ -82,7 +79,7 @@ func TestNewMeterProviderPrometheusOutput(t *testing.T) {
 				<-r.Context().Done()
 				return
 			}
-			_, _ = io.WriteString(w, "hello")
+			_, _ = io.WriteString(w, "hello") // client checks response status
 		}),
 	}
 	serveDone := make(chan error, 1)
@@ -90,8 +87,8 @@ func TestNewMeterProviderPrometheusOutput(t *testing.T) {
 		serveDone <- backendSrv.Serve(sess)
 	}()
 	t.Cleanup(func() {
-		_ = backendSrv.Close()
-		_ = sess.Close()
+		_ = backendSrv.Close() // may already be closed
+		_ = sess.Close()       // may already be closed by test
 		if err := <-serveDone; err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, yamux.ErrSessionShutdown) {
 			t.Errorf("backendSrv.Serve() failed: %v", err)
 		}
@@ -106,8 +103,10 @@ func TestNewMeterProviderPrometheusOutput(t *testing.T) {
 		if err != nil {
 			return 0, err
 		}
-		_, _ = io.Copy(io.Discard, r.Body)
-		_ = r.Body.Close()
+		defer r.Body.Close()
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			return 0, err
+		}
 		return r.StatusCode, nil
 	}
 
@@ -130,21 +129,25 @@ func TestNewMeterProviderPrometheusOutput(t *testing.T) {
 	}
 
 	// Leave one request open and close the tunnel to record duration and abort metrics.
+	type getResult struct {
+		code int
+		err  error
+	}
 	openCtx, cancelOpen := context.WithCancel(t.Context())
-	openStatus := make(chan int, 1)
+	openRes := make(chan getResult, 1)
 	var openWG sync.WaitGroup
 	t.Cleanup(func() {
 		cancelOpen()
 		openWG.Wait()
 	})
 	openWG.Go(func() {
-		code, _ := doGET(openCtx, ts.URL+"/client/bot/open")
-		openStatus <- code
+		code, err := doGET(openCtx, ts.URL+"/client/bot/open")
+		openRes <- getResult{code: code, err: err}
 	})
 	select {
 	case <-openReached:
-	case code := <-openStatus:
-		t.Fatalf("GET /open finished with status %d before reaching backend", code)
+	case got := <-openRes:
+		t.Fatalf("GET /open finished with %+v before reaching backend", got)
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for /open to reach backend")
 	}
@@ -152,8 +155,8 @@ func TestNewMeterProviderPrometheusOutput(t *testing.T) {
 	if err := sess.Close(); err != nil {
 		t.Fatalf("sess.Close() failed: %v", err)
 	}
-	if code := <-openStatus; code != http.StatusBadGateway {
-		t.Errorf("GET /open after tunnel close status = %d, want %d", code, http.StatusBadGateway)
+	if got := <-openRes; got.err != nil || got.code != http.StatusBadGateway {
+		t.Errorf("GET /open after tunnel close = %+v, want status %d", got, http.StatusBadGateway)
 	}
 
 	scrape := func() string {

@@ -259,7 +259,7 @@ func (r *tunnelRecorder) cut() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, tunnel := range r.tunnels {
-		_ = tunnel.Close() // best-effort cut; may already be closed
+		_ = tunnel.Close() // cut tunnel; may already be closed
 	}
 }
 
@@ -276,7 +276,9 @@ func TestTunnelLoss(t *testing.T) {
 	rt.TunnelSyncTest(t, func(t *testing.T) {
 		const serverName = "server_name"
 		tunnels := &tunnelRecorder{}
-		env := rt.SetupInMemoryRelay(t, client.DefaultClientConfig(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cfg := client.DefaultClientConfig()
+		cfg.NumPendingRequests = 0
+		env := rt.SetupInMemoryRelay(t, cfg, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if _, err := io.WriteString(w, "response"); err != nil {
 				return
 			}
@@ -306,7 +308,7 @@ func TestTunnelLoss(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GET %q failed: %v", streamURL, err)
 		}
-		defer stream.Body.Close() // read-only response body
+		defer stream.Body.Close()
 		if stream.StatusCode != http.StatusOK {
 			t.Fatalf("GET %q status = %d, want %d", streamURL, stream.StatusCode, http.StatusOK)
 		}
@@ -343,7 +345,7 @@ func TestTunnelLoss(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GET %q after reconnect failed: %v", targetURL, err)
 		}
-		defer resp.Body.Close() // read-only response body
+		defer resp.Body.Close()
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
 			t.Fatalf("io.ReadAll(GET %q) failed: %v", targetURL, err)

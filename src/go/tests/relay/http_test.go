@@ -203,7 +203,7 @@ func TestHTTPRequestBodyOverWebSocketTunnel(t *testing.T) {
 			}
 			// The backend still works on the request after reading the body.
 			time.Sleep(time.Second)
-			_, _ = fmt.Fprintf(w, "received: %s", body)
+			_, _ = fmt.Fprintf(w, "received: %s", body) // client checks response body
 		}))
 
 		targetURL := env.RelayURL + "/client/server_name/upload"
@@ -216,7 +216,7 @@ func TestHTTPRequestBodyOverWebSocketTunnel(t *testing.T) {
 		if err != nil {
 			t.Fatalf("POST %q failed: %v", targetURL, err)
 		}
-		defer res.Body.Close() // read-only response body
+		defer res.Body.Close()
 		got, err := io.ReadAll(res.Body)
 		if err != nil {
 			t.Fatalf("io.ReadAll(POST %q) failed: %v", targetURL, err)
@@ -237,14 +237,14 @@ func TestHTTPUpgradeOverWebSocketTunnel(t *testing.T) {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			defer func() { _ = conn.Close() }() // best-effort teardown
+			defer conn.Close()
 			if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"); err != nil {
 				return
 			}
 			if err := rw.Flush(); err != nil {
 				return
 			}
-			_, _ = io.Copy(conn, rw) // echo until the client closes the upgraded stream
+			_, _ = io.Copy(conn, rw) // exits when client closes upgraded stream
 		}))
 
 		targetURL := env.RelayURL + "/client/server_name/echo"
@@ -258,7 +258,7 @@ func TestHTTPUpgradeOverWebSocketTunnel(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GET %q failed: %v", targetURL, err)
 		}
-		defer res.Body.Close() // upgraded stream closed on exit
+		defer res.Body.Close()
 		if res.StatusCode != http.StatusSwitchingProtocols {
 			t.Fatalf("GET %q status = %d, want %d", targetURL, res.StatusCode, http.StatusSwitchingProtocols)
 		}
