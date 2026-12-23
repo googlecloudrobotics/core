@@ -154,6 +154,16 @@ func AssertNoDoc(t *testing.T, docs []*unstructured.Unstructured, kind, name str
 	}
 }
 
+// AssertNoKind fails if any rendered object has the given kind.
+func AssertNoKind(t *testing.T, docs []*unstructured.Unstructured, kind string) {
+	t.Helper()
+	for _, doc := range docs {
+		if doc.GetKind() == kind {
+			t.Fatalf("unexpected %s/%s document in rendered output", kind, doc.GetName())
+		}
+	}
+}
+
 // MustString returns a required nested string field or fails the test.
 func MustString(t *testing.T, obj map[string]any, fields ...string) string {
 	t.Helper()
