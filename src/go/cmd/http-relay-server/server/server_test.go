@@ -1275,7 +1275,7 @@ func TestShutdownDelay(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GET %s failed: %v", path, err)
 			}
-			resp.Body.Close()
+			defer resp.Body.Close()
 			return resp.StatusCode
 		}
 
@@ -1295,6 +1295,7 @@ func TestShutdownDelay(t *testing.T) {
 
 		type pollResult struct {
 			status int
+			body   string
 			err    error
 		}
 		pollCh := make(chan pollResult, 1)
@@ -1304,22 +1305,27 @@ func TestShutdownDelay(t *testing.T) {
 				pollCh <- pollResult{err: err}
 				return
 			}
-			resp.Body.Close()
-			pollCh <- pollResult{status: resp.StatusCode}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				pollCh <- pollResult{err: err}
+				return
+			}
+			pollCh <- pollResult{status: resp.StatusCode, body: string(body)}
 		}()
 		synctest.Wait()
 		select {
 		case res := <-pollCh:
-			t.Errorf("GET /server/request during shutdown delay returned early: %+v", res)
+			t.Fatalf("GET /server/request during shutdown delay returned early: %+v", res)
 		default:
 		}
 
 		<-stopped
-		if got, limit := time.Since(start), delay+time.Second; got > limit {
+		if got, limit := time.Since(start), delay+50*time.Millisecond; got > limit {
 			t.Errorf("server stopped %v after shutdown, want at most %v", got, limit)
 		}
-		if res := <-pollCh; res.err != nil || res.status != http.StatusRequestTimeout {
-			t.Errorf("GET /server/request at end of shutdown delay = %+v, want status %d", res, http.StatusRequestTimeout)
+		if res := <-pollCh; res.err != nil || res.status != http.StatusRequestTimeout || !strings.Contains(res.body, ErrServerRestarting.Error()) {
+			t.Errorf("GET /server/request at end of shutdown delay = %+v, want status %d with %q", res, http.StatusRequestTimeout, ErrServerRestarting.Error())
 		}
 	})
 }
