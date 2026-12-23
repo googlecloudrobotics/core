@@ -75,8 +75,15 @@ type tunnelServer struct {
 	// proxy sends a request over the session that is in its context.
 	proxy http.Handler
 
+	// waitTimeout bounds how long a caller request waits for a relay client
+	// tunnel to appear again after a disconnect or during the startup window.
+	waitTimeout time.Duration
+	// startupUntil ends the post-start window in which requests wait even for
+	// servers that have not connected yet.
+	startupUntil time.Time
+
 	// draining is closed when the server starts to shut down. /server/ws
-	// refuses new tunnels from then on.
+	// refuses new tunnels and wait queues stop waiting from then on.
 	draining chan struct{}
 	// tunnels counts the serveTunnel calls that were let in. wait waits for
 	// them, because http.Server.Shutdown does not wait for the connections
@@ -86,8 +93,8 @@ type tunnelServer struct {
 	// so wait can ensure they exit during shutdown.
 	dials sync.WaitGroup
 
-	// mu protects sessions and stopped. It is also held to close draining and
-	// to add to tunnels/dials, so neither WaitGroup can grow once waited on.
+	// mu protects the fields below. It is also held to close draining and to
+	// add to tunnels/dials, so neither WaitGroup can grow once waited on.
 	mu sync.Mutex
 	// stopped is set in wait before awaiting dials so no new dial goroutines
 	// can start concurrently with dials.Wait.
@@ -95,13 +102,27 @@ type tunnelServer struct {
 	// sessions holds, by server name, the session that new requests use. When
 	// a server name has several sessions, it is the one that connected last.
 	sessions map[string]*yamux.Session
+	// seen tracks the most recent register or unregister time per server so
+	// requests wait briefly across reconnects but fail fast for unknown names.
+	seen map[string]time.Time
+	// sessionAdded is closed and replaced under mu whenever registerSession
+	// adds a session, waking parked waiters to re-check sessions.
+	sessionAdded chan struct{}
 }
 
-// newTunnelServer returns a tunnelServer.
-func newTunnelServer() *tunnelServer {
+// newTunnelServer returns a tunnelServer configured from conf.
+func newTunnelServer(conf Config) *tunnelServer {
+	var startupUntil time.Time
+	if conf.TunnelStartupWaitWindow > 0 {
+		startupUntil = time.Now().Add(conf.TunnelStartupWaitWindow)
+	}
 	s := &tunnelServer{
-		draining: make(chan struct{}),
-		sessions: make(map[string]*yamux.Session),
+		waitTimeout:  conf.TunnelWaitTimeout,
+		startupUntil: startupUntil,
+		draining:     make(chan struct{}),
+		sessions:     make(map[string]*yamux.Session),
+		seen:         make(map[string]time.Time),
+		sessionAdded: make(chan struct{}),
 	}
 	h2Protocols := new(http.Protocols)
 	h2Protocols.SetUnencryptedHTTP2(true)
@@ -278,17 +299,35 @@ func (s *tunnelServer) registerSession(server string, sess *yamux.Session) bool 
 		return false
 	}
 	s.sessions[server] = sess
+	s.seen[server] = time.Now()
+	close(s.sessionAdded)
+	s.sessionAdded = make(chan struct{})
 	return true
 }
 
 // unregisterSession removes sess as the session of server, unless a newer
-// session has replaced it. Requests for server then use polling until a relay
-// client opens a tunnel, even if an older session is still open.
+// session has replaced it. Requests for server then wait for a new tunnel or
+// use polling, even if an older session is still open.
 func (s *tunnelServer) unregisterSession(server string, sess *yamux.Session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sessions[server] == sess {
 		delete(s.sessions, server)
+		s.seen[server] = time.Now()
+	}
+}
+
+// reapSeen removes disconnected servers whose last activity is before cutoff.
+func (s *tunnelServer) reapSeen(cutoff time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for server, seenAt := range s.seen {
+		if _, active := s.sessions[server]; active {
+			continue
+		}
+		if seenAt.Before(cutoff) {
+			delete(s.seen, server)
+		}
 	}
 }
 
@@ -297,11 +336,75 @@ func (s *tunnelServer) unregisterSession(server string, sess *yamux.Session) {
 func (s *tunnelServer) session(server string) *yamux.Session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.sessionLocked(server)
+}
+
+func (s *tunnelServer) sessionLocked(server string) *yamux.Session {
 	sess := s.sessions[server]
 	if sess == nil || sess.IsClosed() {
 		return nil
 	}
 	return sess
+}
+
+var errTunnelDraining = errors.New("relay server is shutting down")
+
+// acquireOrWaitSession returns a live session for server. When no session is
+// open and waitTimeout > 0, it waits if server was recently seen on this
+// instance or the server is still in its startup window. It returns (nil, nil)
+// when the request should fall back to polling (not eligible to wait or wait
+// timed out), and a non-nil error if an eligible wait is aborted because ctx
+// is cancelled or the server is draining.
+func (s *tunnelServer) acquireOrWaitSession(ctx context.Context, server string) (*yamux.Session, error) {
+	sess, sessionAdded, err := s.sessionOrWait(server)
+	if sess != nil || err != nil || sessionAdded == nil {
+		return sess, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	timer := time.NewTimer(s.waitTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-sessionAdded:
+		case <-timer.C:
+			return nil, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.draining:
+			return nil, errTunnelDraining
+		}
+
+		sess, sessionAdded, err = s.sessionOrWait(server)
+		if sess != nil || err != nil || sessionAdded == nil {
+			return sess, err
+		}
+	}
+}
+
+func (s *tunnelServer) sessionOrWait(server string) (*yamux.Session, <-chan struct{}, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sess := s.sessionLocked(server); sess != nil {
+		return sess, nil, nil
+	}
+	if s.waitTimeout <= 0 || !s.shouldWaitLocked(server) {
+		return nil, nil, nil
+	}
+	if s.isDraining() {
+		return nil, nil, errTunnelDraining
+	}
+	return nil, s.sessionAdded, nil
+}
+
+func (s *tunnelServer) shouldWaitLocked(server string) bool {
+	if time.Now().Before(s.startupUntil) {
+		return true
+	}
+	_, ok := s.seen[server]
+	return ok
 }
 
 // dialStream is the [http.Transport.DialContext] of the proxy. Instead of
