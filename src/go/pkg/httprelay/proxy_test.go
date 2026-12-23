@@ -94,7 +94,7 @@ func TestPreserveRequest(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GET %s failed: %v", req.URL, err)
 			}
-			resp.Body.Close()
+			defer resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("GET %s: status = %d, want %d", req.URL, resp.StatusCode, http.StatusOK)
 			}
