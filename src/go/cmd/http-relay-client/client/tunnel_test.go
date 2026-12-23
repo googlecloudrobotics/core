@@ -102,8 +102,8 @@ func startTunnelSessionWithProtocols(t *testing.T, backendHandler http.Handler, 
 
 	serverPipe, clientPipe := net.Pipe()
 	t.Cleanup(func() {
-		_ = serverPipe.Close()
-		_ = clientPipe.Close()
+		_ = serverPipe.Close() // may already be closed by session teardown
+		_ = clientPipe.Close() // may already be closed by session teardown
 	})
 	serverSess, err := yamux.Client(serverPipe, httprelay.YamuxConfig())
 	if err != nil {
@@ -111,7 +111,7 @@ func startTunnelSessionWithProtocols(t *testing.T, backendHandler http.Handler, 
 	}
 	clientSess, err := yamux.Server(clientPipe, httprelay.YamuxConfig())
 	if err != nil {
-		_ = serverSess.Close()
+		_ = serverSess.Close() // setup error fails test below
 		t.Fatalf("yamux.Server() failed: %v", err)
 	}
 
@@ -136,7 +136,7 @@ func startTunnelSessionWithProtocols(t *testing.T, backendHandler http.Handler, 
 	}()
 	t.Cleanup(func() {
 		cancelServe()
-		_ = serverSess.Close()
+		_ = serverSess.Close() // may already be closed by test
 		<-serveErr
 	})
 	return ts
@@ -335,7 +335,11 @@ func TestTunnelClientProxyTracesRequest(t *testing.T) {
 		sdktrace.WithSyncer(exporter),
 		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.NeverSample())),
 	)
-	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	t.Cleanup(func() {
+		if err := tp.Shutdown(context.Background()); err != nil {
+			t.Errorf("tp.Shutdown() failed: %v", err)
+		}
+	})
 
 	cfg := DefaultClientConfig()
 	cfg.BackendScheme = "http"
@@ -423,7 +427,7 @@ func TestTunnelClientBacksOffWhenTunnelClosesImmediately(t *testing.T) {
 				return
 			}
 			attempts.Add(1)
-			_ = ws.Close(websocket.StatusNormalClosure, "")
+			_ = ws.Close(websocket.StatusNormalClosure, "") // peer may already have closed
 		})
 
 		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
@@ -458,13 +462,13 @@ func TestTunnelClientResetsBackoffAfterStableConnection(t *testing.T) {
 				select {
 				case <-time.After(tunnelResetBackoffAfter):
 				case <-ctx.Done():
-					_ = ws.CloseNow()
+					_ = ws.CloseNow() // peer may already have closed
 					return
 				}
 				mu.Lock()
 				closedAt = time.Now()
 				mu.Unlock()
-				_ = ws.Close(websocket.StatusNormalClosure, "")
+				_ = ws.Close(websocket.StatusNormalClosure, "") // peer may already have closed
 			case i == initialFailures+1:
 				mu.Lock()
 				reconnectAt = time.Now()
@@ -517,12 +521,12 @@ func startInFlightRequest(t *testing.T, ts *testTunnelSession, targetURL string,
 			reqCh <- requestResult{err: err}
 			return
 		}
-		_ = resp.Body.Close()
+		defer resp.Body.Close()
 		reqCh <- requestResult{status: resp.StatusCode}
 	}()
 	t.Cleanup(func() {
 		ts.cancelServe()
-		_ = ts.serverSess.Close()
+		_ = ts.serverSess.Close() // may already be closed by test
 		<-reqCh
 	})
 	select {
@@ -738,7 +742,7 @@ func TestTunnelClientProxyEarlyHTTP2Response(t *testing.T) {
 			case <-r.Context().Done():
 				return
 			}
-			_, _ = io.WriteString(w, "part2-complete")
+			_, _ = io.WriteString(w, "part2-complete") // client checks response body
 		case "/midstream200":
 			w.Header().Set("Content-Type", "application/grpc")
 			w.WriteHeader(http.StatusOK)
@@ -796,10 +800,10 @@ func TestTunnelClientProxyEarlyHTTP2Response(t *testing.T) {
 				defer close(writeDone)
 				// Send one chunk and leave the request body open so the backend
 				// responds before EOF.
-				_, _ = io.WriteString(pw, "chunk1")
+				_, _ = io.WriteString(pw, "chunk1") // pipe closes once backend responds
 			}()
 			t.Cleanup(func() {
-				_ = pw.Close()
+				_ = pw.Close() // signal EOF if still open
 				<-writeDone
 			})
 
@@ -813,8 +817,8 @@ func TestTunnelClientProxyEarlyHTTP2Response(t *testing.T) {
 			if err != nil {
 				t.Fatalf("POST %q failed: %v", tc.path, err)
 			}
+			defer resp.Body.Close()
 			body, err := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
 			if err != nil {
 				t.Fatalf("io.ReadAll(POST %q) failed (partial=%q): %v", tc.path, body, err)
 			}
@@ -879,7 +883,7 @@ func TestTunnelClientConnectParsesMaxAge(t *testing.T) {
 					return
 				}
 				<-done
-				_ = ws.CloseNow()
+				_ = ws.CloseNow() // peer may already have closed
 			})
 			defer close(done)
 
@@ -887,7 +891,9 @@ func TestTunnelClientConnectParsesMaxAge(t *testing.T) {
 			if err != nil {
 				t.Fatalf("connect() (header=%q) failed: %v", tc.headerVal, err)
 			}
-			t.Cleanup(func() { _ = sess.Close() })
+			t.Cleanup(func() {
+				_ = sess.Close() // may already be closed by peer
+			})
 			if gotMaxAge != tc.wantMaxAge {
 				t.Errorf("connect() (header=%q) maxAge = %v, want %v", tc.headerVal, gotMaxAge, tc.wantMaxAge)
 			}
@@ -932,11 +938,11 @@ func TestTunnelClientProactiveRotationDrainsInFlightRequest(t *testing.T) {
 				close(inFlight)
 				select {
 				case <-release:
-					_, _ = io.WriteString(w, "slow-ok")
+					_, _ = io.WriteString(w, "slow-ok") // client checks response body
 				case <-r.Context().Done():
 				}
 			case "/fast":
-				_, _ = io.WriteString(w, "fast-ok")
+				_, _ = io.WriteString(w, "fast-ok") // client checks response body
 			default:
 				http.NotFound(w, r)
 			}
@@ -953,19 +959,21 @@ func TestTunnelClientProactiveRotationDrainsInFlightRequest(t *testing.T) {
 			conn := websocket.NetConn(context.WithoutCancel(r.Context()), ws, websocket.MessageBinary)
 			sess, err := yamux.Client(conn, httprelay.YamuxConfig())
 			if err != nil {
-				_ = conn.Close()
+				_ = conn.Close() // handler exits on yamux error
 				return
 			}
 			select {
 			case sessionsCh <- sess:
-			case <-r.Context().Done():
-				_ = sess.Close()
+			case <-sess.CloseChan():
+				return
+			case <-t.Context().Done():
+				_ = sess.Close() // may already be closed
 				return
 			}
 			select {
 			case <-sess.CloseChan():
-			case <-r.Context().Done():
-				_ = sess.Close()
+			case <-t.Context().Done():
+				_ = sess.Close() // may already be closed
 			}
 		}))
 		relayClient := relay.Client()
@@ -1043,7 +1051,7 @@ func TestTunnelClientRotationFailureKeepsExistingTunnel(t *testing.T) {
 	tunnelSyncTest(t, func(t *testing.T) {
 		const maxAge = time.Hour
 		backend := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.WriteString(w, "ok")
+			_, _ = io.WriteString(w, "ok") // client checks response body
 		}))
 		backendClient := backend.Client()
 
@@ -1064,19 +1072,21 @@ func TestTunnelClientRotationFailureKeepsExistingTunnel(t *testing.T) {
 			conn := websocket.NetConn(context.WithoutCancel(r.Context()), ws, websocket.MessageBinary)
 			sess, err := yamux.Client(conn, httprelay.YamuxConfig())
 			if err != nil {
-				_ = conn.Close()
+				_ = conn.Close() // handler exits on yamux error
 				return
 			}
 			select {
 			case sessionsCh <- sess:
-			case <-r.Context().Done():
-				_ = sess.Close()
+			case <-sess.CloseChan():
+				return
+			case <-t.Context().Done():
+				_ = sess.Close() // may already be closed
 				return
 			}
 			select {
 			case <-sess.CloseChan():
-			case <-r.Context().Done():
-				_ = sess.Close()
+			case <-t.Context().Done():
+				_ = sess.Close() // may already be closed
 			}
 		}))
 		relayClient := relay.Client()
@@ -1109,8 +1119,15 @@ func TestTunnelClientRotationFailureKeepsExistingTunnel(t *testing.T) {
 			t.Fatalf("GET /ping on sess1 after failed rotation = (%d, %q, %v), want (200, %q, nil)", status, body, err, "ok")
 		}
 
-		// The retry succeeds and sess1 closes once its remaining maxAge elapses.
+		// The retry succeeds before maxAge elapses, and sess1 closes once its
+		// remaining maxAge elapses.
 		sess2 := <-sessionsCh
+		if elapsed := time.Since(connectedAt); elapsed >= maxAge {
+			t.Fatalf("retry rotation elapsed = %v, want < %v", elapsed, maxAge)
+		}
+		if sess1.IsClosed() {
+			t.Fatal("sess1 closed before remaining maxAge elapsed")
+		}
 		if status, body, err := getTunnelBody(ctx, sess2, "http://bot/ping"); err != nil || status != http.StatusOK || body != "ok" {
 			t.Errorf("GET /ping on replacement session = (%d, %q, %v), want (200, %q, nil)", status, body, err, "ok")
 		}

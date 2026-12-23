@@ -472,7 +472,9 @@ func (s *tunnelServer) dialStream(ctx context.Context, _, _ string) (net.Conn, e
 		select {
 		case ch <- openResult{stream: stream}:
 		case <-ctx.Done():
-			_ = stream.Close()
+			if closeErr := stream.Close(); closeErr != nil {
+				slog.WarnContext(context.WithoutCancel(ctx), "Stream close error", slog.String("ServerName", target.server), ilog.Err(closeErr))
+			}
 		}
 	})
 	if !started {
@@ -525,7 +527,9 @@ func (t *tunnelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	resp, err := cc.RoundTrip(req)
 	if err != nil {
-		_ = cc.Close()
+		if closeErr := cc.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
 		return nil, err
 	}
 	resp.Body = &closeConnBody{ReadCloser: resp.Body, cc: cc}
@@ -538,7 +542,5 @@ type closeConnBody struct {
 }
 
 func (b *closeConnBody) Close() error {
-	err := b.ReadCloser.Close()
-	_ = b.cc.Close()
-	return err
+	return errors.Join(b.ReadCloser.Close(), b.cc.Close())
 }
