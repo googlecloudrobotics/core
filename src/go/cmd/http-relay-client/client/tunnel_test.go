@@ -170,7 +170,7 @@ func TestTunnelClientConnectExplainsError(t *testing.T) {
 			c.config.ServerName = "foo"
 			c.config.RelayPrefix = "/relay"
 
-			_, err := c.connect(t.Context())
+			_, _, err := c.connect(t.Context())
 			if err == nil {
 				t.Fatalf("connect() (status=%d, body=%q) error = nil, want non-nil", tc.status, tc.body)
 			}
@@ -836,4 +836,307 @@ func TestTunnelClientProxyEarlyHTTP2Response(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRotateDelay(t *testing.T) {
+	const maxAge = time.Hour
+	minWant := 42 * time.Minute
+	maxWant := 48 * time.Minute
+	seen := make(map[time.Duration]bool)
+	for range 100 {
+		got := rotateDelay(maxAge)
+		if got < minWant || got > maxWant {
+			t.Fatalf("rotateDelay(%v) = %v, want in [%v, %v]", maxAge, got, minWant, maxWant)
+		}
+		seen[got] = true
+	}
+	if len(seen) < 2 {
+		t.Errorf("rotateDelay(%v) produced only %d distinct value across 100 samples, want jitter", maxAge, len(seen))
+	}
+
+	if got := rotateDelay(time.Nanosecond); got != time.Nanosecond {
+		t.Errorf("rotateDelay(1ns) = %v, want 1ns", got)
+	}
+}
+
+func TestTunnelClientConnectParsesMaxAge(t *testing.T) {
+	tests := []struct {
+		name       string
+		headerVal  string
+		wantMaxAge time.Duration
+	}{
+		{name: "valid", headerVal: "45m0s", wantMaxAge: 45 * time.Minute},
+		{name: "absent", headerVal: "", wantMaxAge: 0},
+		{name: "zero", headerVal: "0s", wantMaxAge: 0},
+		{name: "negative", headerVal: "-5s", wantMaxAge: 0},
+		{name: "invalid", headerVal: "not-a-duration", wantMaxAge: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan struct{})
+			c := newTestTunnelClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if tc.headerVal != "" {
+					w.Header().Set(httprelay.TunnelMaxAgeHeader, tc.headerVal)
+				}
+				ws, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				<-done
+				_ = ws.CloseNow() // peer may already have closed
+			})
+			defer close(done)
+
+			sess, gotMaxAge, err := c.connect(t.Context())
+			if err != nil {
+				t.Fatalf("connect() (header=%q) failed: %v", tc.headerVal, err)
+			}
+			t.Cleanup(func() {
+				_ = sess.Close() // may already be closed by peer
+			})
+			if gotMaxAge != tc.wantMaxAge {
+				t.Errorf("connect() (header=%q) maxAge = %v, want %v", tc.headerVal, gotMaxAge, tc.wantMaxAge)
+			}
+		})
+	}
+}
+
+// tunnelHTTPClient returns an HTTP client whose requests open yamux streams on sess.
+func tunnelHTTPClient(sess *yamux.Session) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return sess.Open()
+			},
+			DisableKeepAlives: true,
+		},
+	}
+}
+
+func getTunnelBody(ctx context.Context, sess *yamux.Session, rawURL string) (int, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, "", err
+	}
+	resp, err := tunnelHTTPClient(sess).Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body), err
+}
+
+func TestTunnelClientProactiveRotationDrainsInFlightRequest(t *testing.T) {
+	tunnelSyncTest(t, func(t *testing.T) {
+		const maxAge = time.Hour
+		inFlight := make(chan struct{})
+		release := make(chan struct{})
+		backend := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/slow":
+				close(inFlight)
+				select {
+				case <-release:
+					_, _ = io.WriteString(w, "slow-ok") // client checks response body
+				case <-r.Context().Done():
+				}
+			case "/fast":
+				_, _ = io.WriteString(w, "fast-ok") // client checks response body
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		backendClient := backend.Client()
+
+		sessionsCh := make(chan *yamux.Session)
+		relay := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(httprelay.TunnelMaxAgeHeader, maxAge.String())
+			ws, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			conn := websocket.NetConn(context.WithoutCancel(r.Context()), ws, websocket.MessageBinary)
+			sess, err := yamux.Client(conn, httprelay.YamuxConfig())
+			if err != nil {
+				_ = conn.Close() // handler exits on yamux error
+				return
+			}
+			select {
+			case sessionsCh <- sess:
+			case <-sess.CloseChan():
+				return
+			case <-t.Context().Done():
+				_ = sess.Close() // may already be closed
+				return
+			}
+			select {
+			case <-sess.CloseChan():
+			case <-t.Context().Done():
+				_ = sess.Close() // may already be closed
+			}
+		}))
+		relayClient := relay.Client()
+
+		cfg := DefaultClientConfig()
+		cfg.RelayScheme = "http"
+		cfg.RelayAddress = strings.TrimPrefix(relay.URL, "http://")
+		cfg.BackendScheme = "http"
+		cfg.BackendAddress = strings.TrimPrefix(backend.URL, "http://")
+		c := newTunnelClient(cfg, relayClient, backendClient.Transport)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		runDone := make(chan struct{})
+		go func() {
+			defer close(runDone)
+			c.run(ctx)
+		}()
+		var slowWG sync.WaitGroup
+		defer func() {
+			cancel()
+			<-runDone
+			slowWG.Wait()
+		}()
+
+		connectedAt := time.Now()
+		sess1 := <-sessionsCh
+
+		type slowResult struct {
+			status int
+			body   string
+			err    error
+		}
+		slowCh := make(chan slowResult, 1)
+		slowWG.Go(func() {
+			status, body, err := getTunnelBody(ctx, sess1, "http://bot/slow")
+			slowCh <- slowResult{status: status, body: body, err: err}
+		})
+		<-inFlight
+
+		sess2 := <-sessionsCh
+		if elapsed := time.Since(connectedAt); elapsed < 42*time.Minute || elapsed > 48*time.Minute {
+			t.Errorf("rotation elapsed = %v, want in [42m, 48m]", elapsed)
+		}
+		if sess1.IsClosed() {
+			t.Fatal("sess1 closed before in-flight request finished")
+		}
+
+		if status, body, err := getTunnelBody(ctx, sess2, "http://bot/fast"); err != nil || status != http.StatusOK || body != "fast-ok" {
+			t.Fatalf("GET /fast on replacement session = (%d, %q, %v), want (200, %q, nil)", status, body, err, "fast-ok")
+		}
+
+		close(release)
+		gotSlow := <-slowCh
+		if gotSlow.err != nil || gotSlow.status != http.StatusOK || gotSlow.body != "slow-ok" {
+			t.Errorf("in-flight GET /slow across rotation = (%d, %q, %v), want (200, %q, nil)", gotSlow.status, gotSlow.body, gotSlow.err, "slow-ok")
+		}
+
+		// Even when the fake server does not close sess1, the client closes it
+		// once its remaining maxAge elapses.
+		time.Sleep(time.Until(connectedAt.Add(maxAge)) + time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-sess1.CloseChan():
+		default:
+			t.Error("sess1 stayed open past maxAge")
+		}
+
+		if status, body, err := getTunnelBody(ctx, sess2, "http://bot/fast"); err != nil || status != http.StatusOK || body != "fast-ok" {
+			t.Errorf("GET /fast on replacement session after old session closed = (%d, %q, %v), want (200, %q, nil)", status, body, err, "fast-ok")
+		}
+	})
+}
+
+func TestTunnelClientRotationFailureKeepsExistingTunnel(t *testing.T) {
+	tunnelSyncTest(t, func(t *testing.T) {
+		const maxAge = time.Hour
+		backend := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "ok") // client checks response body
+		}))
+		backendClient := backend.Client()
+
+		var attempts atomic.Int32
+		rotationFailed := make(chan struct{})
+		sessionsCh := make(chan *yamux.Session)
+		relay := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 2 {
+				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+				close(rotationFailed)
+				return
+			}
+			w.Header().Set(httprelay.TunnelMaxAgeHeader, maxAge.String())
+			ws, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			conn := websocket.NetConn(context.WithoutCancel(r.Context()), ws, websocket.MessageBinary)
+			sess, err := yamux.Client(conn, httprelay.YamuxConfig())
+			if err != nil {
+				_ = conn.Close() // handler exits on yamux error
+				return
+			}
+			select {
+			case sessionsCh <- sess:
+			case <-sess.CloseChan():
+				return
+			case <-t.Context().Done():
+				_ = sess.Close() // may already be closed
+				return
+			}
+			select {
+			case <-sess.CloseChan():
+			case <-t.Context().Done():
+				_ = sess.Close() // may already be closed
+			}
+		}))
+		relayClient := relay.Client()
+
+		cfg := DefaultClientConfig()
+		cfg.RelayScheme = "http"
+		cfg.RelayAddress = strings.TrimPrefix(relay.URL, "http://")
+		cfg.BackendScheme = "http"
+		cfg.BackendAddress = strings.TrimPrefix(backend.URL, "http://")
+		c := newTunnelClient(cfg, relayClient, backendClient.Transport)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		runDone := make(chan struct{})
+		go func() {
+			defer close(runDone)
+			c.run(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-runDone
+		}()
+
+		connectedAt := time.Now()
+		sess1 := <-sessionsCh
+		<-rotationFailed
+		synctest.Wait()
+
+		// A failed rotation attempt must leave the existing tunnel serving.
+		if status, body, err := getTunnelBody(ctx, sess1, "http://bot/ping"); err != nil || status != http.StatusOK || body != "ok" {
+			t.Fatalf("GET /ping on sess1 after failed rotation = (%d, %q, %v), want (200, %q, nil)", status, body, err, "ok")
+		}
+
+		// The retry succeeds before maxAge elapses, and sess1 closes once its
+		// remaining maxAge elapses.
+		sess2 := <-sessionsCh
+		if elapsed := time.Since(connectedAt); elapsed >= maxAge {
+			t.Fatalf("retry rotation elapsed = %v, want < %v", elapsed, maxAge)
+		}
+		if sess1.IsClosed() {
+			t.Fatal("sess1 closed before remaining maxAge elapsed")
+		}
+		if status, body, err := getTunnelBody(ctx, sess2, "http://bot/ping"); err != nil || status != http.StatusOK || body != "ok" {
+			t.Errorf("GET /ping on replacement session = (%d, %q, %v), want (200, %q, nil)", status, body, err, "ok")
+		}
+		time.Sleep(time.Until(connectedAt.Add(maxAge)) + time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-sess1.CloseChan():
+		default:
+			t.Error("sess1 stayed open past maxAge after replacement connected")
+		}
+	})
 }

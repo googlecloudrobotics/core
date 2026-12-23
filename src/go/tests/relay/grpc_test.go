@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1236,5 +1237,162 @@ func TestFallbackToPollingWhenTunnelBlocked(t *testing.T) {
 	}
 	if relayServer.HasTunnel(tunnelTestServerName) {
 		t.Errorf("HasTunnel(%q) = true, want false when gateway rejects tunnel", tunnelTestServerName)
+	}
+}
+
+func TestPeriodicRotationOverWebSocketTunnel(t *testing.T) {
+	const tunnelMaxAge = 4 * time.Second
+	relayServer, relayAddr, _ := startRelayServer(t.Context(), t, server.Config{
+		EnableTunnel: true,
+		TunnelMaxAge: tunnelMaxAge,
+	})
+
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() for backend failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = backendLn.Close() // may already be closed by server
+	})
+	startGRPCBackend(t, backendLn, &testServer{})
+
+	// Proxy /server/ws through a local gateway to observe each tunnel's
+	// 101 upgrade and close without polling internal server state.
+	type tunnelIDKey struct{}
+	var nextTunnelID atomic.Int32
+	var eventsMu sync.Mutex
+	var openedIDs, closedIDs []int32
+	eventNotify := make(chan struct{}, 1)
+	recordEvent := func(dst *[]int32, id int32) {
+		eventsMu.Lock()
+		*dst = append(*dst, id)
+		eventsMu.Unlock()
+		select {
+		case eventNotify <- struct{}{}:
+		default:
+		}
+	}
+	waitEvent := func(src *[]int32, want int32, timeout time.Duration, desc string) {
+		t.Helper()
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		for {
+			eventsMu.Lock()
+			if len(*src) > 0 {
+				got := (*src)[0]
+				*src = (*src)[1:]
+				eventsMu.Unlock()
+				if got != want {
+					t.Fatalf("%s id = %d, want %d", desc, got, want)
+				}
+				return
+			}
+			eventsMu.Unlock()
+			select {
+			case <-eventNotify:
+			case <-deadline.C:
+				t.Fatalf("timed out waiting for %s %d after %v", desc, want, timeout)
+			}
+		}
+	}
+
+	gwTransport := &http.Transport{}
+	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: relayAddr})
+	proxy.Transport = gwTransport
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		if id, ok := resp.Request.Context().Value(tunnelIDKey{}).(int32); ok && resp.StatusCode == http.StatusSwitchingProtocols {
+			recordEvent(&openedIDs, id)
+		}
+		return nil
+	}
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == httprelay.TunnelPath {
+			id := nextTunnelID.Add(1)
+			r = r.WithContext(context.WithValue(r.Context(), tunnelIDKey{}, id))
+			defer func() { recordEvent(&closedIDs, id) }()
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		gateway.CloseClientConnections()
+		gateway.Close()
+		gwTransport.CloseIdleConnections()
+	})
+
+	cfg := client.DefaultClientConfig()
+	cfg.RelayScheme = "http"
+	cfg.RelayAddress = strings.TrimPrefix(gateway.URL, "http://")
+	cfg.BackendScheme = "http"
+	cfg.BackendAddress = backendLn.Addr().String()
+	cfg.DisableAuthForRemote = true
+	cfg.ForceHttp2 = true
+	cfg.EnableTunnel = true
+	cfg.NumPendingRequests = 0
+	startRelayClient(t, cfg)
+
+	waitEvent(&openedIDs, 1, 5*time.Second, "initial tunnel open")
+	waitForTunnel(t, relayServer, tunnelTestServerName)
+
+	grpcClient := dialRelayGRPC(t, relayAddr)
+	stream, err := grpcClient.BiDiStream(relayCallContext(t))
+	if err != nil {
+		t.Fatalf("BiDiStream() failed: %v", err)
+	}
+	if err := stream.Send(&rt.StringMessage{Value: "before"}); err != nil {
+		t.Fatalf("BiDiStream.Send(%q) failed: %v", "before", err)
+	}
+	gotBefore, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("BiDiStream.Recv() before rotation failed: %v", err)
+	}
+	if want := "Echo: before"; gotBefore.GetValue() != want {
+		t.Errorf("BiDiStream.Recv() before rotation = %q, want %q", gotBefore.GetValue(), want)
+	}
+
+	// Wait for the client to proactively open a replacement tunnel before TunnelMaxAge.
+	waitEvent(&openedIDs, 2, 5*time.Second, "replacement tunnel open")
+
+	eventsMu.Lock()
+	earlyClosed := append([]int32(nil), closedIDs...)
+	eventsMu.Unlock()
+	if len(earlyClosed) > 0 {
+		t.Fatalf("tunnel %v closed while BiDiStream was still active before max age", earlyClosed)
+	}
+
+	duringResp, err := grpcClient.Unary(relayCallContext(t), &rt.StringMessage{Value: "during"})
+	if err != nil {
+		t.Fatalf("Unary(%q) during rotation failed: %v", "during", err)
+	}
+	if want := "Echo: during"; duringResp.GetValue() != want {
+		t.Errorf("Unary(%q) during rotation = %q, want %q", "during", duringResp.GetValue(), want)
+	}
+
+	// Finish the in-flight stream on tunnel 1 and confirm tunnel 1 closes at max age.
+	if err := stream.Send(&rt.StringMessage{Value: "after"}); err != nil {
+		t.Fatalf("BiDiStream.Send(%q) across rotation failed: %v", "after", err)
+	}
+	gotAfter, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("BiDiStream.Recv() across rotation failed: %v", err)
+	}
+	if want := "Echo: after"; gotAfter.GetValue() != want {
+		t.Errorf("BiDiStream.Recv() across rotation = %q, want %q", gotAfter.GetValue(), want)
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("BiDiStream.CloseSend() failed: %v", err)
+	}
+	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+		t.Errorf("BiDiStream.Recv() after CloseSend = %v, want io.EOF", err)
+	}
+
+	waitEvent(&closedIDs, 1, 5*time.Second, "replaced tunnel close")
+
+	// Verify the replacement tunnel continues serving after tunnel 1 is gone.
+	afterResp, err := grpcClient.Unary(relayCallContext(t), &rt.StringMessage{Value: "after-drain"})
+	if err != nil {
+		t.Fatalf("Unary(%q) after tunnel 1 closed failed: %v", "after-drain", err)
+	}
+	if want := "Echo: after-drain"; afterResp.GetValue() != want {
+		t.Errorf("Unary(%q) after tunnel 1 closed = %q, want %q", "after-drain", afterResp.GetValue(), want)
 	}
 }

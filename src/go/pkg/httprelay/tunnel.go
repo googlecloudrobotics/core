@@ -21,9 +21,17 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
-// TunnelPath is the path on the relay server where the relay client opens the
-// tunnel.
-const TunnelPath = "/server/ws"
+const (
+	// TunnelPath is the path on the relay server where the relay client opens the
+	// tunnel.
+	TunnelPath = "/server/ws"
+
+	// TunnelMaxAgeHeader is the response header on the /server/ws handshake in
+	// which the relay server advertises its maximum tunnel age as a Go duration
+	// string (for example "1h0m0s"). When absent, invalid, or non-positive, the
+	// relay client does not rotate tunnels proactively.
+	TunnelMaxAgeHeader = "X-Relay-Tunnel-Max-Age"
+)
 
 // yamuxMaxStreamWindowSize raises the max per-stream flow control window from
 // yamux's 256 KiB default to sustain high throughput over WAN RTTs.

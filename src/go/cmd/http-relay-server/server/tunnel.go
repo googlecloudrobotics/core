@@ -81,6 +81,9 @@ type tunnelServer struct {
 	// startupUntil ends the post-start window in which requests wait even for
 	// servers that have not connected yet.
 	startupUntil time.Time
+	// maxAge bounds how long a single tunnel session stays open before the
+	// server closes it (<= 0 disables the limit).
+	maxAge time.Duration
 
 	// draining is closed when the server starts to shut down. /server/ws
 	// refuses new tunnels and wait queues stop waiting from then on.
@@ -119,6 +122,7 @@ func newTunnelServer(conf Config) *tunnelServer {
 	s := &tunnelServer{
 		waitTimeout:  conf.TunnelWaitTimeout,
 		startupUntil: startupUntil,
+		maxAge:       conf.TunnelMaxAge,
 		draining:     make(chan struct{}),
 		sessions:     make(map[string]*yamux.Session),
 		seen:         make(map[string]time.Time),
@@ -244,6 +248,9 @@ func (s *tunnelServer) serveTunnel(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.maxAge > 0 {
+		rw.Header().Set(httprelay.TunnelMaxAgeHeader, s.maxAge.String())
+	}
 	ws, err := websocket.Accept(rw, r, nil)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to accept relay WebSocket", slog.String("ServerName", server), ilog.Err(err))
@@ -278,9 +285,18 @@ func (s *tunnelServer) serveTunnel(rw http.ResponseWriter, r *http.Request) {
 	}
 	slog.InfoContext(ctx, "Relay client connected over WebSocket", slog.String("ServerName", server))
 
+	var maxAgeC <-chan time.Time
+	if s.maxAge > 0 {
+		timer := time.NewTimer(s.maxAge)
+		defer timer.Stop()
+		maxAgeC = timer.C
+	}
+
 	select {
 	case <-sess.CloseChan():
 	case <-ctx.Done():
+	case <-maxAgeC:
+		slog.InfoContext(ctx, "Closing relay client WebSocket tunnel at max age", slog.String("ServerName", server))
 	}
 	if err := sess.Close(); err != nil {
 		slog.WarnContext(ctx, "Session close error", slog.String("ServerName", server), ilog.Err(err))

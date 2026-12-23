@@ -23,9 +23,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -41,6 +43,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/util/wait"
 )
@@ -1023,4 +1026,190 @@ func TestTunnelPollingClientStillWorksDuringDrain(t *testing.T) {
 	if rw.Code != http.StatusOK || rw.Body.String() != "polled" {
 		t.Errorf("userClientRequest() for polling-only client during drain = (%d, %q), want (%d, %q)", rw.Code, rw.Body.String(), http.StatusOK, "polled")
 	}
+}
+
+func TestTunnelHandshakeMaxAgeHeader(t *testing.T) {
+	tests := []struct {
+		name       string
+		maxAge     time.Duration
+		wantHeader string
+		wantSet    bool
+	}{
+		{
+			name:       "enabled",
+			maxAge:     45 * time.Minute,
+			wantHeader: "45m0s",
+			wantSet:    true,
+		},
+		{
+			name:    "disabled",
+			maxAge:  0,
+			wantSet: false,
+		},
+		{
+			name:    "negative",
+			maxAge:  -time.Second,
+			wantSet: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			_, addr, _ := startTunnelServerWithConfig(ctx, t, Config{
+				EnableTunnel: true,
+				TunnelMaxAge: tc.maxAge,
+			})
+
+			wsURL := fmt.Sprintf("ws://%s%s", addr, httprelay.TunnelPath)
+			ws, resp, err := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{
+				HTTPClient: newHTTPClient(t),
+				HTTPHeader: http.Header{serverNameHeader: {"bot"}},
+			})
+			if err != nil {
+				t.Fatalf("websocket.Dial(%q) failed: %v", wsURL, err)
+			}
+			defer ws.CloseNow()
+
+			vals := resp.Header.Values(httprelay.TunnelMaxAgeHeader)
+			if !tc.wantSet {
+				if len(vals) != 0 {
+					t.Errorf("handshake header %s = %v, want absent", httprelay.TunnelMaxAgeHeader, vals)
+				}
+				return
+			}
+			if got := resp.Header.Get(httprelay.TunnelMaxAgeHeader); got != tc.wantHeader {
+				t.Errorf("handshake header %s = %q, want %q", httprelay.TunnelMaxAgeHeader, got, tc.wantHeader)
+			}
+		})
+	}
+}
+
+// tunnelSyncTest runs f inside a synctest bubble and clears yamux's global
+// timerPool before and after so bubble-scoped timers do not leak across tests.
+// Two runtime.GC calls are needed because the first moves sync.Pool entries to
+// the victim cache and the second drops them. Callers must not use t.Parallel().
+func tunnelSyncTest(t *testing.T, f func(t *testing.T)) {
+	t.Helper()
+	clearPool := func() {
+		runtime.GC()
+		runtime.GC()
+	}
+	clearPool()
+	defer clearPool()
+	synctest.Test(t, f)
+}
+
+func TestTunnelMaxAgeHardClosesSession(t *testing.T) {
+	tunnelSyncTest(t, func(t *testing.T) {
+		const maxAge = time.Minute
+		ln := bufconn.Listen(64 << 10)
+		srvCtx, stopServer := context.WithCancel(t.Context())
+		s := NewServer(Config{
+			EnableTunnel: true,
+			TunnelMaxAge: maxAge,
+		})
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			s.StartOnListener(srvCtx, ln)
+		}()
+		defer func() {
+			stopServer()
+			<-stopped
+		}()
+
+		hc := &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return ln.DialContext(ctx)
+			},
+			DisableKeepAlives: true,
+		}}
+		wsURL := "ws://relay" + httprelay.TunnelPath
+		ws, _, err := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{
+			HTTPClient: hc,
+			HTTPHeader: http.Header{serverNameHeader: {"bot"}},
+		})
+		if err != nil {
+			t.Fatalf("websocket.Dial(%q) failed: %v", wsURL, err)
+		}
+		sess, err := yamux.Server(websocket.NetConn(context.WithoutCancel(t.Context()), ws, websocket.MessageBinary), httprelay.YamuxConfig())
+		if err != nil {
+			_ = ws.CloseNow() // setup error fails test below
+			t.Fatalf("yamux.Server() failed: %v", err)
+		}
+
+		inFlight := make(chan struct{})
+		backendCtx, cancelBackend := context.WithCancel(t.Context())
+		protocols := new(http.Protocols)
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		backend := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(inFlight)
+				<-r.Context().Done()
+			}),
+			Protocols:   protocols,
+			BaseContext: func(net.Listener) context.Context { return backendCtx },
+		}
+		var backendWG sync.WaitGroup
+		backendWG.Go(func() {
+			_ = backend.Serve(sess) // returns close error on teardown
+		})
+		defer func() {
+			cancelBackend()
+			_ = backend.Close() // may already be closed
+			_ = sess.Close()    // may already be closed
+			backendWG.Wait()
+		}()
+
+		synctest.Wait()
+		if !s.HasTunnel("bot") {
+			t.Fatalf("HasTunnel(%q) = false after websocket.Dial, want true", "bot")
+		}
+
+		reqCtx, cancelReq := context.WithCancel(t.Context())
+		reqCh := make(chan httpResult, 1)
+		var reqWG sync.WaitGroup
+		const targetURL = "http://relay/client/bot/slow"
+		reqWG.Go(func() {
+			reqCh <- doGET(reqCtx, hc, targetURL, nil)
+		})
+		defer func() {
+			cancelReq()
+			reqWG.Wait()
+		}()
+
+		<-inFlight
+		synctest.Wait()
+
+		// Tunnel stays open with the request in flight right up to TunnelMaxAge.
+		time.Sleep(maxAge - time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-sess.CloseChan():
+			t.Fatal("tunnel closed before TunnelMaxAge elapsed")
+		default:
+		}
+
+		// Crossing TunnelMaxAge hard-closes the session, unregisters it, and aborts the request.
+		time.Sleep(2 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-sess.CloseChan():
+		default:
+			t.Fatal("tunnel stayed open past TunnelMaxAge")
+		}
+		select {
+		case got := <-reqCh:
+			if got.err == nil && got.status != http.StatusBadGateway {
+				t.Errorf("GET %q after TunnelMaxAge close = %+v, want error or status %d", targetURL, got, http.StatusBadGateway)
+			}
+		default:
+			t.Fatalf("GET %q stayed open after TunnelMaxAge close", targetURL)
+		}
+		if s.HasTunnel("bot") {
+			t.Errorf("HasTunnel(%q) = true after TunnelMaxAge close, want false", "bot")
+		}
+	})
 }
