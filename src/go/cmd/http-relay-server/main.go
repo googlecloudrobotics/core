@@ -37,7 +37,7 @@ import (
 	"github.com/googlecloudrobotics/core/src/go/cmd/http-relay-server/server"
 	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
 	"github.com/googlecloudrobotics/ilog"
-	otelprom "go.opentelemetry.io/otel/exporters/prometheus"
+	"go.opentelemetry.io/otel/exporters/prometheus"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
@@ -134,7 +134,7 @@ func main() {
 }
 
 func newMeterProvider(ctx context.Context) (*sdkmetric.MeterProvider, error) {
-	exporter, err := otelprom.New()
+	exporter, err := prometheus.New()
 	if err != nil {
 		return nil, err
 	}

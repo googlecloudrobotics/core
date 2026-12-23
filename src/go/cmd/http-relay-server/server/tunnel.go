@@ -361,11 +361,11 @@ func (s *tunnelServer) serveTunnel(rw http.ResponseWriter, r *http.Request) {
 		closeReason = tunnelCloseReasonMaxAge
 		slog.InfoContext(ctx, "Closing relay client WebSocket tunnel at max age", slog.String("ServerName", server))
 	}
-	if err := sess.Close(); err != nil {
-		slog.WarnContext(ctx, "Session close error", slog.String("ServerName", server), ilog.Err(err))
-	}
 	if replaced := s.unregisterSession(server, sess); replaced && (closeReason == tunnelCloseReasonPeerClosed || closeReason == tunnelCloseReasonMaxAge) {
 		closeReason = tunnelCloseReasonReplaced
+	}
+	if err := sess.Close(); err != nil {
+		slog.WarnContext(ctx, "Session close error", slog.String("ServerName", server), ilog.Err(err))
 	}
 	s.openSessions.Add(context.WithoutCancel(ctx), -1)
 
