@@ -897,7 +897,7 @@ func startTunnelRelay(t *testing.T) (string, net.Listener) {
 		t.Fatalf("net.Listen() for backend failed: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = backendLn.Close() // best-effort teardown; backend server may already close it
+		_ = backendLn.Close() // may already be closed by server
 	})
 
 	cfg := client.DefaultClientConfig()
@@ -922,7 +922,7 @@ func startGRPCBackend(t *testing.T, lis net.Listener, impl rt.TestServiceServer)
 	rt.RegisterTestServiceServer(grpcServer, impl)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		_ = grpcServer.Serve(lis) // exits when grpcServer.Stop runs
+		_ = grpcServer.Serve(lis) // returns error on Stop
 	})
 	t.Cleanup(func() {
 		grpcServer.Stop()
@@ -937,7 +937,9 @@ func dialRelayGRPC(t *testing.T, relayAddr string) rt.TestServiceClient {
 		t.Fatalf("grpc.NewClient(%q) failed: %v", relayAddr, err)
 	}
 	t.Cleanup(func() {
-		_ = conn.Close() // best-effort teardown
+		if err := conn.Close(); err != nil {
+			t.Errorf("conn.Close() failed: %v", err)
+		}
 	})
 	return rt.NewTestServiceClient(conn)
 }
@@ -1132,10 +1134,12 @@ func TestUserClientCancelOverWebSocketTunnel(t *testing.T) {
 	}
 	var backendWG sync.WaitGroup
 	backendWG.Go(func() {
-		_ = backend.Serve(lis) // exits when backend.Close runs
+		_ = backend.Serve(lis) // returns close error on teardown
 	})
 	t.Cleanup(func() {
-		_ = backend.Close() // best-effort teardown
+		if err := backend.Close(); err != nil {
+			t.Errorf("backend.Close() failed: %v", err)
+		}
 		backendWG.Wait()
 	})
 
@@ -1150,7 +1154,7 @@ func TestUserClientCancelOverWebSocketTunnel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET %q failed: %v", targetURL, err)
 	}
-	defer resp.Body.Close() // read-only response body
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET %q status = %d, want %d", targetURL, resp.StatusCode, http.StatusOK)
 	}
@@ -1179,7 +1183,7 @@ func TestFallbackToPollingWhenTunnelBlocked(t *testing.T) {
 		t.Fatalf("net.Listen() for backend failed: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = backendLn.Close() // best-effort teardown; grpcServer.Stop may already close it
+		_ = backendLn.Close() // may already be closed by server
 	})
 	startGRPCBackend(t, backendLn, &testServer{})
 
