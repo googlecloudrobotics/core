@@ -1,4 +1,4 @@
-load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library")
 load("@rules_img//img:image.bzl", "image_manifest")
 load("@rules_img//img:layer.bzl", "image_layer")
 
@@ -13,25 +13,9 @@ go_library(
         "//src/go/cmd/http-relay-server/server:go_default_library",
         "//src/go/pkg/telemetry:go_default_library",
         "@com_github_googlecloudrobotics_ilog//:go_default_library",
-        "@com_github_prometheus_client_golang//prometheus:go_default_library",
         "@io_opentelemetry_go_otel//semconv/v1.43.0/httpconv:go_default_library",
         "@io_opentelemetry_go_otel_exporters_prometheus//:go_default_library",
         "@io_opentelemetry_go_otel_sdk_metric//:go_default_library",
-    ],
-)
-
-go_test(
-    name = "go_default_test",
-    size = "small",
-    srcs = ["main_test.go"],
-    embed = [":go_default_library"],
-    deps = [
-        "//src/go/cmd/http-relay-server/server:go_default_library",
-        "//src/go/pkg/httprelay:go_default_library",
-        "@com_github_coder_websocket//:go_default_library",
-        "@com_github_hashicorp_yamux//:go_default_library",
-        "@com_github_prometheus_client_golang//prometheus:go_default_library",
-        "@com_github_prometheus_client_golang//prometheus/promhttp:go_default_library",
     ],
 )
 

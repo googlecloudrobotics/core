@@ -718,8 +718,9 @@ func (s *Server) Handler() http.Handler {
 			return r.URL.Path
 		}),
 		otelhttp.WithMeterProvider(s.conf.MeterProvider),
-		// Replace the untrusted Host header in server.address/server.port
-		// metric attributes. Port 80 is omitted for HTTP.
+		// Pin server.address to avoid unbounded metric cardinality from
+		// untrusted or varied Host headers; include :80 so otelhttp does not
+		// fall back to req.Host for server.port (port 80 is omitted for HTTP).
 		otelhttp.WithServerName("http-relay-server:80"),
 	}
 	if s.conf.TracerProvider != nil {
