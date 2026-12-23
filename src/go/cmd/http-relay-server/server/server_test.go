@@ -1003,6 +1003,30 @@ func TestH2CPerStreamTracing(t *testing.T) {
 	}
 }
 
+func TestUnknownServerPathReturnsNotFound(t *testing.T) {
+	tests := []struct {
+		name         string
+		enableTunnel bool
+		path         string
+	}{
+		{name: "unknown_with_tunnel_disabled", enableTunnel: false, path: "/server/unknown"},
+		{name: "unknown_with_tunnel_enabled", enableTunnel: true, path: "/server/unknown"},
+		{name: "server_root", enableTunnel: true, path: "/server/"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewServer(Config{EnableTunnel: tc.enableTunnel})
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
+			req.Header.Set(serverNameHeader, "bot")
+			rw := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rw, req)
+			if rw.Code != http.StatusNotFound {
+				t.Errorf("GET %s (enableTunnel=%v) with %s = %d, want %d", tc.path, tc.enableTunnel, serverNameHeader, rw.Code, http.StatusNotFound)
+			}
+		})
+	}
+}
+
 func TestShouldTraceRequest(t *testing.T) {
 	tests := []struct {
 		path string
@@ -1014,6 +1038,8 @@ func TestShouldTraceRequest(t *testing.T) {
 		{"/server/request", false},
 		{"/server/requeststream", false},
 		{"/server/response", false},
+		{"/server/ws", false},
+		{"/server/unknown", false},
 		{"/client/robot/api/v1/pods", true},
 		{"/pkg.Service/Method", true},
 	}
