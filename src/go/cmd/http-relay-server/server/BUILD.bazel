@@ -53,8 +53,6 @@ go_test(
         "@io_opentelemetry_go_otel//codes:go_default_library",
         "@io_opentelemetry_go_otel_sdk//trace:go_default_library",
         "@io_opentelemetry_go_otel_sdk//trace/tracetest:go_default_library",
-        "@io_opentelemetry_go_otel_sdk_metric//:go_default_library",
-        "@io_opentelemetry_go_otel_sdk_metric//metricdata:go_default_library",
         "@io_opentelemetry_go_otel_trace//:go_default_library",
         "@org_golang_google_grpc//:go_default_library",
         "@org_golang_google_grpc//codes:go_default_library",
