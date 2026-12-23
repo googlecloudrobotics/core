@@ -125,6 +125,20 @@ Proxies between relay-client and relay-server must allow WebSocket upgrades on
 of a connection cuts the tunnel, with the effect described above, each time the
 limit is reached.
 
+#### Metrics
+
+The relay-server serves these OpenTelemetry metrics on `/metrics` next to the
+`broker_*` polling metrics. None of them carry the relay-client name as a label.
+
+| Metric | Meaning |
+| --- | --- |
+| `http_server_request_duration_seconds` | Histogram of user-client request duration by `relay_wire` (`"tunnel"` or `"polling"`), method, response status, and HTTP version. A tunnel failure before headers is a `502`; a request whose response is cut off mid-stream is not recorded here. |
+| `http_server_request_body_size_bytes`, `http_server_response_body_size_bytes` | Histograms of request and response body sizes (buckets up to 32 MiB) for the same requests. |
+| `relay_tunnel_sessions` | Open WebSocket tunnel sessions, including replaced sessions still draining in-flight requests. |
+| `relay_tunnel_active_requests` | Requests currently open on WebSocket tunnels. |
+| `relay_tunnel_duration_seconds` | Histogram of how long tunnels stayed open, recorded on close with `close_reason` (`peer_closed`, `replaced`, `max_age`, or `shutdown`). |
+| `relay_tunnel_aborted_requests_total` | User requests disrupted by tunnel close, both pre-header (`502`) and mid-response cut-offs. |
+
 ## Tested capabilities
 
 The http-relay-server was originally designed as a way to use kubectl against remote clusters.

@@ -30,6 +30,9 @@ import (
 	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
 	"github.com/googlecloudrobotics/ilog"
 	"github.com/hashicorp/yamux"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 )
 
 const (
@@ -45,6 +48,11 @@ const (
 	// response, and what it already sent stays buffered here. yamux's default
 	// of 5 minutes is far too long for that.
 	streamCloseTimeout = 10 * time.Second
+
+	tunnelCloseReasonPeerClosed = "peer_closed"
+	tunnelCloseReasonReplaced   = "replaced"
+	tunnelCloseReasonMaxAge     = "max_age"
+	tunnelCloseReasonShutdown   = "shutdown"
 )
 
 type proxyTargetContextKey struct{}
@@ -96,6 +104,15 @@ type tunnelServer struct {
 	// so wait can ensure they exit during shutdown.
 	dials sync.WaitGroup
 
+	// openSessions tracks currently open WebSocket tunnel sessions,
+	// including replaced sessions still draining in-flight requests.
+	openSessions metric.Int64UpDownCounter
+	// activeRequests tracks requests currently open on tunnels.
+	activeRequests metric.Int64UpDownCounter
+	// tunnelDuration records how long each tunnel was open.
+	tunnelDuration metric.Float64Histogram
+	// abortedRequests counts user requests disrupted by tunnel close.
+	abortedRequests metric.Int64Counter
 	// mu protects the fields below. It is also held to close draining and to
 	// add to tunnels/dials, so neither WaitGroup can grow once waited on.
 	mu sync.Mutex
@@ -156,6 +173,9 @@ func newTunnelServer(conf Config) *tunnelServer {
 		},
 		ErrorHandler: func(rw http.ResponseWriter, r *http.Request, err error) {
 			target := r.Context().Value(proxyTargetContextKey{}).(proxyTarget)
+			if target.session.IsClosed() {
+				s.abortedRequests.Add(context.WithoutCancel(r.Context()), 1)
+			}
 			if !errors.Is(err, context.Canceled) {
 				slog.WarnContext(r.Context(), "Request failed on WebSocket tunnel", slog.String("ServerName", target.server), slog.String("Path", target.path), ilog.Err(err))
 			}
@@ -164,7 +184,44 @@ func newTunnelServer(conf Config) *tunnelServer {
 	}
 
 	s.proxy = proxy
+	s.initMetrics(conf.MeterProvider)
 	return s
+}
+
+func (s *tunnelServer) initMetrics(mp metric.MeterProvider) {
+	if mp == nil {
+		mp = metricnoop.NewMeterProvider()
+	}
+	// No metric has the name of the relay client as an attribute: relay clients
+	// come and go, and OpenTelemetry retains every attribute value it sees.
+	meter := mp.Meter(otelScopeName)
+	var err error
+	s.tunnelDuration, err = meter.Float64Histogram("relay.tunnel.duration",
+		metric.WithDescription("How long a WebSocket tunnel was open, recorded when it closes."),
+		metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(1, 10, 60, 300, 900, 1800, 3000, 3600, 7200, 21600, 86400))
+	if err != nil {
+		slog.Error("Failed to register tunnel metric", slog.String("Metric", "relay.tunnel.duration"), ilog.Err(err))
+		s.tunnelDuration = metricnoop.Float64Histogram{}
+	}
+	s.abortedRequests, err = meter.Int64Counter("relay.tunnel.aborted_requests",
+		metric.WithDescription("User requests disrupted by WebSocket tunnel close."))
+	if err != nil {
+		slog.Error("Failed to register tunnel metric", slog.String("Metric", "relay.tunnel.aborted_requests"), ilog.Err(err))
+		s.abortedRequests = metricnoop.Int64Counter{}
+	}
+	s.openSessions, err = meter.Int64UpDownCounter("relay.tunnel.sessions",
+		metric.WithDescription("Open WebSocket tunnel sessions, including replaced sessions still draining."))
+	if err != nil {
+		slog.Error("Failed to register tunnel metric", slog.String("Metric", "relay.tunnel.sessions"), ilog.Err(err))
+		s.openSessions = metricnoop.Int64UpDownCounter{}
+	}
+	s.activeRequests, err = meter.Int64UpDownCounter("relay.tunnel.active_requests",
+		metric.WithDescription("Requests that are open on WebSocket tunnels."))
+	if err != nil {
+		slog.Error("Failed to register tunnel metric", slog.String("Metric", "relay.tunnel.active_requests"), ilog.Err(err))
+		s.activeRequests = metricnoop.Int64UpDownCounter{}
+	}
 }
 
 // startDrain makes /server/ws refuse new tunnels with 503, so that relay
@@ -283,6 +340,8 @@ func (s *tunnelServer) serveTunnel(rw http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	opened := time.Now()
+	s.openSessions.Add(context.WithoutCancel(ctx), 1)
 	slog.InfoContext(ctx, "Relay client connected over WebSocket", slog.String("ServerName", server))
 
 	var maxAgeC <-chan time.Time
@@ -292,17 +351,28 @@ func (s *tunnelServer) serveTunnel(rw http.ResponseWriter, r *http.Request) {
 		maxAgeC = timer.C
 	}
 
+	var closeReason string
 	select {
 	case <-sess.CloseChan():
+		closeReason = tunnelCloseReasonPeerClosed
 	case <-ctx.Done():
+		closeReason = tunnelCloseReasonShutdown
 	case <-maxAgeC:
+		closeReason = tunnelCloseReasonMaxAge
 		slog.InfoContext(ctx, "Closing relay client WebSocket tunnel at max age", slog.String("ServerName", server))
+	}
+	if replaced := s.unregisterSession(server, sess); replaced && (closeReason == tunnelCloseReasonPeerClosed || closeReason == tunnelCloseReasonMaxAge) {
+		closeReason = tunnelCloseReasonReplaced
 	}
 	if err := sess.Close(); err != nil {
 		slog.WarnContext(ctx, "Session close error", slog.String("ServerName", server), ilog.Err(err))
 	}
-	s.unregisterSession(server, sess)
-	slog.InfoContext(ctx, "Relay client WebSocket tunnel closed", slog.String("ServerName", server))
+	s.openSessions.Add(context.WithoutCancel(ctx), -1)
+
+	s.tunnelDuration.Record(context.WithoutCancel(ctx), time.Since(opened).Seconds(),
+		metric.WithAttributes(attribute.String("close_reason", closeReason)))
+	slog.InfoContext(ctx, "Relay client WebSocket tunnel closed",
+		slog.String("ServerName", server), slog.String("Reason", closeReason))
 }
 
 // registerSession makes sess the session that new requests for server use. It
@@ -322,15 +392,18 @@ func (s *tunnelServer) registerSession(server string, sess *yamux.Session) bool 
 }
 
 // unregisterSession removes sess as the session of server, unless a newer
-// session has replaced it. Requests for server then wait for a new tunnel or
-// use polling, even if an older session is still open.
-func (s *tunnelServer) unregisterSession(server string, sess *yamux.Session) {
+// session has replaced it. It reports whether a newer session is active for
+// server. Requests for server then wait for a new tunnel or use polling, even
+// if an older session is still open.
+func (s *tunnelServer) unregisterSession(server string, sess *yamux.Session) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sessions[server] == sess {
 		delete(s.sessions, server)
 		s.seen[server] = time.Now()
+		return false
 	}
+	return s.sessions[server] != nil
 }
 
 // reapSeen removes disconnected servers whose last activity is before cutoff.
@@ -498,6 +571,8 @@ func (s *tunnelServer) proxyRequest(ctx context.Context, rw http.ResponseWriter,
 		path:    backendCtx.Path,
 		session: sess,
 	}
+	s.activeRequests.Add(ctx, 1)
+	defer s.activeRequests.Add(context.WithoutCancel(ctx), -1)
 
 	// Bidirectional streaming needs the response to be written while the
 	// request body is still being read. An HTTP/1.1 server does not allow that
@@ -506,7 +581,17 @@ func (s *tunnelServer) proxyRequest(ctx context.Context, rw http.ResponseWriter,
 		slog.WarnContext(ctx, "Failed to enable full duplex", slog.String("ServerName", target.server), ilog.Err(err))
 	}
 
+	// ReverseProxy panics with http.ErrAbortHandler when the tunnel closes
+	// after response headers were already written; ErrorHandler covers failures
+	// before headers. Track mid-response aborts here without swallowing the panic.
+	completed := false
+	defer func() {
+		if !completed && sess.IsClosed() {
+			s.abortedRequests.Add(context.WithoutCancel(ctx), 1)
+		}
+	}()
 	s.proxy.ServeHTTP(rw, r.WithContext(context.WithValue(ctx, proxyTargetContextKey{}, target)))
+	completed = true
 }
 
 // tunnelTransport sends each normal request over a fresh unencrypted HTTP/2
