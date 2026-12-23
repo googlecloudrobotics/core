@@ -72,7 +72,7 @@ func doGET(ctx context.Context, hc *http.Client, rawURL string, header http.Head
 	if err != nil {
 		return httpResult{err: err}
 	}
-	defer resp.Body.Close() // read-only response body
+	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return httpResult{err: err}
@@ -90,15 +90,15 @@ func newPipeSession(t *testing.T, cfg *yamux.Config) (*yamux.Session, net.Conn) 
 	}
 	c1, c2 := net.Pipe()
 	t.Cleanup(func() {
-		_ = c2.Close() // best-effort teardown; may already be closed
+		_ = c2.Close() // may already be closed by test
 	})
 	sess, err := yamux.Client(c1, cfg)
 	if err != nil {
-		_ = c1.Close() // best-effort cleanup after failed session setup
+		_ = c1.Close() // setup error fails test below
 		t.Fatalf("yamux.Client() failed: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = sess.Close() // best-effort teardown; may already be closed
+		_ = sess.Close() // may already be closed by test
 	})
 	return sess, c2
 }
@@ -143,11 +143,11 @@ func connectRelayClient(t *testing.T, s *Server, addr string, handler http.Handl
 	}
 	sess, err := yamux.Server(websocket.NetConn(t.Context(), ws, websocket.MessageBinary), httprelay.YamuxConfig())
 	if err != nil {
-		_ = ws.CloseNow() // best-effort cleanup after failed session setup
+		_ = ws.CloseNow() // setup error fails test below
 		t.Fatalf("yamux.Server() failed: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = sess.Close() // best-effort teardown; may already be closed
+		_ = sess.Close() // may already be closed by test
 	})
 
 	// Serve HTTP/1.1 and HTTP/2 (h2c) on the yamux session acting as a net.Listener.
@@ -157,10 +157,10 @@ func connectRelayClient(t *testing.T, s *Server, addr string, handler http.Handl
 	backend := &http.Server{Handler: handler, Protocols: protocols}
 	var backendWG sync.WaitGroup
 	backendWG.Go(func() {
-		_ = backend.Serve(sess) // exits when backend or sess closes
+		_ = backend.Serve(sess) // returns close error on teardown
 	})
 	t.Cleanup(func() {
-		_ = backend.Close() // best-effort teardown; may already be closed
+		_ = backend.Close() // may already be closed by test
 		backendWG.Wait()
 	})
 
@@ -210,7 +210,7 @@ func TestTunnelConnectAndDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("websocket.Dial(%q) failed: %v", wsURL, err)
 	}
-	defer func() { _ = ws.CloseNow() }() // best-effort teardown; may already be closed
+	defer ws.CloseNow()
 
 	if err := wait.PollUntilContextTimeout(t.Context(), 10*time.Millisecond, 2*time.Second, true, func(context.Context) (bool, error) {
 		return s.HasTunnel("bot"), nil
@@ -242,7 +242,7 @@ func TestTunnelProxiesHTTPRequests(t *testing.T) {
 		w.Header().Set("X-Backend-Uri", r.RequestURI)
 		w.Header().Set("X-Backend-Forwarded-For", r.Header.Get("X-Forwarded-For"))
 		w.WriteHeader(http.StatusAccepted)
-		_, _ = fmt.Fprintf(w, "echo:%s", body)
+		_, _ = fmt.Fprintf(w, "echo:%s", body) // client checks response body
 	}))
 
 	const clientIP = "8.8.8.8"
@@ -257,7 +257,7 @@ func TestTunnelProxiesHTTPRequests(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST %q failed: %v", targetURL, err)
 	}
-	defer resp.Body.Close() // read-only response body
+	defer resp.Body.Close()
 
 	gotBody, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -294,7 +294,7 @@ func TestTunnelPreservesGRPCTrailersOnlyHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("grpc.NewClient(%q) failed: %v", addr, err)
 	}
-	defer func() { _ = conn.Close() }() // best-effort teardown
+	defer conn.Close()
 
 	// If the relay server flushes HEADERS without END_STREAM (for example, when
 	// httputil.ReverseProxy.FlushInterval is -1) and follows with an empty DATA
@@ -321,7 +321,11 @@ func TestTunnelRecordsGRPCErrorOnSpan(t *testing.T) {
 		sdktrace.WithSyncer(exporter),
 		sdktrace.WithSampler(sdktrace.AlwaysSample()),
 	)
-	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	t.Cleanup(func() {
+		if err := tp.Shutdown(context.Background()); err != nil {
+			t.Errorf("tp.Shutdown() failed: %v", err)
+		}
+	})
 
 	ctx, shutdown := context.WithCancel(t.Context())
 	defer shutdown()
@@ -401,7 +405,7 @@ func TestTunnelShutdownDelay(t *testing.T) {
 				return
 			}
 		}
-		_, _ = io.WriteString(w, "done")
+		_, _ = io.WriteString(w, "done") // client checks response body
 	}))
 
 	hc := newHTTPClient(t)
@@ -588,7 +592,7 @@ func TestTunnelRequestCancelledWhileStreamOpens(t *testing.T) {
 		}
 	})
 	t.Cleanup(func() {
-		_ = peer.Close() // unblock peer.Read if it has not returned yet
+		_ = peer.Close() // unblock peer.Read on teardown
 		wg.Wait()
 	})
 
@@ -627,7 +631,7 @@ func TestTunnelGoAwayKeepsOpenRequests(t *testing.T) {
 				return
 			}
 		}
-		_, _ = io.WriteString(w, "done")
+		_, _ = io.WriteString(w, "done") // client checks response body
 	}))
 
 	hc := newHTTPClient(t)
@@ -674,7 +678,7 @@ func TestTunnelGoAwayKeepsOpenRequests(t *testing.T) {
 func TestTunnelUsesHTTP2ForNormalRequestsAndHTTP1ForUpgrade(t *testing.T) {
 	s, addr, _ := startTunnelServer(t.Context(), t)
 	connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprintf(w, "HTTP/%d", r.ProtoMajor)
+		_, _ = fmt.Fprintf(w, "HTTP/%d", r.ProtoMajor) // client checks response body
 	}))
 
 	hc := newHTTPClient(t)
