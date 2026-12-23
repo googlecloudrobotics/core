@@ -1,0 +1,150 @@
+{{- /*
+  Render-time configuration guardrails for victoriametrics-cloudmetrics.
+  Kept in a dedicated template so policy checks stay decoupled from the
+  pre-rendered string-replacement manifest and survive a future subchart
+  migration. Templates that emit no YAML are ignored by Helm.
+*/ -}}
+{{- $vmclusterSpec := (.Values.vmcluster | default dict).spec | default dict -}}
+{{- $vmstorageSpec := $vmclusterSpec.vmstorage | default dict -}}
+{{- $vminsertSpec := $vmclusterSpec.vminsert | default dict -}}
+{{- $vmselectSpec := $vmclusterSpec.vmselect | default dict -}}
+{{- $vmalertSpec := (.Values.vmalert | default dict).spec | default dict -}}
+
+{{- if $vmstorageSpec.hpa }}
+  {{- fail "victoriametrics-cloudmetrics: vmcluster.spec.vmstorage.hpa is not supported (HPA scale-down on stateful vmstorage StatefulSets orphans TSDB PVCs); use vmcluster.spec.vmstorage.replicaCount instead" }}
+{{- end }}
+{{- if $vmalertSpec.hpa }}
+  {{- fail "victoriametrics-cloudmetrics: vmalert.spec.hpa is not supported by the VMAlert CRD" }}
+{{- end }}
+
+{{- $pdbChecks := list -}}
+{{- range $comp := list (dict "name" "vminsert" "spec" $vminsertSpec) (dict "name" "vmselect" "spec" $vmselectSpec) }}
+  {{- $hpa := $comp.spec.hpa | default dict -}}
+  {{- $minPods := int ($comp.spec.replicaCount | default 1) -}}
+  {{- $countLabel := "replicaCount" -}}
+  {{- if $hpa }}
+    {{- $minR := 1 -}}
+    {{- if and (hasKey $hpa "minReplicas") (not (kindIs "invalid" $hpa.minReplicas)) -}}
+      {{- $minR = int $hpa.minReplicas -}}
+    {{- end -}}
+    {{- $maxR := int ($hpa.maxReplicas | default 0) -}}
+    {{- if lt $minR 1 }}
+      {{- fail (printf "victoriametrics-cloudmetrics: vmcluster.spec.%s.hpa.minReplicas must be >= 1, got %d" $comp.name $minR) }}
+    {{- end }}
+    {{- if lt $maxR $minR }}
+      {{- fail (printf "victoriametrics-cloudmetrics: vmcluster.spec.%s.hpa.maxReplicas (%d) must be >= minReplicas (%d)" $comp.name $maxR $minR) }}
+    {{- end }}
+    {{- $minPods = $minR -}}
+    {{- $countLabel = "hpa.minReplicas" -}}
+  {{- end }}
+  {{- $pdbChecks = append $pdbChecks (dict "prefix" (printf "vmcluster.spec.%s" $comp.name) "pdb" ($comp.spec.podDisruptionBudget | default dict) "minPods" $minPods "label" $countLabel) -}}
+{{- end }}
+
+{{- $vmagentSpec := (.Values.vmagent | default dict).spec | default dict -}}
+{{- $vmagentHPAMap := $vmagentSpec.hpa | default dict -}}
+{{- if and $vmagentHPAMap (not (kindIs "invalid" $vmagentSpec.shardCount)) }}
+  {{- fail "victoriametrics-cloudmetrics: do not set both vmagent.spec.hpa and vmagent.spec.shardCount (VMAgent HPA manages spec.shardCount)" }}
+{{- end }}
+{{- if and (not (kindIs "invalid" $vmagentSpec.shardCount)) (lt (int $vmagentSpec.shardCount) 1) }}
+  {{- fail (printf "victoriametrics-cloudmetrics: vmagent.spec.shardCount must be >= 1, got %d" (int $vmagentSpec.shardCount)) }}
+{{- end }}
+{{- if $vmagentHPAMap }}
+  {{- $initShards := 1 -}}
+  {{- if and (hasKey $vmagentHPAMap "minReplicas") (not (kindIs "invalid" $vmagentHPAMap.minReplicas)) -}}
+    {{- $initShards = int $vmagentHPAMap.minReplicas -}}
+  {{- end -}}
+  {{- $maxShards := int ($vmagentHPAMap.maxReplicas | default 0) -}}
+  {{- if lt $initShards 1 }}
+    {{- fail (printf "victoriametrics-cloudmetrics: vmagent.spec.hpa.minReplicas must be >= 1, got %d" $initShards) }}
+  {{- end }}
+  {{- if lt $maxShards $initShards }}
+    {{- fail (printf "victoriametrics-cloudmetrics: vmagent.spec.hpa.maxReplicas (%d) must be >= minReplicas (%d)" $maxShards $initShards) }}
+  {{- end }}
+{{- end }}
+{{- if and (not (kindIs "invalid" $vmagentSpec.replicaCount)) (lt (int $vmagentSpec.replicaCount) 1) }}
+  {{- fail (printf "victoriametrics-cloudmetrics: vmagent.spec.replicaCount must be >= 1, got %d" (int $vmagentSpec.replicaCount)) }}
+{{- end }}
+{{- $vmagentPDBMap := $vmagentSpec.podDisruptionBudget | default dict -}}
+{{- $vmagentReplicas := int ($vmagentSpec.replicaCount | default 1) -}}
+{{- if and $vmagentPDBMap (or $vmagentHPAMap (not (kindIs "invalid" $vmagentSpec.shardCount))) (lt $vmagentReplicas 2) }}
+  {{- fail "victoriametrics-cloudmetrics: vmagent.spec.podDisruptionBudget cannot be used on sharded/HPA vmagent-vmc with replicaCount < 2 (vm-operator creates per-shard PDBs, leaving disruptionsAllowed=0 and blocking node drains)" }}
+{{- end }}
+{{- $pdbChecks = append $pdbChecks (dict "prefix" "vmagent.spec" "pdb" $vmagentPDBMap "minPods" $vmagentReplicas "label" "replicaCount") -}}
+
+{{- $central := .Values.vmagentCentral | default dict -}}
+{{- $centralEnabled := include "victoriametrics-cloudmetrics.centralEnabled" . -}}
+{{- if $centralEnabled }}
+  {{- $centralHPAMap := $central.hpa | default dict -}}
+  {{- $centralHPAEnabled := gt (len $centralHPAMap) 0 -}}
+  {{- $centralStatefulMode := or (not (hasKey $central "statefulMode")) $central.statefulMode -}}
+  {{- if and (hasKey $central "replicaCount") (not (kindIs "invalid" $central.replicaCount)) }}
+    {{- fail "victoriametrics-cloudmetrics: vmagentCentral.replicaCount is not supported (vmagent-central always runs replicaCount=1 per shard; use vmagentCentral.hpa or vmagentCentral.shardCount to scale horizontally)" }}
+  {{- end }}
+  {{- if and $centralHPAEnabled (not (kindIs "invalid" $central.shardCount)) }}
+    {{- fail "victoriametrics-cloudmetrics: do not set both vmagentCentral.hpa and vmagentCentral.shardCount (VMAgent HPA manages spec.shardCount)" }}
+  {{- end }}
+  {{- $centralCanScaleHorizontally := false -}}
+  {{- $centralMinPods := 1 -}}
+  {{- if $centralHPAEnabled }}
+    {{- if and (hasKey $centralHPAMap "minReplicas") (not (kindIs "invalid" $centralHPAMap.minReplicas)) -}}
+      {{- $centralMinPods = int $centralHPAMap.minReplicas -}}
+    {{- end -}}
+    {{- $maxCentral := int ($centralHPAMap.maxReplicas | default 0) -}}
+    {{- if lt $centralMinPods 1 }}
+      {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.hpa.minReplicas must be >= 1, got %d" $centralMinPods) }}
+    {{- end }}
+    {{- if lt $maxCentral $centralMinPods }}
+      {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.hpa.maxReplicas (%d) must be >= minReplicas (%d)" $maxCentral $centralMinPods) }}
+    {{- end }}
+    {{- if $centralStatefulMode }}
+      {{- fail "victoriametrics-cloudmetrics: vmagentCentral.hpa requires vmagentCentral.statefulMode: false (scaling sharded StatefulSets orphans PVCs on scale-down)" }}
+    {{- end }}
+    {{- if gt $maxCentral 1 }}
+      {{- $centralCanScaleHorizontally = true -}}
+    {{- end }}
+  {{- else if not (kindIs "invalid" $central.shardCount) }}
+    {{- $centralMinPods = int $central.shardCount -}}
+    {{- if lt $centralMinPods 1 }}
+      {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.shardCount must be >= 1, got %d" $centralMinPods) }}
+    {{- end }}
+    {{- if gt $centralMinPods 1 }}
+      {{- $centralCanScaleHorizontally = true -}}
+    {{- end }}
+  {{- end }}
+  {{- if $centralCanScaleHorizontally }}
+    {{- if $central.streamAggrConfig }}
+      {{- fail "victoriametrics-cloudmetrics: vmagentCentral.streamAggrConfig cannot be used when vmagent-central scales horizontally (HPA or shardCount > 1)" }}
+    {{- end }}
+    {{- range $k, $_ := ($central.extraArgs | default dict) }}
+      {{- if contains "streamAggr" $k }}
+        {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.extraArgs.%s cannot be used when vmagent-central scales horizontally" $k) }}
+      {{- end }}
+    {{- end }}
+    {{- range $i, $e := ($central.externalRemoteWrites | default list) }}
+      {{- if and (kindIs "map" $e) $e.streamAggrConfig }}
+        {{- fail (printf "victoriametrics-cloudmetrics: vmagentCentral.externalRemoteWrites[%d].streamAggrConfig cannot be used when vmagent-central scales horizontally" $i) }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+  {{- $centralSharded := or $centralHPAEnabled (not (kindIs "invalid" $central.shardCount)) -}}
+  {{- $centralLabel := "replicaCount" -}}
+  {{- if $centralSharded -}}
+    {{- $centralLabel = "initial shard count" -}}
+  {{- end -}}
+  {{- $pdbChecks = append $pdbChecks (dict "prefix" "vmagentCentral" "pdb" ($central.podDisruptionBudget | default dict) "minPods" $centralMinPods "label" $centralLabel) -}}
+{{- end }}
+
+{{- range $check := $pdbChecks }}
+  {{- $pdb := $check.pdb -}}
+  {{- if $pdb }}
+    {{- if and (hasKey $pdb "maxUnavailable") (not (kindIs "invalid" $pdb.maxUnavailable)) -}}
+      {{- $maxU := trim (toString $pdb.maxUnavailable) -}}
+      {{- if or (eq (trimSuffix "%" $maxU) "0") (and (not (kindIs "string" $pdb.maxUnavailable)) (le (int $pdb.maxUnavailable) 0)) }}
+        {{- fail (printf "victoriametrics-cloudmetrics: %s.podDisruptionBudget.maxUnavailable (%v) must be > 0 to avoid blocking node drains (disruptionsAllowed=0)" $check.prefix $pdb.maxUnavailable) }}
+      {{- end }}
+    {{- end }}
+    {{- if and (hasKey $pdb "minAvailable") (not (kindIs "invalid" $pdb.minAvailable)) (not (kindIs "string" $pdb.minAvailable)) (ge (int $pdb.minAvailable) $check.minPods) }}
+      {{- fail (printf "victoriametrics-cloudmetrics: %s.podDisruptionBudget.minAvailable (%d) must be < %s (%d) to avoid blocking node drains (disruptionsAllowed=0)" $check.prefix (int $pdb.minAvailable) $check.label $check.minPods) }}
+    {{- end }}
+  {{- end }}
+{{- end }}

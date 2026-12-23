@@ -1,0 +1,14 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "go_default_library",
+    testonly = True,
+    srcs = ["charttest.go"],
+    importpath = "github.com/googlecloudrobotics/core/src/app_charts/victoriametrics/charttest",
+    visibility = ["//src/app_charts/victoriametrics:__subpackages__"],
+    deps = [
+        "@io_k8s_apimachinery//pkg/apis/meta/v1/unstructured:go_default_library",
+        "@io_k8s_apimachinery//pkg/util/yaml:go_default_library",
+        "@io_k8s_sigs_yaml//:go_default_library",
+    ],
+)

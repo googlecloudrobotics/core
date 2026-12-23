@@ -53,3 +53,13 @@ victoria-metrics-k8s-stack:
     enabled: false
   kubeProxy:
     enabled: false
+  kubelet:
+    enabled: false
+  kubeApiServer:
+    enabled: false
+  defaultRules:
+    enabled: false
+  defaultDashboards:
+    enabled: false
+  syncJob:
+    enabled: false
