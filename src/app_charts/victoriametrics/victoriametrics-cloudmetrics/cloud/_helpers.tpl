@@ -17,7 +17,9 @@ Shared helpers for vmagent-central and write-route backend resolution.
 {{- end -}}
 
 {{- define "victoriametrics-cloudmetrics.vminsertPort" -}}
-{{- toString ((dig "spec" "vminsert" "port" "" (.Values.vmcluster | default dict)) | default 8480) -}}
+{{- $vmcSpec := (.Values.vmcluster | default dict).spec | default dict -}}
+{{- $vminsert := $vmcSpec.vminsert | default dict -}}
+{{- toString ($vminsert.port | default 8480) -}}
 {{- end -}}
 
 {{- define "victoriametrics-cloudmetrics.writeTargetService" -}}

@@ -310,6 +310,22 @@
   {{- $data = $data | replace "  podDisruptionBudget:\n    $CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_PDB_OBJECT: REMOVE_ME\n" "" -}}
 {{- end }}
 
+{{- /* Collector-side relabeling and stream aggregation on vmagent-vmc. */ -}}
+{{- $vmagentStreamAggrMap := $vmagentSpec.streamAggrConfig | default dict -}}
+{{- $inlineRelabelList := $vmagentSpec.inlineRelabelConfig | default list -}}
+{{- if $inlineRelabelList }}
+  {{- $formattedInlineRelabel := toYaml $inlineRelabelList | nindent 2 -}}
+  {{- $data = $data | replace "- $CR_VICTORIAMETRICS_CLOUDMETRICS_INLINE_RELABEL_CONFIG_OBJECT: REMOVE_ME" (trimPrefix "  " (trimPrefix "\n" $formattedInlineRelabel)) -}}
+{{- else }}
+  {{- $data = $data | replace "  inlineRelabelConfig:\n  - $CR_VICTORIAMETRICS_CLOUDMETRICS_INLINE_RELABEL_CONFIG_OBJECT: REMOVE_ME\n" "" -}}
+{{- end }}
+{{- if $vmagentStreamAggrMap }}
+  {{- $formattedStreamAggr := toYaml $vmagentStreamAggrMap | nindent 4 -}}
+  {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_STREAM_AGGR_CONFIG_OBJECT: REMOVE_ME" (trimPrefix "    " (trimPrefix "\n" $formattedStreamAggr)) -}}
+{{- else }}
+  {{- $data = $data | replace "  streamAggrConfig:\n    $CR_VICTORIAMETRICS_CLOUDMETRICS_STREAM_AGGR_CONFIG_OBJECT: REMOVE_ME\n" "" -}}
+{{- end }}
+
 # Inject Alertmanager notifiers if configured
 {{- $notifiersList := list -}}
 {{- if .Values.vmalert }}
@@ -872,14 +888,17 @@
 {{- $parts := splitList "\n---\n# Source: " (printf "\n%s" $data) -}}
 {{- $newData := "" -}}
 {{- $vmcAgentTag := "" -}}
-{{- $centralImageTagOverride := dig "image" "tag" "" $central -}}
+{{- $centralImageTagOverride := ($central.image | default dict).tag | default "" -}}
 {{- range $part := $parts -}}
   {{- if (trim $part) }}
     {{- if not (and (not $nodeExporterEnabled) (contains "app.kubernetes.io/name: prometheus-node-exporter" $part)) }}
       {{- if and $centralEnabled (not $centralImageTagOverride) (not $vmcAgentTag) (contains "kind: VMAgent" $part) }}
         {{- $doc := fromYaml (printf "# Source: %s" $part) -}}
-        {{- if and (eq (toString $doc.kind) "VMAgent") (eq (toString (dig "metadata" "name" "" $doc)) "vmc") }}
-          {{- $vmcAgentTag = toString (dig "spec" "image" "tag" "" $doc) -}}
+        {{- $docMeta := $doc.metadata | default dict -}}
+        {{- $docSpec := $doc.spec | default dict -}}
+        {{- $docImage := $docSpec.image | default dict -}}
+        {{- if and (eq (toString $doc.kind) "VMAgent") (eq (toString ($docMeta.name | default "")) "vmc") }}
+          {{- $vmcAgentTag = toString ($docImage.tag | default "") -}}
         {{- end }}
       {{- end }}
       {{- $newData = printf "%s\n---\n# Source: %s" $newData $part -}}

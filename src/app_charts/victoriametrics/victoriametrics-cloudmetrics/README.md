@@ -10,14 +10,14 @@
   * `vmagent-vmc`;
   * in-cluster Prometheus remote write, at `http://vmagent-central.<namespace>.svc.cluster.local:8429/victoriametrics/cloud/vmagent-central/api/v1/write`.
 
-  It applies stream aggregation and writes to `vminsert-vmc` and to every entry in `vmagentCentral.externalRemoteWrites`.
+  It fans writes out to `vminsert-vmc` and to every entry in `vmagentCentral.externalRemoteWrites` (applying optional central stream aggregation only when running single-replica; collector-side stream aggregation runs upstream on `vmagent-vmc` and `vmagent-vmr`).
 * **The single vmcluster** (`vminsert-vmc`, `vmstorage-vmc`, `vmselect-vmc`) and **`vmalert-vmc`**, which evaluates all cloud and robot rules.
 
 See the [architecture diagram](../README.md#unified-architecture-diagram) for the data flow.
 
 ---
 
-### Central aggregation vmagent (`vmagentCentral` in `values-cloud.yaml`)
+### Central ingest vmagent (`vmagentCentral` in `values-cloud.yaml`)
 
 * `enabled` (default `true`). When `false`, `vmagent-central` is not deployed: `vmagent-vmc` and the robot write route send to `vminsert-vmc` directly.
 * `inlineRelabelConfig`: global relabeling (`-remoteWrite.relabelConfig`), applied before writing to **every** destination, including `vminsert-vmc`.
@@ -42,9 +42,10 @@ See the [architecture diagram](../README.md#unified-architecture-diagram) for th
 * `hpa` and `podDisruptionBudget`: optional native VictoriaMetrics Operator HPA (scales `spec.shardCount`) and PDB. Enabling `hpa` requires `statefulMode: false` and no `streamAggrConfig` (stream aggregation requires a single `vmagent-central` replica). When `vmagent-central` is sharded or HPA-enabled, the chart renders a standalone cross-shard `policy/v1 PodDisruptionBudget` instead of `VMAgent.spec.podDisruptionBudget` so voluntary drains are not deadlocked; integer `minAvailable` must be `< initial shardCount` (or `< replicaCount` when unsharded). Native `hpa` and `podDisruptionBudget` are also supported on `vmagent.spec` (`podDisruptionBudget` requires `replicaCount >= 2` when sharded or HPA-enabled because `vm-operator` creates per-shard PDBs), `vmcluster.spec.vminsert`, and `vmcluster.spec.vmselect` (integer `minAvailable` must be `< hpa.minReplicas` or `< replicaCount`). `maxUnavailable: 0` or `"0%"` is rejected across all PDBs.
 * The UI is at `<domain>/victoriametrics/cloud/vmagent-central/`. The legacy `/victoriametrics/robots/...` URLs redirect to `/victoriametrics/cloud/...` (`/victoriametrics/robots/vmagent/...` goes to `/victoriametrics/cloud/vmagent-central/...` when `vmagent-central` is enabled).
 
-### vmagent-vmc remote write target
+### vmagent-vmc remote write target & collector-side stream aggregation
 
-`victoriametrics_cloudmetrics_remote_write_url` overrides where `vmagent-vmc` writes. Empty (default) means `vmagent-central` when it is enabled, otherwise `vminsert-vmc`.
+* `victoriametrics_cloudmetrics_remote_write_url` overrides where `vmagent-vmc` writes. Empty (default) means `vmagent-central` when it is enabled, otherwise `vminsert-vmc`.
+* `vmagent.spec.inlineRelabelConfig` and `vmagent.spec.streamAggrConfig`: optional collector-side relabeling (`-remoteWrite.relabelConfig`) and stream aggregation (`-remoteWrite.streamAggr.config`) on `vmagent-vmc` (keeps `vmagent-central` stateless and horizontally autoscalable). When `streamAggrConfig` is enabled together with `hpa` (`maxReplicas > 1`) or `shardCount > 1`, `vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]` (e.g. `"job,namespace,node"`) is required so multi-pod services stay on one shard and cannot emit colliding aggregates, and aggregation rules must keep shard-key labels in their output. `replicaCount > 1` is disallowed with `streamAggrConfig`.
 
 ### Rule selection
 
