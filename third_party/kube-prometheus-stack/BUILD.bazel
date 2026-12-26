@@ -4,7 +4,7 @@ licenses(["notice"])
 
 # Updated by Renovate. To update manually, run:
 #   third_party/kube-prometheus-stack/update.sh <version>
-KUBE_PROMETHEUS_STACK_VERSION = "87.5.1"
+KUBE_PROMETHEUS_STACK_VERSION = "96.11.0"
 
 alias(
     name = "kube-prometheus-stack-chart",
