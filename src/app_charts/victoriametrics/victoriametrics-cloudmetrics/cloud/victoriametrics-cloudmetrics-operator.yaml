@@ -8,19 +8,34 @@
 {{- $vmselectPort := 8481 -}}
 {{- $vmagentPort := 8429 -}}
 {{- $vmalertPort := 8080 -}}
+{{- $vmclusterSpec := (.Values.vmcluster | default dict).spec | default dict -}}
+{{- $vminsertSpec := $vmclusterSpec.vminsert | default dict -}}
+{{- $vmselectSpec := $vmclusterSpec.vmselect | default dict -}}
+{{- $vminsertHPAMap := $vminsertSpec.hpa | default dict -}}
+{{- $vmselectHPAMap := $vmselectSpec.hpa | default dict -}}
 {{- if .Values.vmcluster }}
   {{- if .Values.vmcluster.spec }}
     {{- if .Values.vmcluster.spec.vmstorage }}
       {{- $data = $data | replace "${VMSTORAGE_REPLICA_COUNT}" (toString .Values.vmcluster.spec.vmstorage.replicaCount) -}}
     {{- end }}
     {{- if .Values.vmcluster.spec.vminsert }}
-      {{- $data = $data | replace "${VMINSERT_REPLICA_COUNT}" (toString .Values.vmcluster.spec.vminsert.replicaCount) -}}
+      {{- if $vminsertHPAMap }}
+        {{- $data = $data | replace "    replicaCount: \"${VMINSERT_REPLICA_COUNT}\"\n" "" -}}
+        {{- $data = $data | replace "    replicaCount: ${VMINSERT_REPLICA_COUNT}\n" "" -}}
+      {{- else }}
+        {{- $data = $data | replace "${VMINSERT_REPLICA_COUNT}" (toString .Values.vmcluster.spec.vminsert.replicaCount) -}}
+      {{- end }}
       {{- if .Values.vmcluster.spec.vminsert.port }}
         {{- $vminsertPort = .Values.vmcluster.spec.vminsert.port -}}
       {{- end }}
     {{- end }}
     {{- if .Values.vmcluster.spec.vmselect }}
-      {{- $data = $data | replace "${VMSELECT_REPLICA_COUNT}" (toString .Values.vmcluster.spec.vmselect.replicaCount) -}}
+      {{- if $vmselectHPAMap }}
+        {{- $data = $data | replace "    replicaCount: \"${VMSELECT_REPLICA_COUNT}\"\n" "" -}}
+        {{- $data = $data | replace "    replicaCount: ${VMSELECT_REPLICA_COUNT}\n" "" -}}
+      {{- else }}
+        {{- $data = $data | replace "${VMSELECT_REPLICA_COUNT}" (toString .Values.vmcluster.spec.vmselect.replicaCount) -}}
+      {{- end }}
       {{- if .Values.vmcluster.spec.vmselect.port }}
         {{- $vmselectPort = .Values.vmcluster.spec.vmselect.port -}}
       {{- end }}
@@ -65,14 +80,13 @@
 {{- $centralEnabled := include "victoriametrics-cloudmetrics.centralEnabled" . -}}
 {{- $centralPort := include "victoriametrics-cloudmetrics.centralPort" . -}}
 {{- $centralPathPrefix := include "victoriametrics-cloudmetrics.centralPathPrefix" . -}}
-{{- if not (kindIs "invalid" $central.replicaCount) }}
-  {{- if ne (int $central.replicaCount) 1 }}
-    {{- fail "victoriametrics-cloudmetrics: vmagent-central runs exactly one replica (stream aggregation needs every sample of a series on one instance); unset vmagentCentral.replicaCount" }}
-  {{- end }}
-{{- end }}
-{{- if $central.shardCount }}
-  {{- fail "victoriametrics-cloudmetrics: vmagent-central runs exactly one replica (stream aggregation needs every sample of a series on one instance); unset vmagentCentral.shardCount" }}
-{{- end }}
+{{- $centralHPAMap := $central.hpa | default dict -}}
+{{- $centralHPAEnabled := and $centralEnabled (gt (len $centralHPAMap) 0) -}}
+{{- $centralStatefulMode := or (not (hasKey $central "statefulMode")) $central.statefulMode -}}
+{{- $minCentral := 1 -}}
+{{- if and $centralHPAEnabled (hasKey $centralHPAMap "minReplicas") (not (kindIs "invalid" $centralHPAMap.minReplicas)) -}}
+  {{- $minCentral = int $centralHPAMap.minReplicas -}}
+{{- end -}}
 {{- $vminsertWriteURL := printf "http://vminsert-vmc.%s.svc.cluster.local:%s/insert/0/prometheus/api/v1/write" .Release.Namespace (toString $vminsertPort) -}}
 
 {{- /*
@@ -211,6 +225,34 @@
   {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_VMSELECT_RESOURCES_OBJECT: REMOVE_ME" "{}" -}}
 {{- end }}
 
+# Inject native VMCluster HPA and PDB for vminsert and vmselect
+{{- if $vminsertHPAMap }}
+  {{- $formatted := toYaml $vminsertHPAMap | nindent 6 -}}
+  {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_VMINSERT_HPA_OBJECT: REMOVE_ME" (trimPrefix "      " (trimPrefix "\n" $formatted)) -}}
+{{- else }}
+  {{- $data = $data | replace "    hpa:\n      $CR_VICTORIAMETRICS_CLOUDMETRICS_VMINSERT_HPA_OBJECT: REMOVE_ME\n" "" -}}
+{{- end }}
+{{- $vminsertPDBMap := $vminsertSpec.podDisruptionBudget | default dict -}}
+{{- if $vminsertPDBMap }}
+  {{- $formatted := toYaml $vminsertPDBMap | nindent 6 -}}
+  {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_VMINSERT_PDB_OBJECT: REMOVE_ME" (trimPrefix "      " (trimPrefix "\n" $formatted)) -}}
+{{- else }}
+  {{- $data = $data | replace "    podDisruptionBudget:\n      $CR_VICTORIAMETRICS_CLOUDMETRICS_VMINSERT_PDB_OBJECT: REMOVE_ME\n" "" -}}
+{{- end }}
+{{- if $vmselectHPAMap }}
+  {{- $formatted := toYaml $vmselectHPAMap | nindent 6 -}}
+  {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_VMSELECT_HPA_OBJECT: REMOVE_ME" (trimPrefix "      " (trimPrefix "\n" $formatted)) -}}
+{{- else }}
+  {{- $data = $data | replace "    hpa:\n      $CR_VICTORIAMETRICS_CLOUDMETRICS_VMSELECT_HPA_OBJECT: REMOVE_ME\n" "" -}}
+{{- end }}
+{{- $vmselectPDBMap := $vmselectSpec.podDisruptionBudget | default dict -}}
+{{- if $vmselectPDBMap }}
+  {{- $formatted := toYaml $vmselectPDBMap | nindent 6 -}}
+  {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_VMSELECT_PDB_OBJECT: REMOVE_ME" (trimPrefix "      " (trimPrefix "\n" $formatted)) -}}
+{{- else }}
+  {{- $data = $data | replace "    podDisruptionBudget:\n      $CR_VICTORIAMETRICS_CLOUDMETRICS_VMSELECT_PDB_OBJECT: REMOVE_ME\n" "" -}}
+{{- end }}
+
 # Inject the vmagent resources
 {{- $vmagentResourcesMap := dict -}}
 {{- if .Values.vmagent -}}
@@ -227,6 +269,45 @@
   {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_RESOURCES_OBJECT: REMOVE_ME" (trimPrefix "    " (trimPrefix "\n" $formattedResources)) -}}
 {{- else }}
   {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_RESOURCES_OBJECT: REMOVE_ME" "{}" -}}
+{{- end }}
+
+# Inject shardCount, replicaCount, hpa, and podDisruptionBudget for vmagent-vmc
+{{- $vmagentSpec := (.Values.vmagent | default dict).spec | default dict -}}
+{{- $vmagentHPAMap := $vmagentSpec.hpa | default dict -}}
+{{- if not (kindIs "invalid" $vmagentSpec.shardCount) }}
+  {{- $data = $data | replace "\"${CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_SHARD_COUNT}\"" (toString (int $vmagentSpec.shardCount)) -}}
+  {{- $data = $data | replace "${CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_SHARD_COUNT}" (toString (int $vmagentSpec.shardCount)) -}}
+{{- else if $vmagentHPAMap }}
+  {{- /* Initialize spec.shardCount so the VMAgent /scale subresource resolves cleanly (VM operator #2229/#2473). */ -}}
+  {{- $initShards := 1 -}}
+  {{- if and (hasKey $vmagentHPAMap "minReplicas") (not (kindIs "invalid" $vmagentHPAMap.minReplicas)) -}}
+    {{- $initShards = int $vmagentHPAMap.minReplicas -}}
+  {{- end -}}
+  {{- $data = $data | replace "\"${CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_SHARD_COUNT}\"" (toString $initShards) -}}
+  {{- $data = $data | replace "${CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_SHARD_COUNT}" (toString $initShards) -}}
+{{- else }}
+  {{- $data = $data | replace "  shardCount: \"${CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_SHARD_COUNT}\"\n" "" -}}
+  {{- $data = $data | replace "  shardCount: ${CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_SHARD_COUNT}\n" "" -}}
+{{- end }}
+{{- if not (kindIs "invalid" $vmagentSpec.replicaCount) }}
+  {{- $data = $data | replace "\"${CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_REPLICA_COUNT}\"" (toString (int $vmagentSpec.replicaCount)) -}}
+  {{- $data = $data | replace "${CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_REPLICA_COUNT}" (toString (int $vmagentSpec.replicaCount)) -}}
+{{- else }}
+  {{- $data = $data | replace "  replicaCount: \"${CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_REPLICA_COUNT}\"\n" "" -}}
+  {{- $data = $data | replace "  replicaCount: ${CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_REPLICA_COUNT}\n" "" -}}
+{{- end }}
+{{- if $vmagentHPAMap }}
+  {{- $formattedHPA := toYaml $vmagentHPAMap | nindent 4 -}}
+  {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_HPA_OBJECT: REMOVE_ME" (trimPrefix "    " (trimPrefix "\n" $formattedHPA)) -}}
+{{- else }}
+  {{- $data = $data | replace "  hpa:\n    $CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_HPA_OBJECT: REMOVE_ME\n" "" -}}
+{{- end }}
+{{- $vmagentPDBMap := $vmagentSpec.podDisruptionBudget | default dict -}}
+{{- if $vmagentPDBMap }}
+  {{- $formattedPDB := toYaml $vmagentPDBMap | nindent 4 -}}
+  {{- $data = $data | replace "$CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_PDB_OBJECT: REMOVE_ME" (trimPrefix "    " (trimPrefix "\n" $formattedPDB)) -}}
+{{- else }}
+  {{- $data = $data | replace "  podDisruptionBudget:\n    $CR_VICTORIAMETRICS_CLOUDMETRICS_VMAGENT_PDB_OBJECT: REMOVE_ME\n" "" -}}
 {{- end }}
 
 # Inject Alertmanager notifiers if configured
@@ -917,11 +998,26 @@
   {{- fail "victoriametrics-cloudmetrics: cannot determine the vmagent-central image tag from the vmagent-vmc VMAgent; set vmagentCentral.image.tag" }}
 {{- end }}
 
-{{- $centralSpec := dict "replicaCount" 1 "ingestOnlyMode" true "selectAllByDefault" false "port" $centralPort "remoteWrite" $centralRW "extraArgs" $centralArgs "image" $centralImage "serviceAccountName" "vmagent-central" -}}
-{{- range $key := list "resources" "nodeSelector" "tolerations" "inlineRelabelConfig" "initContainers" "containers" "volumes" "volumeMounts" }}
+{{- $centralSpec := dict "ingestOnlyMode" true "selectAllByDefault" false "port" $centralPort "remoteWrite" $centralRW "extraArgs" $centralArgs "image" $centralImage "serviceAccountName" "vmagent-central" "replicaCount" 1 -}}
+{{- if $centralHPAEnabled }}
+  {{- /* Initialize spec.shardCount so the VMAgent /scale subresource resolves cleanly (VM operator #2229/#2473). */ -}}
+  {{- $_ := set $centralSpec "shardCount" $minCentral -}}
+  {{- $_ := set $centralSpec "hpa" $centralHPAMap -}}
+  {{- if not (hasKey $central "terminationGracePeriodSeconds") }}
+    {{- $_ := set $centralSpec "terminationGracePeriodSeconds" 60 -}}
+  {{- end }}
+{{- else if not (kindIs "invalid" $central.shardCount) }}
+  {{- $_ := set $centralSpec "shardCount" (int $central.shardCount) -}}
+{{- end }}
+{{- range $key := list "resources" "nodeSelector" "tolerations" "inlineRelabelConfig" "initContainers" "containers" "volumes" "volumeMounts" "rollingUpdate" "terminationGracePeriodSeconds" "affinity" }}
   {{- with index $central $key }}
     {{- $_ := set $centralSpec $key . -}}
   {{- end }}
+{{- end }}
+{{- $centralPDBMap := $central.podDisruptionBudget | default dict -}}
+{{- $centralSharded := or $centralHPAEnabled (not (kindIs "invalid" $central.shardCount)) -}}
+{{- if and $centralPDBMap (not $centralSharded) }}
+  {{- $_ := set $centralSpec "podDisruptionBudget" $centralPDBMap -}}
 {{- end }}
 
 {{- /*
@@ -937,12 +1033,15 @@
   Persistent remote-write queue (default on): data buffered for an unavailable
   destination survives pod restarts. Size statefulStorage for
   remoteWrite.maxDiskUsagePerURL x (1 + len(externalRemoteWrites)).
+  Set statefulMode: false when enabling vmagentCentral.hpa.
 */ -}}
-{{- if or (not (hasKey $central "statefulMode")) $central.statefulMode }}
+{{- if $centralStatefulMode }}
   {{- $_ := set $centralSpec "statefulMode" true -}}
   {{- with $central.statefulStorage }}
     {{- $_ := set $centralSpec "statefulStorage" . -}}
   {{- end }}
+{{- else }}
+  {{- $_ := set $centralSpec "statefulMode" false -}}
 {{- end }}
 
 {{- /*
@@ -983,4 +1082,22 @@ metadata:
     app.kubernetes.io/component: central-aggregator
 spec:
   {{- toYaml $centralSpec | nindent 2 }}
+{{ if and $centralPDBMap $centralSharded -}}
+{{- $centralPDBSpec := deepCopy $centralPDBMap -}}
+{{- $_ := set $centralPDBSpec "selector" (dict "matchLabels" (dict "app.kubernetes.io/component" "monitoring" "app.kubernetes.io/instance" "central" "app.kubernetes.io/name" "vmagent" "managed-by" "vm-operator")) -}}
+---
+# Cross-shard PDB covering all vmagent-central shard pods (vm-operator's
+# VMAgent.spec.podDisruptionBudget creates per-shard PDBs, which leaves
+# disruptionsAllowed=0 when replicaCount=1).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: vmagent-central
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/component: central-aggregator
+spec:
+  {{- toYaml $centralPDBSpec | nindent 2 }}
+{{- end }}
 {{- end }}

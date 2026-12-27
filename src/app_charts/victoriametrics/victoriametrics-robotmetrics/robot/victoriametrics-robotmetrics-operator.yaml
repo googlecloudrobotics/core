@@ -10,36 +10,45 @@
 {{- $vmagentSpec := $vmagentValues.spec | default dict -}}
 
 {{- /*
-  Exactly one vmagent per robot. It scrapes everything on the robot and
-  remote-writes it to the central aggregation vmagent (vmagent-central, in the
-  victoriametrics-cloudmetrics app), which owns stream aggregation and the
-  fan-out to the vmcluster and any external remote-write endpoints.
+  Robot scraper (vmagent-vmr). Scrapes local targets on the robot and
+  remote-writes to vmagent-central in victoriametrics-cloudmetrics. Supports
+  native VMAgent HPA (spec.hpa scaling spec.shardCount) and PodDisruptionBudget.
 */ -}}
+{{- $vmagentHPAMap := $vmagentSpec.hpa | default dict -}}
+{{- if not (kindIs "invalid" $vmagentSpec.shardCount) }}
+  {{- $data = $data | replace "\"${CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_SHARD_COUNT}\"" (toString (int $vmagentSpec.shardCount)) -}}
+  {{- $data = $data | replace "${CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_SHARD_COUNT}" (toString (int $vmagentSpec.shardCount)) -}}
+{{- else if $vmagentHPAMap }}
+  {{- /* Initialize spec.shardCount so the VMAgent /scale subresource resolves cleanly (VM operator #2229/#2473). */ -}}
+  {{- $initShards := 1 -}}
+  {{- if and (hasKey $vmagentHPAMap "minReplicas") (not (kindIs "invalid" $vmagentHPAMap.minReplicas)) -}}
+    {{- $initShards = int $vmagentHPAMap.minReplicas -}}
+  {{- end -}}
+  {{- $data = $data | replace "\"${CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_SHARD_COUNT}\"" (toString $initShards) -}}
+  {{- $data = $data | replace "${CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_SHARD_COUNT}" (toString $initShards) -}}
+{{- else }}
+  {{- $data = $data | replace "  shardCount: \"${CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_SHARD_COUNT}\"\n" "" -}}
+  {{- $data = $data | replace "  shardCount: ${CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_SHARD_COUNT}\n" "" -}}
+{{- end }}
 {{- if not (kindIs "invalid" $vmagentSpec.replicaCount) }}
-  {{- if ne (int $vmagentSpec.replicaCount) 1 }}
-    {{- fail "victoriametrics-robotmetrics: the robot runs exactly one vmagent; unset vmagent.spec.replicaCount (values != 1 are not supported)." }}
-  {{- end }}
+  {{- $data = $data | replace "\"${CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_REPLICA_COUNT}\"" (toString (int $vmagentSpec.replicaCount)) -}}
+  {{- $data = $data | replace "${CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_REPLICA_COUNT}" (toString (int $vmagentSpec.replicaCount)) -}}
+{{- else }}
+  {{- $data = $data | replace "  replicaCount: \"${CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_REPLICA_COUNT}\"\n" "" -}}
+  {{- $data = $data | replace "  replicaCount: ${CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_REPLICA_COUNT}\n" "" -}}
 {{- end }}
-{{- if $vmagentSpec.shardCount }}
-  {{- fail "victoriametrics-robotmetrics: the robot runs exactly one vmagent; vmagent.spec.shardCount is not supported." }}
+{{- if $vmagentHPAMap }}
+  {{- $formattedHPA := toYaml $vmagentHPAMap | nindent 4 -}}
+  {{- $data = $data | replace "$CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_HPA_OBJECT: REMOVE_ME" (trimPrefix "    " (trimPrefix "\n" $formattedHPA)) -}}
+{{- else }}
+  {{- $data = $data | replace "  hpa:\n    $CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_HPA_OBJECT: REMOVE_ME\n" "" -}}
 {{- end }}
-{{- if $vmagentSpec.streamAggrConfig }}
-  {{- fail "victoriametrics-robotmetrics: stream aggregation runs on the central cloud vmagent (vmagent-central), not on robots. Set vmagentCentral.streamAggrConfig or vmagentCentral.externalRemoteWrites[].streamAggrConfig in the victoriametrics-cloudmetrics values." }}
-{{- end }}
-{{- range $k, $v := ($vmagentSpec.extraArgs | default dict) }}
-  {{- if contains "streamAggr" $k }}
-    {{- fail (printf "victoriametrics-robotmetrics: vmagent.spec.extraArgs.%s is not allowed on robots; stream aggregation runs on the central cloud vmagent (vmagent-central)." $k) }}
-  {{- end }}
-{{- end }}
-{{- range $i, $rw := ($vmagentSpec.remoteWrite | default list) }}
-  {{- if and (kindIs "map" $rw) $rw.streamAggrConfig }}
-    {{- fail (printf "victoriametrics-robotmetrics: vmagent.spec.remoteWrite[%d].streamAggrConfig is not allowed on robots; stream aggregation runs on the central cloud vmagent (vmagent-central)." $i) }}
-  {{- end }}
-{{- end }}
-{{- range $i, $rw := ($vmagentValues.additionalRemoteWrites | default list) }}
-  {{- if and (kindIs "map" $rw) $rw.streamAggrConfig }}
-    {{- fail (printf "victoriametrics-robotmetrics: vmagent.additionalRemoteWrites[%d].streamAggrConfig is not allowed on robots; stream aggregation runs on the central cloud vmagent (vmagent-central)." $i) }}
-  {{- end }}
+{{- $vmagentPDBMap := $vmagentSpec.podDisruptionBudget | default dict -}}
+{{- if $vmagentPDBMap }}
+  {{- $formattedPDB := toYaml $vmagentPDBMap | nindent 4 -}}
+  {{- $data = $data | replace "$CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_PDB_OBJECT: REMOVE_ME" (trimPrefix "    " (trimPrefix "\n" $formattedPDB)) -}}
+{{- else }}
+  {{- $data = $data | replace "  podDisruptionBudget:\n    $CR_VICTORIAMETRICS_ROBOTMETRICS_VMAGENT_PDB_OBJECT: REMOVE_ME\n" "" -}}
 {{- end }}
 
 {{- /* Baseline relabeling on the scraper (-remoteWrite.relabelConfig). */ -}}

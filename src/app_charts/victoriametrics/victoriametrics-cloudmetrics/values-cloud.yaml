@@ -44,6 +44,8 @@ vmcluster:
       port: 8480
       nodeSelector: {}
       tolerations: []
+      hpa: {}
+      podDisruptionBudget: {}
       resources:
         requests:
           cpu: "200m"
@@ -56,6 +58,8 @@ vmcluster:
       port: 8481
       nodeSelector: {}
       tolerations: []
+      hpa: {}
+      podDisruptionBudget: {}
       resources:
         requests:
           cpu: "500m"
@@ -70,6 +74,8 @@ vmagent:
     externalLabels: {}
     nodeSelector: {}
     tolerations: []
+    hpa: {}
+    podDisruptionBudget: {}
     serviceScrapeSelector: {}
     serviceScrapeNamespaceSelector: {}
     podScrapeSelector: {}
@@ -111,8 +117,8 @@ victoriametrics_cloudmetrics_remote_write_url: ""
 # writes to vminsert-vmc and to every externalRemoteWrites entry.
 # In-cluster write URL:
 #   http://vmagent-central.<namespace>.svc.cluster.local:8429/victoriametrics/cloud/vmagent-central/api/v1/write
-# It always runs exactly one replica: stream aggregation needs every sample of a
-# series on the same instance, so do not scale it horizontally.
+# Runs 1 replica by default (required when streamAggrConfig is enabled). Set
+# hpa (with statefulMode: false and no streamAggrConfig) to autoscale horizontally.
 vmagentCentral:
   # When false, vmagent-central is not deployed; vmagent-vmc and the robot write
   # route send to vminsert-vmc directly.
@@ -120,6 +126,10 @@ vmagentCentral:
   port: 8429
   # image.tag defaults to the vmagent-vmc version.
   image: {}
+  # Optional native VMAgent HPA (scales spec.shardCount; requires statefulMode: false
+  # and no streamAggrConfig) and PodDisruptionBudget.
+  hpa: {}
+  podDisruptionBudget: {}
   # Labels set on every series vmagent-central forwards (-remoteWrite.label),
   # overriding the value the writer sent, if any.
   externalLabels: {}

@@ -4,7 +4,7 @@
 
 VictoriaMetrics in this repository collects both edge robot telemetry and internal cloud infrastructure telemetry into a single per-project backend.
 
-Each project runs a **single vmcluster** (`vmc`). Each robot runs exactly **one** vmagent (`vmagent-vmr`). Every writer (robot vmagents, the cloud scraper `vmagent-vmc` and in-cluster Prometheus) sends to one **central aggregation vmagent** (`vmagent-central`, always one replica) that runs next to the vmcluster. It applies stream aggregation and writes to `vminsert-vmc` and to any number of Prometheus remote-write compatible endpoints (for example a Grafana Mimir instance).
+Each project runs a **single vmcluster** (`vmc`). Each robot deploys `vmagent-vmr` (horizontally autoscalable via native `VMAgent` `spec.hpa` / `spec.shardCount`). Every writer (robot vmagents, the cloud scraper `vmagent-vmc` and in-cluster Prometheus) sends to one **central aggregation vmagent** (`vmagent-central`, always one replica) that runs next to the vmcluster. It applies stream aggregation and writes to `vminsert-vmc` and to any number of Prometheus remote-write compatible endpoints (for example a Grafana Mimir instance).
 
 Both charts live under this directory:
 
@@ -21,7 +21,7 @@ Both charts live under this directory:
 ```mermaid
 flowchart TD
     subgraph Edge[Edge - per robot: victoriametrics-robotmetrics]
-        RA[vmagent-vmr - one per robot] -->|Scrapes| RT[Robot local services]
+        RA[vmagent-vmr - per robot, HPA-scalable] -->|Scrapes| RT[Robot local services]
     end
 
     subgraph CloudMetrics[Cloud - per project: victoriametrics-cloudmetrics]
@@ -47,7 +47,7 @@ flowchart TD
 
 ## Extra Objects & Autoscaling
 
-The `victoriametrics-cloudmetrics` and `victoriametrics-robotmetrics` charts support injecting arbitrary Kubernetes manifests (such as HPAs, VPAs, PodDisruptionBudgets, and custom scrapes) natively via the `extraObjects` value in `AppRollout`.
+Both charts plumb native VictoriaMetrics Operator `hpa` and `podDisruptionBudget` fields on `vmagent-vmr`, `vmagent-vmc`, `vmagent-central` (when `statefulMode: false` and no `streamAggrConfig`), `vminsert-vmc`, and `vmselect-vmc`, and also support injecting arbitrary Kubernetes manifests via `extraObjects` in `AppRollout`.
 
 ## Documentation
 
