@@ -157,10 +157,13 @@ export default {
       managerFilePatterns: [
         'src/app_charts/base/cloud/nginx-ingress-controller-shield.yaml',
         'src/app_charts/base/cloud/oauth2-proxy.yaml',
+        'src/app_charts/prometheus/robot/smartctl-exporter.yaml',
+        'src/app_charts/victoriametrics/victoriametrics-robotmetrics/robot/smartctl-exporter.yaml',
       ],
       matchStrings: [
         'image: (?<depName>nginx/nginx-unprivileged):(?<currentValue>[^@\\s]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?',
         'image: (?<depName>quay\\.io/oauth2-proxy/oauth2-proxy):(?<currentValue>[^@\\s]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?',
+        'image: (?<depName>quay\\.io/prometheuscommunity/smartctl-exporter):(?<currentValue>[^@\\s]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?',
       ],
       datasourceTemplate: 'docker',
       versioningTemplate: 'docker',
