@@ -548,30 +548,13 @@ func TestTunnelShutdownClosesTunnels(t *testing.T) {
 	}
 }
 
-func TestTunnelRefusesSessionWhileDraining(t *testing.T) {
-	sess, _ := newPipeSession(t, nil)
-
-	s := newTunnelServer(Config{})
-	s.startDrain()
-	if s.registerSession("bot", sess) {
-		t.Errorf("registerSession(%q) = true while draining, want false", "bot")
-	}
-	if got := s.session("bot"); got != nil {
-		t.Errorf("session(%q) while draining = %p, want nil", "bot", got)
-	}
-}
-
 func TestTunnelKeepsNewestSessionWhenPreviousOneCloses(t *testing.T) {
 	previous, _ := newPipeSession(t, nil)
 	newest, _ := newPipeSession(t, nil)
 
 	s := newTunnelServer(Config{})
-	if !s.registerSession("bot", previous) {
-		t.Fatalf("registerSession(%q, previous) = false, want true", "bot")
-	}
-	if !s.registerSession("bot", newest) {
-		t.Fatalf("registerSession(%q, newest) = false, want true", "bot")
-	}
+	s.registerSession("bot", previous)
+	s.registerSession("bot", newest)
 	if previous.IsClosed() {
 		t.Error("previous.IsClosed() = true after replacement, want false")
 	}
@@ -584,9 +567,7 @@ func TestTunnelKeepsNewestSessionWhenPreviousOneCloses(t *testing.T) {
 		t.Errorf("session(%q) after unregistering newest = %p, want nil", "bot", got)
 	}
 
-	if !s.registerSession("bot", newest) {
-		t.Fatalf("second registerSession(%q, newest) = false, want true", "bot")
-	}
+	s.registerSession("bot", newest)
 	if err := newest.Close(); err != nil {
 		t.Fatalf("newest.Close() failed: %v", err)
 	}
@@ -603,118 +584,16 @@ func TestTunnelClosesSessionWhenStreamCannotBeOpened(t *testing.T) {
 	cfg.ConnectionWriteTimeout = 20 * time.Millisecond
 	sess, _ := newPipeSession(t, cfg)
 
-	s := newTunnelServer(Config{})
 	ctx := context.WithValue(t.Context(), proxyTargetContextKey{}, proxyTarget{
 		server:  "bot",
 		path:    "/",
 		session: sess,
 	})
-	if _, err := s.dialStream(ctx, "", ""); !errors.Is(err, yamux.ErrConnectionWriteTimeout) {
+	if _, err := dialStream(ctx, "", ""); !errors.Is(err, yamux.ErrConnectionWriteTimeout) {
 		t.Fatalf("dialStream() error = %v, want %v", err, yamux.ErrConnectionWriteTimeout)
 	}
 	if !sess.IsClosed() {
 		t.Error("sess.IsClosed() = false after dialStream() failed, want true")
-	}
-}
-
-func TestTunnelRequestCancelledWhileStreamOpens(t *testing.T) {
-	// net.Pipe blocks writes until the peer reads, so yamux.Open times out
-	// when the peer does not read all of its first frame.
-	cfg := httprelay.YamuxConfig()
-	cfg.EnableKeepAlive = false
-	cfg.ConnectionWriteTimeout = time.Second
-	sess, peer := newPipeSession(t, cfg)
-
-	// The user client gives up as soon as the stream is being opened.
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		if _, err := peer.Read(make([]byte, 1)); err == nil {
-			cancel()
-		}
-	})
-	t.Cleanup(func() {
-		_ = peer.Close() // unblock peer.Read on teardown
-		wg.Wait()
-	})
-
-	s := newTunnelServer(Config{})
-	rw := httptest.NewRecorder()
-	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/client/bot/slow", nil)
-	s.proxyRequest(ctx, rw, req, backendContext{ServerName: "bot", Path: "/slow"}, sess)
-	if rw.Code != http.StatusBadGateway {
-		t.Errorf("proxyRequest(%q) status = %d, want %d", "/client/bot/slow", rw.Code, http.StatusBadGateway)
-	}
-	// A request that ignores the cancellation ends only when the stream
-	// cannot be opened, which closes the session first.
-	if sess.IsClosed() {
-		t.Error("sess.IsClosed() = true when proxyRequest() returned, want false")
-	}
-
-	// The transport still waits for the stream after the request has ended,
-	// and closes the session when the stream cannot be opened.
-	select {
-	case <-sess.CloseChan():
-	case <-time.After(5 * time.Second):
-		t.Error("relay client session still open 5s after the stream could not be opened")
-	}
-}
-
-func TestTunnelGoAwayKeepsOpenRequests(t *testing.T) {
-	s, addr, _ := startTunnelServer(t.Context(), t)
-	backendGotRequest := make(chan struct{})
-	finish := make(chan struct{})
-	sess := connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/open" {
-			close(backendGotRequest)
-			select {
-			case <-finish:
-			case <-r.Context().Done():
-				return
-			}
-		}
-		_, _ = io.WriteString(w, "done") // client checks response body
-	}))
-
-	hc := newHTTPClient(t)
-	openURL := fmt.Sprintf("http://%s/client/bot/open", addr)
-	reqCtx, cancelReq := context.WithCancel(t.Context())
-	result := make(chan httpResult, 1)
-	var reqWG sync.WaitGroup
-	reqWG.Go(func() { result <- doGET(reqCtx, hc, openURL, nil) })
-	t.Cleanup(func() {
-		cancelReq()
-		reqWG.Wait()
-	})
-
-	select {
-	case <-backendGotRequest:
-	case got := <-result:
-		t.Fatalf("GET %q ended with %+v before reaching the backend", openURL, got)
-	}
-
-	// A relay client that shuts down takes no new requests and lets the open
-	// ones finish. The relay server has seen the GoAway when it answers the
-	// ping, as it reads the tunnel in order.
-	if err := sess.GoAway(); err != nil {
-		t.Fatalf("GoAway() failed: %v", err)
-	}
-	if _, err := sess.Ping(); err != nil {
-		t.Fatalf("Ping() failed: %v", err)
-	}
-
-	newURL := fmt.Sprintf("http://%s/client/bot/new", addr)
-	if got := doGET(t.Context(), hc, newURL, nil); got.err != nil || got.status != http.StatusBadGateway {
-		t.Errorf("GET %q after GoAway = %+v, want status %d", newURL, got, http.StatusBadGateway)
-	}
-	if s.HasTunnel("bot") {
-		t.Errorf("HasTunnel(%q) = true after a request failed with GoAway, want false", "bot")
-	}
-
-	close(finish)
-	if got := <-result; got.err != nil || got.status != http.StatusOK || got.body != "done" {
-		t.Errorf("GET %q open at GoAway = %+v, want status %d body %q", openURL, got, http.StatusOK, "done")
 	}
 }
 
@@ -934,44 +813,62 @@ func TestTunnelWaitTimeoutFallsThroughToPolling(t *testing.T) {
 	}
 }
 
-func TestTunnelReapSeen(t *testing.T) {
+func TestTunnelWaitEndsAfterDisconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTunnelServer(Config{TunnelWaitTimeout: 10 * time.Second})
+		sess := new(yamux.Session) // only registered, never used
+		s.registerSession("bot", sess)
+		s.unregisterSession("bot", sess)
+		time.Sleep(4 * time.Second)
+
+		// Requests wait until 10s after the disconnect, no matter when they
+		// arrive, and later ones do not wait at all.
+		for _, want := range []time.Duration{6 * time.Second, 0} {
+			start := time.Now()
+			if got, err := s.waitForSession(t.Context(), "bot"); got != nil || err != nil {
+				t.Errorf("waitForSession(%q) = (%p, %v), want (nil, nil)", "bot", got, err)
+			}
+			if waited := time.Since(start); waited != want {
+				t.Errorf("waitForSession(%q) waited %v, want %v", "bot", waited, want)
+			}
+		}
+	})
+}
+
+func TestTunnelReapDisconnected(t *testing.T) {
 	s := newTunnelServer(Config{TunnelWaitTimeout: 5 * time.Second})
 	activeSess, _ := newPipeSession(t, nil)
 	disconnectedSess, _ := newPipeSession(t, nil)
-	if !s.registerSession("active", activeSess) {
-		t.Fatalf("registerSession(%q) = false, want true", "active")
-	}
-	if !s.registerSession("disconnected", disconnectedSess) {
-		t.Fatalf("registerSession(%q) = false, want true", "disconnected")
-	}
+	s.registerSession("active", activeSess)
+	s.registerSession("disconnected", disconnectedSess)
 	s.unregisterSession("disconnected", disconnectedSess)
 
 	assertWaits := func(server, when string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
-		if got, err := s.acquireOrWaitSession(ctx, server); got != nil || !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("acquireOrWaitSession(%q) %s = (%p, %v), want (nil, %v)", server, when, got, err, context.DeadlineExceeded)
+		if got, err := s.waitForSession(ctx, server); got != nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("waitForSession(%q) %s = (%p, %v), want (nil, %v)", server, when, got, err, context.DeadlineExceeded)
 		}
 	}
 
-	// Cutoff before last activity keeps the disconnected client eligible to wait.
-	s.reapSeen(time.Now().Add(-time.Minute))
-	assertWaits("disconnected", "after past cutoff")
+	// Reaping within the wait timeout keeps the disconnected client eligible to wait.
+	s.reapDisconnected(time.Now())
+	assertWaits("disconnected", "after early reap")
 
-	// Cutoff after last activity reaps the disconnected client, but keeps the active one.
-	s.reapSeen(time.Now().Add(time.Minute))
+	// Reaping after the wait timeout forgets the disconnected client, but keeps the active one.
+	s.reapDisconnected(time.Now().Add(time.Minute))
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	if got, err := s.acquireOrWaitSession(ctx, "disconnected"); got != nil || err != nil || ctx.Err() != nil {
-		t.Errorf("acquireOrWaitSession(%q) after future cutoff = (%p, %v, ctx=%v), want immediate (nil, nil)", "disconnected", got, err, ctx.Err())
+	if got, err := s.waitForSession(ctx, "disconnected"); got != nil || err != nil || ctx.Err() != nil {
+		t.Errorf("waitForSession(%q) after late reap = (%p, %v, ctx=%v), want immediate (nil, nil)", "disconnected", got, err, ctx.Err())
 	}
 
 	// If the active session closes before unregisterSession runs, it still waits.
 	if err := activeSess.Close(); err != nil {
 		t.Fatalf("activeSess.Close() failed: %v", err)
 	}
-	assertWaits("active", "after reapSeen while active")
+	assertWaits("active", "after reapDisconnected while active")
 }
 
 func TestTunnelPollingClientStillWorksDuringDrain(t *testing.T) {
