@@ -15,14 +15,19 @@
 package telemetry
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -402,5 +407,68 @@ func TestInitTracerProvider_ExplicitAttributesOverrideEnv(t *testing.T) {
 		if got := val.AsString(); got != tc.want {
 			t.Errorf("resource[%q] = %q, want %q", tc.key, got, tc.want)
 		}
+	}
+}
+
+type fakeDetector struct {
+	res *resource.Resource
+	err error
+}
+
+func (d fakeDetector) Detect(context.Context) (*resource.Resource, error) {
+	return d.res, d.err
+}
+
+func TestInitTracerProvider_ResourceErrorLogLevel(t *testing.T) {
+	const otherSchemaURL = "https://opentelemetry.io/schemas/0.0.1"
+	attr := attribute.String("cloud.provider", "gcp")
+
+	tests := []struct {
+		name     string
+		detector fakeDetector
+		want     string
+	}{
+		{
+			name:     "schema_conflict",
+			detector: fakeDetector{res: resource.NewWithAttributes(otherSchemaURL, attr)},
+			want:     "level=DEBUG",
+		},
+		{
+			name:     "partial_resource",
+			detector: fakeDetector{res: resource.NewSchemaless(attr), err: resource.ErrPartialResource},
+			want:     "level=WARN",
+		},
+		{
+			name:     "schema_conflict_and_partial_resource",
+			detector: fakeDetector{res: resource.NewWithAttributes(otherSchemaURL, attr), err: resource.ErrPartialResource},
+			want:     "level=WARN",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			prevTP := otel.GetTracerProvider()
+			prevLogger := slog.Default()
+			t.Cleanup(func() {
+				otel.SetTracerProvider(prevTP)
+				slog.SetDefault(prevLogger)
+			})
+			var logs bytes.Buffer
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+
+			exporter := tracetest.NewInMemoryExporter()
+			tp := initTracerProvider(t.Context(), exporter, "test-service", 1.0, []resource.Detector{tc.detector})
+			_, span := tp.Tracer("test").Start(t.Context(), "test-span")
+			span.End()
+			if err := tp.ForceFlush(t.Context()); err != nil {
+				t.Fatalf("ForceFlush() failed: %v", err)
+			}
+
+			if got := logs.String(); !strings.Contains(got, tc.want) {
+				t.Errorf("logs = %q, want substring %q", got, tc.want)
+			}
+			if got, ok := exporter.GetSpans()[0].Resource.Set().Value(attr.Key); !ok || got != attr.Value {
+				t.Errorf("resource[%q] = %v, want %v", attr.Key, got, attr.Value)
+			}
+		})
 	}
 }

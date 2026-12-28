@@ -18,6 +18,7 @@ package telemetry
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -201,7 +202,13 @@ func initTracerProvider(ctx context.Context, exporter sdktrace.SpanExporter, ser
 	res, err := resource.New(ctx, resOpts...)
 	if err != nil {
 		// resource.New returns a partial resource on failure.
-		slog.WarnContext(ctx, "Failed to create telemetry resource", slog.String("error", err.Error()))
+		level := slog.LevelWarn
+		if errors.Is(err, resource.ErrSchemaURLConflict) && !errors.Is(err, resource.ErrPartialResource) {
+			// Detectors use different semconv versions. The resource has all
+			// attributes and only lacks the schema URL.
+			level = slog.LevelDebug
+		}
+		slog.Log(ctx, level, "Failed to create telemetry resource", slog.String("error", err.Error()))
 	}
 
 	tp := sdktrace.NewTracerProvider(
