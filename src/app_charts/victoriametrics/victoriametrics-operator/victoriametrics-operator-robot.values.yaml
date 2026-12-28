@@ -48,3 +48,13 @@ coreDns:
   enabled: false
 kubeProxy:
   enabled: false
+kubelet:
+  enabled: false
+kubeApiServer:
+  enabled: false
+defaultRules:
+  enabled: false
+defaultDashboards:
+  enabled: false
+syncJob:
+  enabled: false
