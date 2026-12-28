@@ -41,7 +41,6 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
-	"go.opentelemetry.io/otel/semconv/v1.43.0/httpconv"
 )
 
 var (
@@ -61,11 +60,11 @@ var (
 	pprofPort     = flag.Int("pprof_port", 0, "If non-zero, serves pprof endpoints on this port.")
 	shutdownDelay = flag.Duration("shutdown_delay", 2*time.Second,
 		"How long to keep accepting HTTP requests after SIGTERM, so that load balancers can stop sending new ones. With --enable_tunnel, /server/ws returns 503 meanwhile.")
-	enableTunnel      = flag.Bool("enable_tunnel", false, "Accept WebSocket yamux tunnels from relay clients. If false, relay clients fall back to HTTP polling.")
-	tunnelMaxAge      = flag.Duration("tunnel_max_age", time.Hour,
+	enableTunnel = flag.Bool("enable_tunnel", false, "Accept WebSocket yamux tunnels from relay clients. If false, relay clients fall back to HTTP polling.")
+	tunnelMaxAge = flag.Duration("tunnel_max_age", time.Hour,
 		"Maximum age of a WebSocket tunnel before the server closes it. Advertised in the handshake response so relay clients rotate before it expires (<= 0 disables the limit).")
 	tunnelWaitTimeout = flag.Duration("tunnel_wait_timeout", 10*time.Second,
-		"How long caller requests wait for a WebSocket tunnel to connect on relay-client startup or reconnect (<= 0 disables waiting).")
+		"How long requests wait for a WebSocket tunnel after the relay client lost its tunnel or the relay server started (<= 0 disables waiting).")
 	tunnelStartupWaitWindow = flag.Duration("tunnel_startup_wait_window", 30*time.Second,
 		"How long after server start a fresh server waits for never-seen relay clients when --tunnel_wait_timeout > 0 (<= 0 disables startup waiting).")
 
@@ -150,15 +149,9 @@ func newMeterProvider(ctx context.Context) (*sdkmetric.MeterProvider, error) {
 	return sdkmetric.NewMeterProvider(
 		sdkmetric.WithReader(exporter),
 		sdkmetric.WithResource(res),
-		sdkmetric.WithView(
-			sdkmetric.NewView(
-				sdkmetric.Instrument{Name: httpconv.ServerRequestBodySize{}.Name()},
-				sdkmetric.Stream{Aggregation: sdkmetric.AggregationExplicitBucketHistogram{Boundaries: bodySizeBoundaries}},
-			),
-			sdkmetric.NewView(
-				sdkmetric.Instrument{Name: httpconv.ServerResponseBodySize{}.Name()},
-				sdkmetric.Stream{Aggregation: sdkmetric.AggregationExplicitBucketHistogram{Boundaries: bodySizeBoundaries}},
-			),
-		),
+		sdkmetric.WithView(sdkmetric.NewView(
+			sdkmetric.Instrument{Name: "http.server.*.body.size"},
+			sdkmetric.Stream{Aggregation: sdkmetric.AggregationExplicitBucketHistogram{Boundaries: bodySizeBoundaries}},
+		)),
 	), nil
 }

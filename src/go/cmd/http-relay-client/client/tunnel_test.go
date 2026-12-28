@@ -853,10 +853,6 @@ func TestRotateDelay(t *testing.T) {
 	if len(seen) < 2 {
 		t.Errorf("rotateDelay(%v) produced only %d distinct value across 100 samples, want jitter", maxAge, len(seen))
 	}
-
-	if got := rotateDelay(time.Nanosecond); got != time.Nanosecond {
-		t.Errorf("rotateDelay(1ns) = %v, want 1ns", got)
-	}
 }
 
 func TestTunnelClientConnectParsesMaxAge(t *testing.T) {

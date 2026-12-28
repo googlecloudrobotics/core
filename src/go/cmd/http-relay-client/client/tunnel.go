@@ -68,7 +68,6 @@ type authTokenContextKey struct{}
 // tunnelClient keeps a WebSocket tunnel to the relay server open and serves the
 // requests that the relay server sends over it.
 type tunnelClient struct {
-	// config holds the relay client configuration.
 	config ClientConfig
 	// remote dials the WebSocket tunnel to the relay server. It must speak
 	// HTTP/1.1.
@@ -135,38 +134,11 @@ func newTunnelClient(cfg ClientConfig, remote *http.Client, localTransport http.
 	}
 }
 
-// rotateDelay returns when to proactively dial a replacement tunnel before
-// maxAge expires: 80% of maxAge with up to 10% of maxAge downward jitter
-// (in [0.7, 0.8] * maxAge), spreading fleet reconnects across a window.
+// rotateDelay returns when to dial a replacement for a tunnel that the server
+// closes after maxAge: at a random point in [0.7, 0.8] * maxAge, so that relay
+// clients that connected together do not reconnect together.
 func rotateDelay(maxAge time.Duration) time.Duration {
-	target := (maxAge / 5) * 4
-	if target <= 0 {
-		return maxAge
-	}
-	if jitter := maxAge / 10; jitter > 0 {
-		return target - rand.N(jitter)
-	}
-	return target
-}
-
-// waitForRotation blocks until serveErr receives, ctx is cancelled, or the
-// proactive rotation delay for maxAge elapses. It reports (true, nil) when it
-// is time to dial a replacement tunnel, and (false, err) otherwise.
-func waitForRotation(ctx context.Context, serveErr <-chan error, maxAge time.Duration) (bool, error) {
-	var rotateC <-chan time.Time
-	if maxAge > 0 {
-		timer := time.NewTimer(rotateDelay(maxAge))
-		defer timer.Stop()
-		rotateC = timer.C
-	}
-	select {
-	case err := <-serveErr:
-		return false, err
-	case <-ctx.Done():
-		return false, nil
-	case <-rotateC:
-		return true, nil
-	}
+	return maxAge/10*7 + rand.N(maxAge/10+1)
 }
 
 // run keeps the tunnel open until ctx is done, proactively rotating to a fresh
@@ -182,7 +154,7 @@ func (c *tunnelClient) run(ctx context.Context) {
 	defer wg.Wait()
 	var activeSessions atomic.Int32
 
-	var warned bool
+	var warned string // last failure message logged at Warn
 	for ctx.Err() == nil {
 		sess, maxAge, err := c.connect(ctx)
 		if err != nil {
@@ -193,27 +165,18 @@ func (c *tunnelClient) run(ctx context.Context) {
 
 			// A 404 means tunneling is disabled via flag or the relay server predates tunnel
 			// support, so log it at debug without suppressing a later warning.
-			// Other failures warn only once until a tunnel connects.
-			level := slog.LevelDebug
-			if !errors.Is(err, errTunnelNotFound) && !warned {
-				level = slog.LevelWarn
-				warned = true
-			}
+			// Other failures warn only once per message until a tunnel connects.
+			msg := "No WebSocket tunnel to relay server"
 			if activeSessions.Load() > 0 {
-				slog.Log(ctx, level, "Failed to rotate WebSocket tunnel, keeping existing tunnel",
-					slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
-			} else if c.config.NumPendingRequests > 0 {
-				slog.Log(ctx, level, "No WebSocket tunnel to relay server, requests use polling",
-					slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
-			} else {
-				slog.Log(ctx, level, "No WebSocket tunnel to relay server",
-					slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
+				msg = "Failed to replace WebSocket tunnel, older tunnel still open"
 			}
-
-			select {
-			case <-ctx.Done():
-			case <-time.After(delay):
+			level := slog.LevelDebug
+			if !errors.Is(err, errTunnelNotFound) && msg != warned {
+				level, warned = slog.LevelWarn, msg
 			}
+			slog.Log(ctx, level, msg, slog.String("ServerName", c.config.ServerName),
+				slog.Bool("Polling", c.config.NumPendingRequests > 0), slog.Duration("RetryIn", delay), ilog.Err(err))
+			sleep(ctx, delay)
 			continue
 		}
 
@@ -222,7 +185,7 @@ func (c *tunnelClient) run(ctx context.Context) {
 		} else {
 			slog.InfoContext(ctx, "Connected to relay server over WebSocket", slog.String("ServerName", c.config.ServerName))
 		}
-		warned = false
+		warned = ""
 		connectedAt := time.Now()
 
 		// Serve in the background so rotation can dial the next tunnel while
@@ -242,30 +205,37 @@ func (c *tunnelClient) run(ctx context.Context) {
 			serveErr <- err
 		})
 
-		rotated, err := waitForRotation(ctx, serveErr, maxAge)
-		if rotated {
+		var rotate <-chan time.Time
+		if maxAge > 0 {
+			rotate = time.After(rotateDelay(maxAge))
+		}
+		select {
+		case <-rotate:
 			reconnectBackoff.Reset()
 			continue
+		case err = <-serveErr:
 		}
 		if ctx.Err() != nil {
 			return
 		}
 
+		var delay time.Duration
 		if time.Since(connectedAt) >= tunnelResetBackoffAfter {
 			reconnectBackoff.Reset()
-			slog.WarnContext(ctx, "WebSocket tunnel closed, reconnecting immediately",
-				slog.String("ServerName", c.config.ServerName), ilog.Err(err))
-			continue
+		} else {
+			delay = reconnectBackoff.NextBackOff()
 		}
+		slog.WarnContext(ctx, "WebSocket tunnel closed, reconnecting",
+			slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), slog.Any("Error", err))
+		sleep(ctx, delay)
+	}
+}
 
-		delay := reconnectBackoff.NextBackOff()
-		slog.WarnContext(ctx, "WebSocket tunnel closed shortly after connecting, backing off",
-			slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
-
-		select {
-		case <-ctx.Done():
-		case <-time.After(delay):
-		}
+// sleep waits for d or until ctx is done.
+func sleep(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
 	}
 }
 
@@ -311,11 +281,8 @@ func (c *tunnelClient) connect(ctx context.Context) (*yamux.Session, time.Durati
 
 	maxAge := parseTunnelMaxAge(ctx, c.config.ServerName, resp.Header.Get(httprelay.TunnelMaxAgeHeader))
 
-	// Decouple websocket.NetConn from ctx: cancelling a NetConn context closes
-	// the underlying TCP connection abruptly without a WebSocket close frame.
-	// Keeping it uncancelled lets serve call sess.Close() when ctx is
-	// cancelled, which sends a normal close frame before tearing down the
-	// connection.
+	// Cancelling the context of a NetConn closes the connection. Only
+	// sess.Close should do that, which serve calls when ctx is done.
 	conn := websocket.NetConn(context.WithoutCancel(ctx), ws, websocket.MessageBinary)
 
 	// The relay client is the yamux server because the relay server opens
@@ -359,29 +326,18 @@ func (c *tunnelClient) serve(ctx context.Context, sess *yamux.Session) error {
 		},
 	}
 
-	var serveErr error
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		// Returns when the session is closed.
-		serveErr = srv.Serve(sess)
-	}()
-
-	select {
-	case <-done:
-	case <-ctx.Done():
-	}
-
-	if err := sess.Close(); err != nil {
-		slog.WarnContext(ctx, "Session close error", slog.String("ServerName", c.config.ServerName), ilog.Err(err))
-	}
-	cancelReqs()
-
-	<-done
+	stop := context.AfterFunc(ctx, func() {
+		if err := sess.Close(); err != nil {
+			slog.WarnContext(ctx, "Session close error", slog.String("ServerName", c.config.ServerName), ilog.Err(err))
+		}
+	})
+	defer stop()
+	// Serve returns when the session is closed, and always closes it.
+	err := srv.Serve(sess)
 	if ctx.Err() != nil {
 		return nil
 	}
-	return fmt.Errorf("serving tunnel session: %w", serveErr)
+	return fmt.Errorf("serving tunnel session: %w", err)
 }
 
 // newTunnelHTTPClient returns an HTTP client for dialing the tunnel. It clones

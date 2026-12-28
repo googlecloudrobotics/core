@@ -108,6 +108,14 @@ The relay-client keeps polling as well. For each request, the relay-server uses
 the tunnel if the backend has one and polling otherwise, so relay-clients and
 relay-servers with and without the tunnel work together.
 
+Before it uses polling, the relay-server waits for a tunnel in two cases:
+
+- The relay-client lost its tunnel less than `--tunnel_wait_timeout` ago.
+  Requests wait until that time is over.
+- The relay-server started less than `--tunnel_startup_wait_window` ago, so
+  relay-clients may not have connected yet. Requests wait up to
+  `--tunnel_wait_timeout`, also for relay-clients that only poll.
+
 Polling is stateful: the relay-server keeps each request and its response in
 memory, and the relay-client fetches and delivers them in separate HTTP
 requests that it sends again when they fail. The tunnel is a pipe: what is in
@@ -119,6 +127,13 @@ tunnel to another instance. After that it closes the tunnels, which cuts off
 the requests that are still open on them. Requests that are open with polling
 fail as well: the relay-client cannot deliver their responses anymore once the
 relay-server has stopped accepting connections.
+
+The relay-server closes each tunnel after `--tunnel_max_age`, which cuts off the
+requests that are still open on it. Relay-clients open the next tunnel after 70
+to 80% of that time, and new requests use it from then on. A request that starts
+just before that gets only the remaining 20 to 30%: 12 to 18 minutes with the
+default of 1h. Increase `--tunnel_max_age` if long requests such as
+`kubectl logs -f` or `kubectl exec` need more time.
 
 Proxies between relay-client and relay-server must allow WebSocket upgrades on
 `/server/ws` and connections that stay open. A proxy that limits the lifetime
@@ -160,8 +175,10 @@ With `--enable_tunnel`, streaming gRPC (server, client, and interactive bidirect
 - `--port`: Port number to listen on (default: 80).
 - `--block_size`: Size of i/o buffer in bytes (default: 10240).
 - `--inactive_request_timeout`: Timeout for inactive requests (default: 60s). In particular, this sets a limit on how long the backend can wait before writing headers and the response status.
-- `--shutdown_delay`: How long to keep accepting HTTP requests after SIGTERM, so that load balancers can stop sending new ones (default: 2s). With `--enable_tunnel`, `/server/ws` returns `503` meanwhile.
+- `--shutdown_delay`: How long to keep accepting HTTP requests after SIGTERM, so that load balancers can stop sending new ones (default: 2s). With `--enable_tunnel`, `/server/ws` returns `503` meanwhile. The delay comes on top of the 20s that open requests get to finish, so keep the sum below the pod's `terminationGracePeriodSeconds` (30s by default).
 - `--enable_tunnel`: Accept WebSocket tunnels from relay clients (default: false). If false, relay clients fall back to polling. See [WebSocket tunnel](#websocket-tunnel).
+- `--tunnel_wait_timeout`: How long requests wait for a WebSocket tunnel after the relay-client lost its tunnel or the relay-server started (default: 10s; `<= 0` disables waiting).
+- `--tunnel_startup_wait_window`: How long after the relay-server started requests wait for relay-clients that have not opened a tunnel yet (default: 30s; `<= 0` disables waiting on startup).
 - `--tunnel_max_age`: Maximum age of a WebSocket tunnel before the server closes it (default: 1h; `<= 0` disables the limit). Advertised on the handshake response so relay clients rotate before it expires.
 
 ## Configuration

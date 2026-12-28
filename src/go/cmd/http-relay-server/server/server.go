@@ -58,8 +58,9 @@ const (
 	otelScopeName = "github.com/googlecloudrobotics/core/src/go/cmd/http-relay-server/server"
 	clientPrefix  = "/client/"
 	// Time to wait for requests to complete before calling panic(). This should
-	// be less that the kubelet's timeout (30s by default) so that we can print
-	// a stack trace and debug what is still running.
+	// plus ShutdownDelay should be less than the kubelet's timeout (30s by
+	// default) so that we can print a stack trace and debug what is still
+	// running.
 	cleanShutdownTimeout = 20 * time.Second
 	// Print more detailed logs when enabled.
 	debugLogs = false
@@ -429,7 +430,7 @@ func (s *Server) userClientRequest(w http.ResponseWriter, r *http.Request) {
 
 	labeler, _ := otelhttp.LabelerFromContext(r.Context())
 	if s.conf.EnableTunnel {
-		sess, err := s.tunnel.acquireOrWaitSession(ctx, backendCtx.ServerName)
+		sess, err := s.tunnel.waitForSession(ctx, backendCtx.ServerName)
 		if err != nil {
 			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 			return
@@ -740,9 +741,8 @@ func (s *Server) StartReaper(ctx context.Context) {
 		case t := <-ticker.C:
 			s.b.ReapInactiveRequests(t.Add(-1 * s.conf.InactiveRequestTimeout))
 			// Reap backends that have been inactive for InactiveBackendTimeout.
-			cutoff := t.Add(-s.conf.InactiveBackendTimeout)
-			s.b.ReapInactiveBackends(cutoff)
-			s.tunnel.reapSeen(cutoff)
+			s.b.ReapInactiveBackends(t.Add(-s.conf.InactiveBackendTimeout))
+			s.tunnel.reapDisconnected(t)
 		}
 	}
 }
