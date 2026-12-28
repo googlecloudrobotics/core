@@ -20,7 +20,6 @@ go_library(
 go_binary(
     name = "gcr-credential-refresher-app",
     embed = [":go_default_library"],
-    pure = "on",
     visibility = ["//visibility:private"],
 )
 

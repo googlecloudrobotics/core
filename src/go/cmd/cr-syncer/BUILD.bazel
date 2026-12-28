@@ -79,7 +79,6 @@ go_test(
 go_binary(
     name = "cr-syncer-app",
     embed = [":go_default_library"],
-    pure = "on",
     visibility = ["//visibility:private"],
 )
 

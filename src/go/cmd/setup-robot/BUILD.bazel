@@ -73,7 +73,6 @@ image_manifest(
 go_binary(
     name = "setup-robot-app",
     embed = [":go_default_library"],
-    pure = "on",
     visibility = ["//visibility:private"],
 )
 

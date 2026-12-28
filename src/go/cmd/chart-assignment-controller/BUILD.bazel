@@ -32,7 +32,6 @@ go_library(
 go_binary(
     name = "chart-assignment-controller-app",
     embed = [":go_default_library"],
-    pure = "on",
 )
 
 image_layer(

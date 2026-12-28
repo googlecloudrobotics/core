@@ -52,7 +52,6 @@ go_test(
 go_binary(
     name = "metadata-server-app",
     embed = [":go_default_library"],
-    pure = "on",
     visibility = ["//visibility:private"],
 )
 
