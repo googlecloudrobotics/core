@@ -791,8 +791,8 @@
         },
         {
           "importpath": "go.opentelemetry.io/contrib/detectors/gcp",
-          "sha256": "42ab4916735f54a125251392565f46170a69fc5c9ba91f07eb88a6de3483c60a",
-          "version": "v1.47.0"
+          "sha256": "7d3c36675ebb804b1d6c42dadd71f5581a5b43f1f0f2514f69c2281a83a75270",
+          "version": "v1.48.0"
         },
         {
           "importpath": "go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc",
