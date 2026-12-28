@@ -400,6 +400,99 @@ vmagentCentral:
 	}
 }
 
+func TestVmagentStreamAggr(t *testing.T) {
+	t.Parallel()
+
+	t.Run("hpa_with_shard_by_labels", func(t *testing.T) {
+		t.Parallel()
+		docs := cloudChart.RenderOK(t, `
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+      metrics:
+        - type: Resource
+          resource:
+            name: cpu
+            target:
+              type: Utilization
+              averageUtilization: 75
+    extraArgs:
+      promscrape.cluster.shardByLabels: "job,namespace,node"
+    inlineRelabelConfig:
+      - sourceLabels: [__name__]
+        regex: "prober_probe_.*"
+        action: drop
+    streamAggrConfig:
+      dropInput: false
+      keepInput: false
+      enableWindows: true
+      rules:
+        - match: 'envoy_cluster_upstream_rq_total'
+          interval: 30s
+          without: [pod, instance]
+          outputs: [total_prometheus]
+          keep_metric_names: true
+`)
+		vmagent := charttest.FindDoc(t, docs, "VMAgent", "vmc")
+		extraArgs := charttest.MustStringMap(t, vmagent.Object, "spec", "extraArgs")
+		if got, want := extraArgs["promscrape.cluster.shardByLabels"], "job,namespace,node"; got != want {
+			t.Errorf("VMAgent/vmc shardByLabels = %q, want %q", got, want)
+		}
+		relabel := charttest.MustSlice(t, vmagent.Object, "spec", "inlineRelabelConfig")
+		relabel0, ok := relabel[0].(map[string]any)
+		if !ok {
+			t.Fatalf("inlineRelabelConfig[0] unexpected type %T", relabel[0])
+		}
+		if got, want := charttest.MustString(t, relabel0, "regex"), "prober_probe_.*"; got != want {
+			t.Errorf("VMAgent/vmc inlineRelabelConfig[0].regex = %q, want %q", got, want)
+		}
+		if got := charttest.MustBool(t, vmagent.Object, "spec", "streamAggrConfig", "enableWindows"); !got {
+			t.Errorf("VMAgent/vmc streamAggrConfig.enableWindows = %v, want true", got)
+		}
+		rules := charttest.MustSlice(t, vmagent.Object, "spec", "streamAggrConfig", "rules")
+		rule0, ok := rules[0].(map[string]any)
+		if !ok {
+			t.Fatalf("streamAggrConfig.rules[0] unexpected type %T", rules[0])
+		}
+		var outputs []string
+		for _, o := range charttest.MustSlice(t, rule0, "outputs") {
+			if s, ok := o.(string); ok {
+				outputs = append(outputs, s)
+			}
+		}
+		if !slices.Contains(outputs, "total_prometheus") {
+			t.Errorf("VMAgent/vmc streamAggrConfig.rules[0].outputs = %v, want total_prometheus", outputs)
+		}
+	})
+
+	t.Run("single_shard_without_shard_by_labels", func(t *testing.T) {
+		t.Parallel()
+		docs := cloudChart.RenderOK(t, `
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    streamAggrConfig:
+      dropInput: false
+      keepInput: false
+      rules:
+        - match: 'envoy_cluster_upstream_rq_total'
+          interval: 30s
+          without: [pod, instance]
+          outputs: [total_prometheus]
+`)
+		vmagent := charttest.FindDoc(t, docs, "VMAgent", "vmc")
+		rules := charttest.MustSlice(t, vmagent.Object, "spec", "streamAggrConfig", "rules")
+		if len(rules) != 1 {
+			t.Errorf("VMAgent/vmc streamAggrConfig.rules len = %d, want 1", len(rules))
+		}
+	})
+}
+
 func TestValidationGuardrails(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -672,6 +765,111 @@ vmagent:
       minAvailable: 1
 `,
 			wantErr: "vmagent.spec.podDisruptionBudget cannot be used on sharded/HPA vmagent-vmc",
+		},
+		{
+			name: "bad-vmagent-hpa-stream-no-shard-by",
+			values: `
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+    streamAggrConfig:
+      rules:
+        - match: 'foo'
+          interval: 30s
+          outputs: [total_prometheus]
+`,
+			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
+		},
+		{
+			name: "bad-vmagent-hpa-stream-arg",
+			values: `
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+    extraArgs:
+      remoteWrite.streamAggr.config: /etc/aggr.yaml
+`,
+			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
+		},
+		{
+			name: "bad-vmagent-hpa-stream-rw",
+			values: `
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+    remoteWrite:
+      - url: https://example.com/write
+        streamAggrConfig:
+          rules:
+            - match: 'foo'
+              interval: 30s
+              outputs: [total_prometheus]
+`,
+			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
+		},
+		{
+			name: "bad-vmagent-hpa-stream-additional-rw",
+			values: `
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    hpa:
+      minReplicas: 1
+      maxReplicas: 4
+  additionalRemoteWrites:
+    - url: https://example.com/write
+      streamAggrConfig:
+        rules:
+          - match: 'foo'
+            interval: 30s
+            outputs: [total_prometheus]
+`,
+			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
+		},
+		{
+			name: "bad-vmagent-shards-stream-no-shard-by",
+			values: `
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    shardCount: 2
+    streamAggrConfig:
+      rules:
+        - match: 'foo'
+          interval: 30s
+          outputs: [total_prometheus]
+`,
+			wantErr: `requires vmagent.spec.extraArgs["promscrape.cluster.shardByLabels"]`,
+		},
+		{
+			name: "bad-vmagent-replicas-stream",
+			values: `
+domain: example.com
+project: test-project
+vmagent:
+  spec:
+    replicaCount: 2
+    streamAggrConfig:
+      rules:
+        - match: 'foo'
+          interval: 30s
+          outputs: [total_prometheus]
+`,
+			wantErr: "vmagent stream aggregation cannot be used with vmagent.spec.replicaCount > 1",
 		},
 		{
 			name: "bad-central-hpa-pdb-min1",
