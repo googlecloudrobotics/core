@@ -43,6 +43,7 @@ go_test(
         "@io_opentelemetry_go_otel_sdk//trace:go_default_library",
         "@io_opentelemetry_go_otel_sdk//trace/tracetest:go_default_library",
         "@io_opentelemetry_go_otel_trace//:go_default_library",
+        "@org_golang_google_grpc//test/bufconn:go_default_library",
         "@org_golang_google_protobuf//proto:go_default_library",
     ],
 )

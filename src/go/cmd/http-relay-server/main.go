@@ -32,6 +32,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/googlecloudrobotics/core/src/go/cmd/http-relay-server/server"
 	"github.com/googlecloudrobotics/core/src/go/pkg/telemetry"
@@ -52,7 +53,9 @@ var (
 		"Timeout for inactive requests. In particular, this sets a limit on how long the backend can wait before writing headers and the response status.")
 	inactiveBackendTimeout = flag.Duration("inactive_backend_timeout", server.DefaultInactiveBackendTimeout,
 		"Timeout for inactive backends. Backends (robots) that have not shown any activity for this duration will be cleaned up along with their metrics.")
-	pprofPort = flag.Int("pprof_port", 0, "If non-zero, serves pprof endpoints on this port.")
+	pprofPort     = flag.Int("pprof_port", 0, "If non-zero, serves pprof endpoints on this port.")
+	shutdownDelay = flag.Duration("shutdown_delay", 2*time.Second,
+		"How long to keep accepting HTTP requests after SIGTERM, so that load balancers can stop sending new ones.")
 )
 
 func main() {
@@ -89,6 +92,7 @@ func main() {
 		BlockSize:              *blockSize,
 		InactiveRequestTimeout: *inactiveRequestTimeout,
 		InactiveBackendTimeout: *inactiveBackendTimeout,
+		ShutdownDelay:          *shutdownDelay,
 	})
 	server.Start(ctx)
 }
