@@ -65,7 +65,6 @@ type authTokenContextKey struct{}
 // tunnelClient keeps a WebSocket tunnel to the relay server open and serves the
 // requests that the relay server sends over it.
 type tunnelClient struct {
-	// config holds the relay client configuration.
 	config ClientConfig
 	// remote dials the WebSocket tunnel to the relay server. It must speak
 	// HTTP/1.1.
@@ -223,11 +222,8 @@ func (c *tunnelClient) connect(ctx context.Context) (*yamux.Session, error) {
 		return nil, err
 	}
 
-	// Decouple websocket.NetConn from ctx: cancelling a NetConn context closes
-	// the underlying TCP connection abruptly without a WebSocket close frame.
-	// Keeping it uncancelled lets serve call sess.Close() when ctx is
-	// cancelled, which sends a normal close frame before tearing down the
-	// connection.
+	// Cancelling the context of a NetConn closes the connection. Only
+	// sess.Close should do that, which serve calls when ctx is done.
 	conn := websocket.NetConn(context.WithoutCancel(ctx), ws, websocket.MessageBinary)
 
 	// The relay client is the yamux server because the relay server opens
@@ -271,29 +267,18 @@ func (c *tunnelClient) serve(ctx context.Context, sess *yamux.Session) error {
 		},
 	}
 
-	var serveErr error
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		// Returns when the session is closed.
-		serveErr = srv.Serve(sess)
-	}()
-
-	select {
-	case <-done:
-	case <-ctx.Done():
-	}
-
-	if err := sess.Close(); err != nil {
-		slog.WarnContext(ctx, "Session close error", slog.String("ServerName", c.config.ServerName), ilog.Err(err))
-	}
-	cancelReqs()
-
-	<-done
+	stop := context.AfterFunc(ctx, func() {
+		if err := sess.Close(); err != nil {
+			slog.WarnContext(ctx, "Session close error", slog.String("ServerName", c.config.ServerName), ilog.Err(err))
+		}
+	})
+	defer stop()
+	// Serve returns when the session is closed, and always closes it.
+	err := srv.Serve(sess)
 	if ctx.Err() != nil {
 		return nil
 	}
-	return fmt.Errorf("serving tunnel session: %w", serveErr)
+	return fmt.Errorf("serving tunnel session: %w", err)
 }
 
 // newTunnelHTTPClient returns an HTTP client for dialing the tunnel. It clones
