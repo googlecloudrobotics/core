@@ -1,5 +1,5 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_test")
 load("@rules_helm//helm:defs.bzl", "helm_template")
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:app.bzl", "app")
 load("//bazel:app_chart.bzl", "app_chart")
 
@@ -37,12 +37,15 @@ app(
     visibility = ["//visibility:public"],
 )
 
-sh_test(
-    name = "render_test",
+go_test(
+    name = "go_default_test",
     size = "small",
-    srcs = ["render_test.sh"],
+    srcs = ["render_test.go"],
     data = [
         ":victoriametrics-robotmetrics-robot",
         "//bazel:helm",
+    ],
+    deps = [
+        "//src/app_charts/victoriametrics/charttest:go_default_library",
     ],
 )
