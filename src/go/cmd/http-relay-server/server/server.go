@@ -58,9 +58,8 @@ const (
 	otelScopeName = "github.com/googlecloudrobotics/core/src/go/cmd/http-relay-server/server"
 	clientPrefix  = "/client/"
 	// Time to wait for requests to complete before calling panic(). This should
-	// plus ShutdownDelay should be less than the kubelet's timeout (30s by
-	// default) so that we can print a stack trace and debug what is still
-	// running.
+	// leave room for ShutdownDelay within the kubelet's timeout (30s by default)
+	// so that we can print a stack trace and debug what is still running.
 	cleanShutdownTimeout = 20 * time.Second
 	// Print more detailed logs when enabled.
 	debugLogs = false
