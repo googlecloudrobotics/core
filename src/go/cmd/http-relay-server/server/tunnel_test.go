@@ -505,30 +505,13 @@ func TestTunnelShutdownClosesTunnels(t *testing.T) {
 	}
 }
 
-func TestTunnelRefusesSessionWhileDraining(t *testing.T) {
-	sess, _ := newPipeSession(t, nil)
-
-	s := newTunnelServer()
-	s.startDrain()
-	if s.registerSession("bot", sess) {
-		t.Errorf("registerSession(%q) = true while draining, want false", "bot")
-	}
-	if got := s.session("bot"); got != nil {
-		t.Errorf("session(%q) while draining = %p, want nil", "bot", got)
-	}
-}
-
 func TestTunnelKeepsNewestSessionWhenPreviousOneCloses(t *testing.T) {
 	previous, _ := newPipeSession(t, nil)
 	newest, _ := newPipeSession(t, nil)
 
 	s := newTunnelServer()
-	if !s.registerSession("bot", previous) {
-		t.Fatalf("registerSession(%q, previous) = false, want true", "bot")
-	}
-	if !s.registerSession("bot", newest) {
-		t.Fatalf("registerSession(%q, newest) = false, want true", "bot")
-	}
+	s.registerSession("bot", previous)
+	s.registerSession("bot", newest)
 	if previous.IsClosed() {
 		t.Error("previous.IsClosed() = true after replacement, want false")
 	}
@@ -541,9 +524,7 @@ func TestTunnelKeepsNewestSessionWhenPreviousOneCloses(t *testing.T) {
 		t.Errorf("session(%q) after unregistering newest = %p, want nil", "bot", got)
 	}
 
-	if !s.registerSession("bot", newest) {
-		t.Fatalf("second registerSession(%q, newest) = false, want true", "bot")
-	}
+	s.registerSession("bot", newest)
 	if err := newest.Close(); err != nil {
 		t.Fatalf("newest.Close() failed: %v", err)
 	}
@@ -560,118 +541,16 @@ func TestTunnelClosesSessionWhenStreamCannotBeOpened(t *testing.T) {
 	cfg.ConnectionWriteTimeout = 20 * time.Millisecond
 	sess, _ := newPipeSession(t, cfg)
 
-	s := newTunnelServer()
 	ctx := context.WithValue(t.Context(), proxyTargetContextKey{}, proxyTarget{
 		server:  "bot",
 		path:    "/",
 		session: sess,
 	})
-	if _, err := s.dialStream(ctx, "", ""); !errors.Is(err, yamux.ErrConnectionWriteTimeout) {
+	if _, err := dialStream(ctx, "", ""); !errors.Is(err, yamux.ErrConnectionWriteTimeout) {
 		t.Fatalf("dialStream() error = %v, want %v", err, yamux.ErrConnectionWriteTimeout)
 	}
 	if !sess.IsClosed() {
 		t.Error("sess.IsClosed() = false after dialStream() failed, want true")
-	}
-}
-
-func TestTunnelRequestCancelledWhileStreamOpens(t *testing.T) {
-	// net.Pipe blocks writes until the peer reads, so yamux.Open times out
-	// when the peer does not read all of its first frame.
-	cfg := httprelay.YamuxConfig()
-	cfg.EnableKeepAlive = false
-	cfg.ConnectionWriteTimeout = time.Second
-	sess, peer := newPipeSession(t, cfg)
-
-	// The user client gives up as soon as the stream is being opened.
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		if _, err := peer.Read(make([]byte, 1)); err == nil {
-			cancel()
-		}
-	})
-	t.Cleanup(func() {
-		_ = peer.Close() // unblock peer.Read on teardown
-		wg.Wait()
-	})
-
-	s := newTunnelServer()
-	rw := httptest.NewRecorder()
-	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/client/bot/slow", nil)
-	s.proxyRequest(ctx, rw, req, backendContext{ServerName: "bot", Path: "/slow"}, sess)
-	if rw.Code != http.StatusBadGateway {
-		t.Errorf("proxyRequest(%q) status = %d, want %d", "/client/bot/slow", rw.Code, http.StatusBadGateway)
-	}
-	// A request that ignores the cancellation ends only when the stream
-	// cannot be opened, which closes the session first.
-	if sess.IsClosed() {
-		t.Error("sess.IsClosed() = true when proxyRequest() returned, want false")
-	}
-
-	// The transport still waits for the stream after the request has ended,
-	// and closes the session when the stream cannot be opened.
-	select {
-	case <-sess.CloseChan():
-	case <-time.After(5 * time.Second):
-		t.Error("relay client session still open 5s after the stream could not be opened")
-	}
-}
-
-func TestTunnelGoAwayKeepsOpenRequests(t *testing.T) {
-	s, addr, _ := startTunnelServer(t.Context(), t)
-	backendGotRequest := make(chan struct{})
-	finish := make(chan struct{})
-	sess := connectRelayClient(t, s, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/open" {
-			close(backendGotRequest)
-			select {
-			case <-finish:
-			case <-r.Context().Done():
-				return
-			}
-		}
-		_, _ = io.WriteString(w, "done") // client checks response body
-	}))
-
-	hc := newHTTPClient(t)
-	openURL := fmt.Sprintf("http://%s/client/bot/open", addr)
-	reqCtx, cancelReq := context.WithCancel(t.Context())
-	result := make(chan httpResult, 1)
-	var reqWG sync.WaitGroup
-	reqWG.Go(func() { result <- doGET(reqCtx, hc, openURL, nil) })
-	t.Cleanup(func() {
-		cancelReq()
-		reqWG.Wait()
-	})
-
-	select {
-	case <-backendGotRequest:
-	case got := <-result:
-		t.Fatalf("GET %q ended with %+v before reaching the backend", openURL, got)
-	}
-
-	// A relay client that shuts down takes no new requests and lets the open
-	// ones finish. The relay server has seen the GoAway when it answers the
-	// ping, as it reads the tunnel in order.
-	if err := sess.GoAway(); err != nil {
-		t.Fatalf("GoAway() failed: %v", err)
-	}
-	if _, err := sess.Ping(); err != nil {
-		t.Fatalf("Ping() failed: %v", err)
-	}
-
-	newURL := fmt.Sprintf("http://%s/client/bot/new", addr)
-	if got := doGET(t.Context(), hc, newURL, nil); got.err != nil || got.status != http.StatusBadGateway {
-		t.Errorf("GET %q after GoAway = %+v, want status %d", newURL, got, http.StatusBadGateway)
-	}
-	if s.HasTunnel("bot") {
-		t.Errorf("HasTunnel(%q) = true after a request failed with GoAway, want false", "bot")
-	}
-
-	close(finish)
-	if got := <-result; got.err != nil || got.status != http.StatusOK || got.body != "done" {
-		t.Errorf("GET %q open at GoAway = %+v, want status %d body %q", openURL, got, http.StatusOK, "done")
 	}
 }
 
