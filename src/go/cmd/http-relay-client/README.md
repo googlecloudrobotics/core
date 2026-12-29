@@ -17,7 +17,7 @@ For the complete architecture, sequence diagrams, and scalability considerations
 - `--backend_scheme`: Connection scheme (`http`, `https`) from relay client to local backend server (default: `"https"`).
 - `--backend_address`: Hostname and port of the local backend server (default: `"localhost:8080"`).
 - `--backend_path`: Optional path prefix added to backend requests (default: `""`).
-- `--preserve_host`: Preserve the `Host` header of the original request for compatibility with cross-origin checks (default: `false`).
+- `--preserve_host`: Preserve the `Host` header of the original request for compatibility with cross-origin checks (default: `true`).
 - `--relay_scheme`: Connection scheme (`http`, `https`) from relay client to the remote relay server (default: `"https"`).
 - `--relay_address`: Hostname and port of the remote relay server (default: `"localhost:8081"`).
 - `--relay_prefix`: Path prefix for the relay server endpoints (default: `""`).
