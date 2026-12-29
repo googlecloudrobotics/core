@@ -20,7 +20,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -28,6 +30,7 @@ import (
 	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -642,5 +645,51 @@ func TestHandleRequestSpanHierarchy(t *testing.T) {
 	}
 	if gotBytes != int64(len("chunk1-chunk2-chunk3")) {
 		t.Errorf("relay.bytes = %d, want %d", gotBytes, len("chunk1-chunk2-chunk3"))
+	}
+}
+
+func TestClientStartWithClientsEnableTunnel(t *testing.T) {
+	tests := []struct {
+		name         string
+		enableTunnel bool
+	}{
+		{name: "enabled", enableTunnel: true},
+		{name: "disabled", enableTunnel: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var tunnelDials atomic.Int32
+				relay := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == httprelay.TunnelPath {
+						tunnelDials.Add(1)
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}))
+				// Client sets the URL of the server.
+				relayClient := relay.Client()
+				cfg := DefaultClientConfig()
+				cfg.EnableTunnel = tc.enableTunnel
+				cfg.NumPendingRequests = 0
+				cfg.RelayScheme = "http"
+				cfg.RelayAddress = strings.TrimPrefix(relay.URL, "http://")
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					NewClient(cfg).StartWithClients(ctx, relayClient, &http.Client{})
+				}()
+				synctest.Wait()
+				cancel()
+				<-done
+
+				if got := tunnelDials.Load() > 0; got != tc.enableTunnel {
+					t.Errorf("StartWithClients(EnableTunnel=%v) dialed tunnel = %v (count=%d), want %v",
+						tc.enableTunnel, got, tunnelDials.Load(), tc.enableTunnel)
+				}
+			})
+		})
 	}
 }
