@@ -295,6 +295,13 @@ func TestOwnTunnelRequestIsRefused(t *testing.T) {
 			wantResp:   refusedResp,
 		},
 		{
+			name:       "own_tunnel_request_with_lowercase_header_name",
+			url:        "http://invalid/server/ws",
+			headerName: strings.ToLower(serverNameHeader),
+			serverName: "foo",
+			wantResp:   refusedResp,
+		},
+		{
 			name:                "other_server_name",
 			url:                 "http://invalid/server/ws",
 			headerName:          serverNameHeader,
