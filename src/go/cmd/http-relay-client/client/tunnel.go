@@ -141,9 +141,11 @@ func rotateDelay(maxAge time.Duration) time.Duration {
 	return maxAge/10*7 + rand.N(maxAge/10+1)
 }
 
-// run keeps the tunnel open until ctx is done, proactively rotating to a fresh
-// tunnel before the server's max-age limit so in-flight requests finish on the
-// old tunnel until its max age expires.
+// run connects to the relay server and serves tunnel requests in a loop until
+// ctx is done. It opens a new tunnel before the server's max age closes the
+// current one, which keeps serving its open requests until then. If a tunnel
+// closes early, run reconnects immediately if it stayed open for at least
+// tunnelResetBackoffAfter, and backs off exponentially otherwise.
 func (c *tunnelClient) run(ctx context.Context) {
 	reconnectBackoff := backoff.NewExponentialBackOff(
 		backoff.WithInitialInterval(tunnelMinReconnectDelay),

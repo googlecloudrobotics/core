@@ -245,7 +245,7 @@ func (c *Client) Start(ctx context.Context) {
 			os.Exit(1)
 		}
 
-		h2transport := http.DefaultTransport.(*http.Transport).Clone()
+		h2transport := baseTransport.Clone()
 		h2transport.MaxIdleConns = c.config.MaxIdleConnsPerHost
 		h2transport.MaxIdleConnsPerHost = c.config.MaxIdleConnsPerHost
 		h2transport.TLSClientConfig = tlsConfig
@@ -260,7 +260,7 @@ func (c *Client) Start(ctx context.Context) {
 
 		transport = h2transport
 	} else {
-		h1transport := http.DefaultTransport.(*http.Transport).Clone()
+		h1transport := baseTransport.Clone()
 		h1transport.MaxIdleConns = c.config.MaxIdleConnsPerHost
 		h1transport.MaxIdleConnsPerHost = c.config.MaxIdleConnsPerHost
 		h1transport.TLSClientConfig = tlsConfig
@@ -692,7 +692,7 @@ func (c *Client) isOwnTunnelRequest(req *pb.HttpRequest) bool {
 		return false
 	}
 	for _, h := range req.GetHeader() {
-		if h.GetName() == serverNameHeader && h.GetValue() == c.config.ServerName {
+		if strings.EqualFold(h.GetName(), serverNameHeader) && h.GetValue() == c.config.ServerName {
 			return true
 		}
 	}
