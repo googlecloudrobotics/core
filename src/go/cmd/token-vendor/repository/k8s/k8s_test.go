@@ -441,3 +441,359 @@ func TestMigrateConfigMapsFromLegacyNamespace(t *testing.T) {
 		t.Fatalf("expected unrelated ConfigMap kube-root-ca.crt to remain in app-token-vendor: %v", err)
 	}
 }
+
+func TestPublishKeyWithServiceAccountOptions(t *testing.T) {
+	ctx := t.Context()
+	cs := fake.NewSimpleClientset()
+	kcl, err := NewK8sRepository(ctx, cs, crfake.NewSimpleClientset(), "default", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "robot-testdevice"
+	if err := kcl.PublishKey(ctx, id, "key1", repository.PublishOptions{
+		KeyOptions: &repository.KeyOptions{
+			ServiceAccount:         "svc@example.com",
+			ServiceAccountDelegate: "del@example.com",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	k, err := kcl.LookupKey(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.PublicKey != "key1" || k.SAName != "svc@example.com" || k.SADelegateName != "del@example.com" {
+		t.Fatalf("LookupKey() = %+v, want PublicKey=key1 SAName=svc@example.com SADelegateName=del@example.com", k)
+	}
+
+	// Add an unrelated annotation and data key to verify in-place updates preserve them.
+	cm, err := cs.CoreV1().ConfigMaps("default").Get(ctx, id, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Annotations["example.com/custom"] = "keep-me"
+	cm.Data["extra"] = "extra-val"
+	if _, err := cs.CoreV1().ConfigMaps("default").Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-publishing with nil KeyOptions preserves existing SA annotations and unrelated fields.
+	if err := kcl.PublishKey(ctx, id, "key2", repository.PublishOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	k, err = kcl.LookupKey(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.PublicKey != "key2" || k.SAName != "svc@example.com" || k.SADelegateName != "del@example.com" {
+		t.Fatalf("after nil-opts update: LookupKey() = %+v, want PublicKey=key2 SAName=svc@example.com SADelegateName=del@example.com", k)
+	}
+	cm, err = cs.CoreV1().ConfigMaps("default").Get(ctx, id, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cm.Annotations["example.com/custom"] != "keep-me" || cm.Data["extra"] != "extra-val" {
+		t.Fatalf("unrelated fields were not preserved: annotations=%v data=%v", cm.Annotations, cm.Data)
+	}
+
+	// Re-publishing with KeyOptions replaces SA annotations (mirroring ConfigureKey).
+	if err := kcl.PublishKey(ctx, id, "key3", repository.PublishOptions{
+		KeyOptions: &repository.KeyOptions{
+			ServiceAccount:         "svc@example.com",
+			ServiceAccountDelegate: "del2@example.com",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	k, err = kcl.LookupKey(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.PublicKey != "key3" || k.SAName != "svc@example.com" || k.SADelegateName != "del2@example.com" {
+		t.Fatalf("after delegate update: LookupKey() = %+v, want PublicKey=key3 SAName=svc@example.com SADelegateName=del2@example.com", k)
+	}
+
+	// Passing KeyOptions with empty ServiceAccountDelegate clears it while keeping ServiceAccount and unrelated annotations.
+	if err := kcl.PublishKey(ctx, id, "key4", repository.PublishOptions{
+		KeyOptions: &repository.KeyOptions{
+			ServiceAccount: "svc@example.com",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	k, err = kcl.LookupKey(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.PublicKey != "key4" || k.SAName != "svc@example.com" || k.SADelegateName != "" {
+		t.Fatalf("after delegate clear: LookupKey() = %+v, want PublicKey=key4 SAName=svc@example.com SADelegateName=\"\"", k)
+	}
+	cm, err = cs.CoreV1().ConfigMaps("default").Get(ctx, id, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := cm.Annotations[serviceAccountDelegateAnnotation]; exists {
+		t.Fatalf("expected %q annotation to be deleted, got %v", serviceAccountDelegateAnnotation, cm.Annotations)
+	}
+	if cm.Annotations["example.com/custom"] != "keep-me" {
+		t.Fatalf("unrelated annotation was not preserved: %v", cm.Annotations)
+	}
+
+	// Passing empty KeyOptions clears both SA annotations.
+	if err := kcl.PublishKey(ctx, id, "key5", repository.PublishOptions{
+		KeyOptions: &repository.KeyOptions{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	k, err = kcl.LookupKey(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.PublicKey != "key5" || k.SAName != "" || k.SADelegateName != "" {
+		t.Fatalf("after clearing all options: LookupKey() = %+v, want empty SAName and SADelegateName", k)
+	}
+}
+
+func TestPublishKeyUpdatePreservesAndSwitchesRobotName(t *testing.T) {
+	ctx := t.Context()
+	cs := fake.NewSimpleClientset()
+	crcs := crfake.NewSimpleClientset(
+		&registryv1alpha1.Robot{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cluster-a",
+				Namespace: "default",
+				UID:       types.UID("cluster-a-uid"),
+			},
+		},
+		&registryv1alpha1.Robot{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cluster-b",
+				Namespace: "default",
+				UID:       types.UID("cluster-b-uid"),
+			},
+		},
+	)
+	kcl, err := NewK8sRepository(ctx, cs, crcs, "default", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const deviceID = "robot-node-9999"
+	if err := kcl.PublishKey(ctx, deviceID, "key1", repository.PublishOptions{RobotName: "cluster-a"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-publishing without RobotName preserves the existing robot-name label and owner reference.
+	if err := kcl.PublishKey(ctx, deviceID, "key2", repository.PublishOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cm, err := cs.CoreV1().ConfigMaps("default").Get(ctx, deviceID, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cm.Labels[robotNameLabel]; got != "cluster-a" {
+		t.Errorf("robot-name label = %q, want %q", got, "cluster-a")
+	}
+	if len(cm.OwnerReferences) != 1 || cm.OwnerReferences[0].UID != "cluster-a-uid" {
+		t.Errorf("OwnerReferences = %+v, want UID=cluster-a-uid", cm.OwnerReferences)
+	}
+
+	// Re-publishing with a new RobotName switches both label and owner reference.
+	if err := kcl.PublishKey(ctx, deviceID, "key3", repository.PublishOptions{RobotName: "cluster-b"}); err != nil {
+		t.Fatal(err)
+	}
+	cm, err = cs.CoreV1().ConfigMaps("default").Get(ctx, deviceID, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cm.Labels[robotNameLabel]; got != "cluster-b" {
+		t.Errorf("robot-name label = %q, want %q", got, "cluster-b")
+	}
+	if len(cm.OwnerReferences) != 1 || cm.OwnerReferences[0].UID != "cluster-b-uid" {
+		t.Errorf("OwnerReferences = %+v, want UID=cluster-b-uid", cm.OwnerReferences)
+	}
+
+	// Re-publishing with a new RobotName that does not exist yet updates the
+	// label and clears the stale owner reference.
+	if err := kcl.PublishKey(ctx, deviceID, "key4", repository.PublishOptions{RobotName: "cluster-pending"}); err != nil {
+		t.Fatal(err)
+	}
+	cm, err = cs.CoreV1().ConfigMaps("default").Get(ctx, deviceID, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cm.Labels[robotNameLabel]; got != "cluster-pending" {
+		t.Errorf("robot-name label = %q, want %q", got, "cluster-pending")
+	}
+	if len(cm.OwnerReferences) != 0 {
+		t.Errorf("OwnerReferences = %+v, want empty", cm.OwnerReferences)
+	}
+}
+
+func TestPublishAndConfigureRejectUnmanagedConfigMap(t *testing.T) {
+	ctx := t.Context()
+	unmanaged := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "kube-root-ca.crt",
+			Namespace:   "default",
+			Annotations: map[string]string{"example.com/keep": "yes"},
+		},
+		Data: map[string]string{"ca.crt": "cert-data"},
+	}
+	otherManaged := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "other-app-config",
+			Namespace: "default",
+			Labels:    map[string]string{managedByLabel: "other-controller"},
+		},
+		Data: map[string]string{"cfg": "value"},
+	}
+	cs := fake.NewSimpleClientset(unmanaged, otherManaged)
+	robot := &registryv1alpha1.Robot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "some-robot",
+			Namespace: "default",
+			UID:       types.UID("some-robot-uid"),
+		},
+	}
+	crcs := crfake.NewSimpleClientset(robot)
+	kcl, err := NewK8sRepository(ctx, cs, crcs, "default", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"kube-root-ca.crt", "other-app-config"} {
+		t.Run("publish_"+name, func(t *testing.T) {
+			err := kcl.PublishKey(ctx, name, "injected-key", repository.PublishOptions{
+				RobotName: "some-robot",
+				KeyOptions: &repository.KeyOptions{
+					ServiceAccount:         "svc@example.com",
+					ServiceAccountDelegate: "del@example.com",
+				},
+			})
+			if !errors.Is(err, repository.ErrConflict) {
+				t.Fatalf("PublishKey(%q) error = %v, want repository.ErrConflict", name, err)
+			}
+			cm, err := cs.CoreV1().ConfigMaps("default").Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := cm.Data[pubKey]; ok {
+				t.Errorf("unmanaged ConfigMap %q was modified with pubKey", name)
+			}
+			if cm.Labels[managedByLabel] == managedByValue {
+				t.Errorf("unmanaged ConfigMap %q was stamped with managed-by=%s", name, managedByValue)
+			}
+			if len(cm.OwnerReferences) != 0 {
+				t.Errorf("unmanaged ConfigMap %q received OwnerReferences: %+v", name, cm.OwnerReferences)
+			}
+			if cm.Annotations[serviceAccountAnnotation] != "" || cm.Annotations[serviceAccountDelegateAnnotation] != "" {
+				t.Errorf("unmanaged ConfigMap %q received SA annotations: %v", name, cm.Annotations)
+			}
+		})
+
+		t.Run("configure_"+name, func(t *testing.T) {
+			err := kcl.ConfigureKey(ctx, name, repository.KeyOptions{
+				ServiceAccount:         "svc@example.com",
+				ServiceAccountDelegate: "del@example.com",
+			})
+			if !errors.Is(err, repository.ErrNotFound) {
+				t.Fatalf("ConfigureKey(%q) error = %v, want repository.ErrNotFound", name, err)
+			}
+			cm, err := cs.CoreV1().ConfigMaps("default").Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cm.Annotations[serviceAccountAnnotation] != "" || cm.Annotations[serviceAccountDelegateAnnotation] != "" {
+				t.Errorf("unmanaged ConfigMap %q was mutated by ConfigureKey: %v", name, cm.Annotations)
+			}
+			if _, err := kcl.LookupKey(ctx, name); !errors.Is(err, repository.ErrNotFound) {
+				t.Errorf("LookupKey(%q) error = %v, want ErrNotFound (informer store should not be polluted)", name, err)
+			}
+		})
+	}
+
+	cm, err := cs.CoreV1().ConfigMaps("default").Get(ctx, "kube-root-ca.crt", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cm.Data["ca.crt"] != "cert-data" || cm.Annotations["example.com/keep"] != "yes" {
+		t.Errorf("kube-root-ca.crt original contents changed: data=%v annotations=%v", cm.Data, cm.Annotations)
+	}
+}
+
+func TestPublishKeyUpdateRefreshesOwnerReferenceWithoutRobotName(t *testing.T) {
+	ctx := t.Context()
+	// Start with an existing managed ConfigMap whose OwnerReference has a stale UID,
+	// and a Robot CR with a new UID.
+	staleCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "robot-foo",
+			Namespace: "default",
+			Labels:    map[string]string{managedByLabel: managedByValue},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: registryv1alpha1.SchemeGroupVersion.String(),
+					Kind:       "Robot",
+					Name:       "foo",
+					UID:        types.UID("old-foo-uid"),
+				},
+			},
+		},
+		Data: map[string]string{pubKey: "key1"},
+	}
+	fooRobot := &registryv1alpha1.Robot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "foo",
+			Namespace: "default",
+			UID:       types.UID("new-foo-uid"),
+		},
+	}
+	clusterRobot := &registryv1alpha1.Robot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-cluster",
+			Namespace: "default",
+			UID:       types.UID("my-cluster-uid"),
+		},
+	}
+	cs := fake.NewSimpleClientset(staleCM)
+	crcs := crfake.NewSimpleClientset(fooRobot, clusterRobot)
+	kcl, err := NewK8sRepository(ctx, cs, crcs, "default", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-publishing robot-foo without RobotName refreshes its stale OwnerReference.
+	if err := kcl.PublishKey(ctx, "robot-foo", "key2", repository.PublishOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cm, err := cs.CoreV1().ConfigMaps("default").Get(ctx, "robot-foo", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cm.OwnerReferences) != 1 || cm.OwnerReferences[0].UID != "new-foo-uid" {
+		t.Fatalf("robot-foo OwnerReferences = %+v, want UID=new-foo-uid", cm.OwnerReferences)
+	}
+
+	// Re-publishing a device with an explicit robot-name label without passing
+	// RobotName preserves the label and owner without issuing a live Robots.Get
+	// for the derived device ID name.
+	if err := kcl.PublishKey(ctx, "robot-node-4242", "key1", repository.PublishOptions{RobotName: "my-cluster"}); err != nil {
+		t.Fatal(err)
+	}
+	crcs.ClearActions()
+	if err := kcl.PublishKey(ctx, "robot-node-4242", "key2", repository.PublishOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if actions := crcs.Actions(); len(actions) != 0 {
+		t.Errorf("unexpected live Robot API actions during cached update: %+v", actions)
+	}
+	cm, err = cs.CoreV1().ConfigMaps("default").Get(ctx, "robot-node-4242", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cm.Labels[robotNameLabel] != "my-cluster" || len(cm.OwnerReferences) != 1 || cm.OwnerReferences[0].UID != "my-cluster-uid" {
+		t.Errorf("robot-node-4242 label=%q OwnerReferences=%+v, want my-cluster / my-cluster-uid", cm.Labels[robotNameLabel], cm.OwnerReferences)
+	}
+}
