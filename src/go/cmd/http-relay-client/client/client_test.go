@@ -20,18 +20,23 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	pb "github.com/googlecloudrobotics/core/src/proto/http-relay"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/googlecloudrobotics/core/src/go/pkg/httprelay"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 )
 
 type mockTransport struct {
@@ -251,6 +256,143 @@ func TestBackendError(t *testing.T) {
 			t.Errorf("Expected 1 request to backend, got %d", backendRequests)
 		}
 	})
+}
+
+func TestOwnTunnelRequestIsRefused(t *testing.T) {
+	refusedResp := &pb.HttpResponse{
+		Id:         proto.String("15"),
+		StatusCode: proto.Int32(http.StatusNotFound),
+		Header: []*pb.HttpHeader{{
+			Name:  proto.String("Content-Type"),
+			Value: proto.String("text/plain"),
+		}},
+		Body: []byte("the relay server has no WebSocket tunnel"),
+		Eof:  proto.Bool(true),
+	}
+	forwardedResp := &pb.HttpResponse{
+		Id:         proto.String("15"),
+		StatusCode: proto.Int32(http.StatusOK),
+		Eof:        proto.Bool(true),
+	}
+	tests := []struct {
+		name       string
+		url        string
+		headerName string
+		serverName string
+		// wantBackendRequests is how many requests reach the backend.
+		wantBackendRequests int
+		wantResp            *pb.HttpResponse
+	}{
+		{
+			name:       "own_tunnel_request",
+			url:        "http://invalid/server/ws",
+			headerName: serverNameHeader,
+			serverName: "foo",
+			wantResp:   refusedResp,
+		},
+		{
+			name:       "own_tunnel_request_with_query",
+			url:        "http://invalid/server/ws?x=1",
+			headerName: serverNameHeader,
+			serverName: "foo",
+			wantResp:   refusedResp,
+		},
+		{
+			name:       "own_tunnel_request_with_lowercase_header_name",
+			url:        "http://invalid/server/ws",
+			headerName: strings.ToLower(serverNameHeader),
+			serverName: "foo",
+			wantResp:   refusedResp,
+		},
+		{
+			name:                "other_server_name",
+			url:                 "http://invalid/server/ws",
+			headerName:          serverNameHeader,
+			serverName:          "bar",
+			wantBackendRequests: 1,
+			wantResp:            forwardedResp,
+		},
+		{
+			name:                "other_header_name",
+			url:                 "http://invalid/server/ws",
+			headerName:          "X-Other-Header",
+			serverName:          "foo",
+			wantBackendRequests: 1,
+			wantResp:            forwardedResp,
+		},
+		{
+			name:                "other_path",
+			url:                 "http://invalid/server/wss",
+			headerName:          serverNameHeader,
+			serverName:          "foo",
+			wantBackendRequests: 1,
+			wantResp:            forwardedResp,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reqPayload, err := proto.Marshal(&pb.HttpRequest{
+					Id:     proto.String("15"),
+					Method: proto.String(http.MethodGet),
+					Url:    proto.String(tc.url),
+					Header: []*pb.HttpHeader{{
+						Name:  proto.String(tc.headerName),
+						Value: proto.String(tc.serverName),
+					}},
+				})
+				if err != nil {
+					t.Fatalf("proto.Marshal() failed: %v", err)
+				}
+
+				var relayRequests int
+				var gotResp *pb.HttpResponse
+				relayClient := &http.Client{Transport: &mockTransport{
+					roundTrip: func(req *http.Request) (*http.Response, error) {
+						relayRequests++
+						if relayRequests == 1 {
+							return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(reqPayload))}, nil
+						}
+						body, err := io.ReadAll(req.Body)
+						if err != nil {
+							t.Errorf("io.ReadAll() of %s %q failed: %v", req.Method, req.URL.Path, err)
+						}
+						resp := &pb.HttpResponse{}
+						if err := proto.Unmarshal(body, resp); err != nil {
+							t.Errorf("proto.Unmarshal() of %s %q failed: %v", req.Method, req.URL.Path, err)
+						}
+						gotResp = resp
+						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+					},
+				}}
+				var backendRequests int
+				backendClient := &http.Client{Transport: &mockTransport{
+					roundTrip: func(req *http.Request) (*http.Response, error) {
+						backendRequests++
+						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+					},
+				}}
+
+				cfg := DefaultClientConfig()
+				cfg.ServerName = "foo"
+				c := NewClient(cfg)
+				if err := c.localProxy(t.Context(), relayClient, backendClient); err != nil {
+					t.Errorf("localProxy(%q, %s=%q) = %v, want nil", tc.url, tc.headerName, tc.serverName, err)
+				}
+				synctest.Wait()
+
+				if backendRequests != tc.wantBackendRequests {
+					t.Errorf("localProxy(%q, %s=%q) sent %d requests to backend, want %d", tc.url, tc.headerName, tc.serverName, backendRequests, tc.wantBackendRequests)
+				}
+				if relayRequests != 2 {
+					t.Fatalf("localProxy(%q, %s=%q) made %d relay requests, want 2", tc.url, tc.headerName, tc.serverName, relayRequests)
+				}
+				if diff := cmp.Diff(tc.wantResp, gotResp, protocmp.Transform(), protocmp.IgnoreFields(&pb.HttpResponse{}, "backend_duration_ms")); diff != "" {
+					t.Errorf("localProxy(%q, %s=%q) posted response mismatch (-want +got):\n%s", tc.url, tc.headerName, tc.serverName, diff)
+				}
+			})
+		})
+	}
 }
 
 func TestServerTimeout(t *testing.T) {
@@ -503,5 +645,51 @@ func TestHandleRequestSpanHierarchy(t *testing.T) {
 	}
 	if gotBytes != int64(len("chunk1-chunk2-chunk3")) {
 		t.Errorf("relay.bytes = %d, want %d", gotBytes, len("chunk1-chunk2-chunk3"))
+	}
+}
+
+func TestClientStartWithClientsEnableTunnel(t *testing.T) {
+	tests := []struct {
+		name         string
+		enableTunnel bool
+	}{
+		{name: "enabled", enableTunnel: true},
+		{name: "disabled", enableTunnel: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var tunnelDials atomic.Int32
+				relay := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == httprelay.TunnelPath {
+						tunnelDials.Add(1)
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}))
+				// Client sets the URL of the server.
+				relayClient := relay.Client()
+				cfg := DefaultClientConfig()
+				cfg.EnableTunnel = tc.enableTunnel
+				cfg.NumPendingRequests = 0
+				cfg.RelayScheme = "http"
+				cfg.RelayAddress = strings.TrimPrefix(relay.URL, "http://")
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					NewClient(cfg).StartWithClients(ctx, relayClient, &http.Client{})
+				}()
+				synctest.Wait()
+				cancel()
+				<-done
+
+				if got := tunnelDials.Load() > 0; got != tc.enableTunnel {
+					t.Errorf("StartWithClients(EnableTunnel=%v) dialed tunnel = %v (count=%d), want %v",
+						tc.enableTunnel, got, tunnelDials.Load(), tc.enableTunnel)
+				}
+			})
+		})
 	}
 }
