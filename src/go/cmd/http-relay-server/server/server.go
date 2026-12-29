@@ -91,6 +91,11 @@ type Config struct {
 	// EnableTunnel lets relay clients connect over a WebSocket yamux tunnel.
 	// Without it they fall back to HTTP polling.
 	EnableTunnel bool
+	// TunnelMaxAge bounds how long a WebSocket tunnel stays open before the
+	// server closes it. The server advertises this limit in the
+	// X-Relay-Tunnel-Max-Age handshake response header so relay clients can
+	// rotate before it expires (<= 0 disables the limit).
+	TunnelMaxAge time.Duration
 	// TunnelWaitTimeout bounds how long user requests wait for a WebSocket
 	// tunnel to appear after a disconnect or during TunnelStartupWaitWindow
 	// (<= 0 disables waiting).

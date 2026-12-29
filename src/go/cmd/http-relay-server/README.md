@@ -128,6 +128,13 @@ the requests that are still open on them. Requests that are open with polling
 fail as well: the relay-client cannot deliver their responses anymore once the
 relay-server has stopped accepting connections.
 
+The relay-server closes each tunnel after `--tunnel_max_age`, which cuts off the
+requests that are still open on it. Relay-clients open the next tunnel after 70
+to 80% of that time, and new requests use it from then on. A request that starts
+just before that gets only the remaining 20 to 30%: 12 to 18 minutes with the
+default of 1h. Increase `--tunnel_max_age` if long requests such as
+`kubectl logs -f` or `kubectl exec` need more time.
+
 Proxies between relay-client and relay-server must allow WebSocket upgrades on
 `/server/ws` and connections that stay open. A proxy that limits the lifetime
 of a connection cuts the tunnel, with the effect described above, each time the
@@ -158,6 +165,7 @@ With `--enable_tunnel`, streaming gRPC (server, client, and interactive bidirect
 - `--enable_tunnel`: Accept WebSocket tunnels from relay clients (default: false). If false, relay clients fall back to polling. See [WebSocket tunnel](#websocket-tunnel).
 - `--tunnel_wait_timeout`: How long requests wait for a WebSocket tunnel after the relay-client lost its tunnel or the relay-server started (default: 10s; `<= 0` disables waiting).
 - `--tunnel_startup_wait_window`: How long after the relay-server started requests wait for relay-clients that have not opened a tunnel yet (default: 30s; `<= 0` disables waiting on startup).
+- `--tunnel_max_age`: Maximum age of a WebSocket tunnel before the server closes it (default: 1h; `<= 0` disables the limit). Advertised on the handshake response so relay clients rotate before it expires.
 
 ## Configuration
 

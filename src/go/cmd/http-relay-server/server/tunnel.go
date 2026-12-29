@@ -46,6 +46,11 @@ const (
 	// response, and what it already sent stays buffered here. yamux's default
 	// of 5 minutes is far too long for that.
 	streamCloseTimeout = 10 * time.Second
+
+	tunnelCloseReasonPeerClosed = "peer_closed"
+	tunnelCloseReasonReplaced   = "replaced"
+	tunnelCloseReasonMaxAge     = "max_age"
+	tunnelCloseReasonShutdown   = "shutdown"
 )
 
 type proxyTargetContextKey struct{}
@@ -66,7 +71,8 @@ type proxyTarget struct {
 // New requests for a server name use one session. When a relay client connects
 // with a name that already has a session, the new session takes over and the
 // old one is left open: it finishes the requests that are open on it, and ends
-// when its relay client closes it or stops answering the yamux keepalives.
+// when its relay client closes it or stops answering the yamux keepalives, or
+// when it reaches maxAge.
 //
 // When the server shuts down, startDrain is called first so /server/ws returns
 // 503 while open tunnels keep serving. Then the HTTP server's BaseContext is
@@ -82,6 +88,9 @@ type tunnelServer struct {
 	// startupUntil ends the post-start window in which requests wait even for
 	// servers that have not connected yet.
 	startupUntil time.Time
+	// maxAge bounds how long a single tunnel session stays open before the
+	// server closes it (<= 0 disables the limit).
+	maxAge time.Duration
 
 	// draining is closed when the server starts to shut down. /server/ws
 	// refuses new tunnels and wait queues stop waiting from then on.
@@ -110,6 +119,7 @@ func newTunnelServer(conf Config) *tunnelServer {
 	s := &tunnelServer{
 		waitTimeout:    conf.TunnelWaitTimeout,
 		startupUntil:   time.Now().Add(conf.TunnelStartupWaitWindow),
+		maxAge:         conf.TunnelMaxAge,
 		draining:       make(chan struct{}),
 		sessions:       make(map[string]*yamux.Session),
 		disconnectedAt: make(map[string]time.Time),
@@ -218,6 +228,9 @@ func (s *tunnelServer) serveTunnel(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.maxAge > 0 {
+		rw.Header().Set(httprelay.TunnelMaxAgeHeader, s.maxAge.String())
+	}
 	ws, err := websocket.Accept(rw, r, nil)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to accept relay WebSocket", slog.String("ServerName", server), ilog.Err(err))
@@ -244,15 +257,28 @@ func (s *tunnelServer) serveTunnel(rw http.ResponseWriter, r *http.Request) {
 	s.registerSession(server, sess)
 	slog.InfoContext(ctx, "Relay client connected over WebSocket", slog.String("ServerName", server))
 
+	var maxAgeC <-chan time.Time
+	if s.maxAge > 0 {
+		maxAgeC = time.After(s.maxAge)
+	}
+
+	var closeReason string
 	select {
 	case <-sess.CloseChan():
+		closeReason = tunnelCloseReasonPeerClosed
 	case <-ctx.Done():
+		closeReason = tunnelCloseReasonShutdown
+	case <-maxAgeC:
+		closeReason = tunnelCloseReasonMaxAge
+	}
+	if s.unregisterSession(server, sess) && closeReason != tunnelCloseReasonShutdown {
+		closeReason = tunnelCloseReasonReplaced
 	}
 	if err := sess.Close(); err != nil {
 		slog.WarnContext(ctx, "Session close error", slog.String("ServerName", server), ilog.Err(err))
 	}
-	s.unregisterSession(server, sess)
-	slog.InfoContext(ctx, "Relay client WebSocket tunnel closed", slog.String("ServerName", server))
+	slog.InfoContext(ctx, "Relay client WebSocket tunnel closed",
+		slog.String("ServerName", server), slog.String("Reason", closeReason))
 }
 
 // registerSession makes sess the session that new requests for server use. A
@@ -267,15 +293,18 @@ func (s *tunnelServer) registerSession(server string, sess *yamux.Session) {
 }
 
 // unregisterSession removes sess as the session of server, unless a newer
-// session has replaced it. Requests for server then wait for a new tunnel or
-// use polling, even if an older session is still open.
-func (s *tunnelServer) unregisterSession(server string, sess *yamux.Session) {
+// session has replaced it. It reports whether a newer session is active for
+// server. Requests for server then wait for a new tunnel or use polling, even
+// if an older session is still open.
+func (s *tunnelServer) unregisterSession(server string, sess *yamux.Session) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sessions[server] == sess {
 		delete(s.sessions, server)
 		s.disconnectedAt[server] = time.Now()
+		return false
 	}
+	return s.sessions[server] != nil
 }
 
 // reapDisconnected forgets servers whose requests no longer wait for a tunnel.
