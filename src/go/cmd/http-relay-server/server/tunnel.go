@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -75,27 +76,44 @@ type tunnelServer struct {
 	// proxy sends a request over the session that is in its context.
 	proxy http.Handler
 
+	// waitTimeout bounds how long a caller request waits for a relay client
+	// tunnel to appear again after a disconnect or during the startup window.
+	waitTimeout time.Duration
+	// startupUntil ends the post-start window in which requests wait even for
+	// servers that have not connected yet.
+	startupUntil time.Time
+
 	// draining is closed when the server starts to shut down. /server/ws
-	// refuses new tunnels from then on.
+	// refuses new tunnels and wait queues stop waiting from then on.
 	draining chan struct{}
 	// tunnels counts the serveTunnel calls that were let in. wait waits for
 	// them, because http.Server.Shutdown does not wait for the connections
 	// that were hijacked for a WebSocket.
 	tunnels sync.WaitGroup
 
-	// mu protects sessions. It is also held to close draining and to add to
-	// tunnels, so that no Add can follow the Wait in wait.
+	// mu protects the fields below. It is also held to close draining and to
+	// add to tunnels, so that no Add can follow the Wait in wait.
 	mu sync.Mutex
 	// sessions holds, by server name, the session that new requests use. When
 	// a server name has several sessions, it is the one that connected last.
 	sessions map[string]*yamux.Session
+	// disconnectedAt holds when a server lost its tunnel. Requests wait for it
+	// to reconnect until waitTimeout after that, and then use polling.
+	disconnectedAt map[string]time.Time
+	// sessionAdded is closed and replaced under mu whenever registerSession
+	// adds a session, waking parked waiters to re-check sessions.
+	sessionAdded chan struct{}
 }
 
-// newTunnelServer returns a tunnelServer.
-func newTunnelServer() *tunnelServer {
+// newTunnelServer returns a tunnelServer configured from conf.
+func newTunnelServer(conf Config) *tunnelServer {
 	s := &tunnelServer{
-		draining: make(chan struct{}),
-		sessions: make(map[string]*yamux.Session),
+		waitTimeout:    conf.TunnelWaitTimeout,
+		startupUntil:   time.Now().Add(conf.TunnelStartupWaitWindow),
+		draining:       make(chan struct{}),
+		sessions:       make(map[string]*yamux.Session),
+		disconnectedAt: make(map[string]time.Time),
+		sessionAdded:   make(chan struct{}),
 	}
 	h2Protocols := new(http.Protocols)
 	h2Protocols.SetUnencryptedHTTP2(true)
@@ -243,17 +261,30 @@ func (s *tunnelServer) registerSession(server string, sess *yamux.Session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sessions[server] = sess
+	delete(s.disconnectedAt, server)
+	close(s.sessionAdded)
+	s.sessionAdded = make(chan struct{})
 }
 
 // unregisterSession removes sess as the session of server, unless a newer
-// session has replaced it. Requests for server then use polling until a relay
-// client opens a tunnel, even if an older session is still open.
+// session has replaced it. Requests for server then wait for a new tunnel or
+// use polling, even if an older session is still open.
 func (s *tunnelServer) unregisterSession(server string, sess *yamux.Session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sessions[server] == sess {
 		delete(s.sessions, server)
+		s.disconnectedAt[server] = time.Now()
 	}
+}
+
+// reapDisconnected forgets servers whose requests no longer wait for a tunnel.
+func (s *tunnelServer) reapDisconnected(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	maps.DeleteFunc(s.disconnectedAt, func(_ string, at time.Time) bool {
+		return now.Sub(at) >= s.waitTimeout
+	})
 }
 
 // session returns the session that new requests for server use, or nil if
@@ -261,11 +292,66 @@ func (s *tunnelServer) unregisterSession(server string, sess *yamux.Session) {
 func (s *tunnelServer) session(server string) *yamux.Session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.sessionLocked(server)
+}
+
+func (s *tunnelServer) sessionLocked(server string) *yamux.Session {
 	sess := s.sessions[server]
 	if sess == nil || sess.IsClosed() {
 		return nil
 	}
 	return sess
+}
+
+var errTunnelDraining = errors.New("relay server is shutting down")
+
+// waitForSession returns a live session for server. If there is none, it blocks
+// until one is added, for at most as long as maxWaitLocked allows. It returns
+// (nil, nil) when the request should use polling, and an error when ctx is
+// cancelled or the server starts to drain during the wait.
+func (s *tunnelServer) waitForSession(ctx context.Context, server string) (*yamux.Session, error) {
+	var timeout <-chan time.Time
+	for {
+		sess, sessionAdded, maxWait := s.lookupSession(server)
+		if sess != nil || maxWait <= 0 {
+			return sess, nil
+		}
+		if timeout == nil {
+			timeout = time.After(maxWait)
+		}
+		select {
+		case <-sessionAdded:
+		case <-timeout:
+			return nil, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.draining:
+			return nil, errTunnelDraining
+		}
+	}
+}
+
+// lookupSession returns the live session of server without blocking. If there is
+// none, it returns the channel that is closed when a session is added and how
+// long the request may wait for that.
+func (s *tunnelServer) lookupSession(server string) (*yamux.Session, <-chan struct{}, time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sess := s.sessionLocked(server); sess != nil {
+		return sess, nil, 0
+	}
+	return nil, s.sessionAdded, s.maxWaitLocked(server)
+}
+
+// maxWaitLocked returns how long a request for server, which has no live
+// session, may wait for one: waitTimeout during the startup window, and
+// otherwise until waitTimeout after the server lost its tunnel.
+func (s *tunnelServer) maxWaitLocked(server string) time.Duration {
+	_, closing := s.sessions[server] // closed, but not unregistered yet
+	if closing || time.Now().Before(s.startupUntil) {
+		return s.waitTimeout
+	}
+	return time.Until(s.disconnectedAt[server].Add(s.waitTimeout))
 }
 
 // dialStream is the [http.Transport.DialContext] of the proxy. Instead of
