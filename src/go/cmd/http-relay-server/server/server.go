@@ -725,7 +725,7 @@ func (s *Server) StartReaper(ctx context.Context) {
 		case t := <-ticker.C:
 			s.b.ReapInactiveRequests(t.Add(-1 * s.conf.InactiveRequestTimeout))
 			// Reap backends that have been inactive for InactiveBackendTimeout.
-			s.b.ReapInactiveBackends(t.Add(-s.conf.InactiveBackendTimeout))
+			s.b.ReapInactiveBackends(t.Add(-1 * s.conf.InactiveBackendTimeout))
 			s.tunnel.reapDisconnected(t)
 		}
 	}
