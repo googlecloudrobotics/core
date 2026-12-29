@@ -55,7 +55,8 @@ var (
 		"Timeout for inactive backends. Backends (robots) that have not shown any activity for this duration will be cleaned up along with their metrics.")
 	pprofPort     = flag.Int("pprof_port", 0, "If non-zero, serves pprof endpoints on this port.")
 	shutdownDelay = flag.Duration("shutdown_delay", 2*time.Second,
-		"How long to keep accepting HTTP requests after SIGTERM, so that load balancers can stop sending new ones.")
+		"How long to keep accepting HTTP requests after SIGTERM, so that load balancers can stop sending new ones. With --enable_tunnel, /server/ws returns 503 meanwhile.")
+	enableTunnel = flag.Bool("enable_tunnel", false, "Accept WebSocket yamux tunnels from relay clients. If false, relay clients fall back to HTTP polling.")
 )
 
 func main() {
@@ -93,6 +94,7 @@ func main() {
 		InactiveRequestTimeout: *inactiveRequestTimeout,
 		InactiveBackendTimeout: *inactiveBackendTimeout,
 		ShutdownDelay:          *shutdownDelay,
+		EnableTunnel:           *enableTunnel,
 	})
 	server.Start(ctx)
 }
