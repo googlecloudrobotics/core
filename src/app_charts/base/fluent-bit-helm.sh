@@ -16,7 +16,7 @@ OUTPUT="${DIR}/robot/fluent-bit.yaml"
 
 # Updated by Renovate (see .github/ci/renovate-config.js). To update manually, run:
 #   src/app_charts/base/fluent-bit-helm.sh <version>
-TEMPLATE_VERSION="0.48.9"
+TEMPLATE_VERSION="0.59.1"
 
 version="${TEMPLATE_VERSION}"
 update_script="false"
