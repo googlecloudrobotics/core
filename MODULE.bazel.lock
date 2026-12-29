@@ -725,6 +725,11 @@
           "version": "v4.3.0"
         },
         {
+          "importpath": "github.com/coder/websocket",
+          "sha256": "e99008dd0bae685399bc916f456195c69595d8fdf937fd7932a6d89aaac2bfe9",
+          "version": "v1.8.16"
+        },
+        {
           "importpath": "github.com/envoyproxy/go-control-plane/envoy",
           "sha256": "3120b6fee81a1bf1a5aa13e632387a41fd3645ba43aa4daee02a079f4262212c",
           "version": "v1.40.0"
@@ -763,6 +768,11 @@
           "importpath": "github.com/googlecloudrobotics/ilog",
           "sha256": "778b6c38181eda37d48f6c56a917484ee60acad736e5d54c549f4de8133c93eb",
           "version": "v0.0.0-20240112131211-2efd642f756e"
+        },
+        {
+          "importpath": "github.com/hashicorp/yamux",
+          "sha256": "31a9f29ca536613f168950c06ce5044e36c7d965c3bb57a37a91c63268ec4eaa",
+          "version": "v0.1.2"
         },
         {
           "importpath": "github.com/motemen/go-loghttp",
