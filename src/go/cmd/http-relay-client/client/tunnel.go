@@ -131,14 +131,16 @@ func newTunnelClient(cfg ClientConfig, remote *http.Client, localTransport http.
 	}
 }
 
-// run keeps the tunnel open until ctx is done.
+// run connects to the relay server and serves tunnel requests in a loop until
+// ctx is done. It reconnects immediately if a tunnel stayed open for at least
+// tunnelResetBackoffAfter, and backs off exponentially otherwise.
 func (c *tunnelClient) run(ctx context.Context) {
 	reconnectBackoff := backoff.NewExponentialBackOff(
 		backoff.WithInitialInterval(tunnelMinReconnectDelay),
 		backoff.WithMaxInterval(tunnelMaxReconnectDelay),
 		backoff.WithMaxElapsedTime(0),
 	)
-	var warned bool
+	var warned string // last failure message logged at Warn
 	for ctx.Err() == nil {
 		sess, err := c.connect(ctx)
 		if err != nil {
@@ -149,50 +151,43 @@ func (c *tunnelClient) run(ctx context.Context) {
 
 			// A 404 means tunneling is disabled via flag or the relay server predates tunnel
 			// support, so log it at debug without suppressing a later warning.
-			// Other failures warn only once until a tunnel connects.
+			// Other failures warn only once per message until a tunnel connects.
+			msg := "No WebSocket tunnel to relay server"
 			level := slog.LevelDebug
-			if !errors.Is(err, errTunnelNotFound) && !warned {
-				level = slog.LevelWarn
-				warned = true
+			if !errors.Is(err, errTunnelNotFound) && msg != warned {
+				level, warned = slog.LevelWarn, msg
 			}
-			if c.config.NumPendingRequests > 0 {
-				slog.Log(ctx, level, "No WebSocket tunnel to relay server, requests use polling",
-					slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
-			} else {
-				slog.Log(ctx, level, "No WebSocket tunnel to relay server",
-					slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
-			}
-
-			select {
-			case <-ctx.Done():
-			case <-time.After(delay):
-			}
+			slog.Log(ctx, level, msg, slog.String("ServerName", c.config.ServerName),
+				slog.Bool("Polling", c.config.NumPendingRequests > 0), slog.Duration("RetryIn", delay), ilog.Err(err))
+			sleep(ctx, delay)
 			continue
 		}
 
 		slog.InfoContext(ctx, "Connected to relay server over WebSocket", slog.String("ServerName", c.config.ServerName))
-		warned = false
+		warned = ""
 		connectedAt := time.Now()
 		err = c.serve(ctx, sess)
 		if ctx.Err() != nil {
 			return
 		}
 
+		var delay time.Duration
 		if time.Since(connectedAt) >= tunnelResetBackoffAfter {
 			reconnectBackoff.Reset()
-			slog.WarnContext(ctx, "WebSocket tunnel closed, reconnecting immediately",
-				slog.String("ServerName", c.config.ServerName), ilog.Err(err))
-			continue
+		} else {
+			delay = reconnectBackoff.NextBackOff()
 		}
-
-		delay := reconnectBackoff.NextBackOff()
-		slog.WarnContext(ctx, "WebSocket tunnel closed shortly after connecting, backing off",
+		slog.WarnContext(ctx, "WebSocket tunnel closed, reconnecting",
 			slog.String("ServerName", c.config.ServerName), slog.Duration("RetryIn", delay), ilog.Err(err))
+		sleep(ctx, delay)
+	}
+}
 
-		select {
-		case <-ctx.Done():
-		case <-time.After(delay):
-		}
+// sleep waits for d or until ctx is done.
+func sleep(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
 	}
 }
 
