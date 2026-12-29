@@ -146,29 +146,55 @@ function collect_release_blob_rows() {
     set +o xtrace
   fi
 
+  local accept_header="application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
+  local amd64_filter='[(.manifests // [])[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | first // empty'
+
   # Fetch any uncached manifests for this tag in parallel first.
   awk -F'\t' -v tag="${tag}" '$1 == tag {print $2 "\t" $3}' "${cache_dir}/tag_index.tsv" \
     | xargs -P 8 -n 2 bash -c '
         set -euo pipefail
         base_url="$1"
         cache_dir="$2"
-        image="${3:-}"
-        manifest_digest="${4:-}"
+        accept_header="$3"
+        amd64_filter="$4"
+        image="${5:-}"
+        manifest_digest="${6:-}"
         if [[ -z "${image}" || -z "${manifest_digest}" ]]; then
           exit 0
         fi
         manifest_file="${cache_dir}/manifests/${manifest_digest//:/_}.json"
         if [[ ! -s "${manifest_file}" ]]; then
           curl --fail-with-body -sS -4 \
-            -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+            -H "Accept: ${accept_header}" \
             "${base_url}/${image}/manifests/${manifest_digest}" > "${manifest_file}.tmp"
           mv "${manifest_file}.tmp" "${manifest_file}"
         fi
-      ' _ "${base_url}" "${cache_dir}"
+        # Resolve multi-arch indexes to linux/amd64 to match the existing
+        # single-manifest-per-image BigQuery schema (no architecture column).
+        child_digest="$(jq -r "${amd64_filter}" "${manifest_file}")"
+        if [[ -n "${child_digest}" ]]; then
+          child_file="${cache_dir}/manifests/${child_digest//:/_}.json"
+          if [[ ! -s "${child_file}" ]]; then
+            curl --fail-with-body -sS -4 \
+              -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+              "${base_url}/${image}/manifests/${child_digest}" > "${child_file}.tmp"
+            mv "${child_file}.tmp" "${child_file}"
+          fi
+        fi
+      ' _ "${base_url}" "${cache_dir}" "${accept_header}" "${amd64_filter}"
 
-  local image manifest_digest manifest_file
+  local image manifest_digest manifest_file child_digest
   while IFS=$'\t' read -r image manifest_digest; do
     manifest_file="${cache_dir}/manifests/${manifest_digest//:/_}.json"
+    if jq -e 'has("manifests")' "${manifest_file}" >/dev/null; then
+      child_digest="$(jq -r "${amd64_filter}" "${manifest_file}")"
+      if [[ -z "${child_digest}" ]]; then
+        echo >&2 "Warning: No linux/amd64 manifest in index ${image}@${manifest_digest}; skipping"
+        continue
+      fi
+      manifest_digest="${child_digest}"
+      manifest_file="${cache_dir}/manifests/${manifest_digest//:/_}.json"
+    fi
     jq -c \
       --arg tag "${tag}" \
       --arg release_time "${release_time}" \
