@@ -62,6 +62,11 @@ spec:
             port: 9090
           periodSeconds: 5
           failureThreshold: 2
+        # Keep serving gRPC checks while endpoints drain before SIGTERM calls GracefulStop.
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 10
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
