@@ -16,7 +16,9 @@ package api
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"time"
 
@@ -29,6 +31,8 @@ const (
 	httpTimeoutRead    = 10 * time.Second
 	httpTimeoutWrite   = 10 * time.Second
 	httpTimeoutHandler = 10 * time.Second
+	// SIGTERM arrives after a 10s preStop; 12s drain + 5s trace flush stay under the 30s grace period.
+	ShutdownTimeout = 12 * time.Second
 )
 
 type constHandler []byte
@@ -47,10 +51,19 @@ func Register() error {
 	return nil
 }
 
-// Setup and serve. Never returns. Handlers need to be registered before.
-func SetupAndServe(addr string) error {
-	handler := otelhttp.NewHandler(
-		http.TimeoutHandler(LoggingMiddleware(http.DefaultServeMux), httpTimeoutHandler, "handler timeout"),
+// SetupAndServe serves the default HTTP mux until ctx is canceled, then drains
+// in-flight requests up to ShutdownTimeout. Register handlers before calling.
+func SetupAndServe(ctx context.Context, addr string) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return serve(ctx, ln, http.DefaultServeMux, ShutdownTimeout)
+}
+
+func serve(ctx context.Context, ln net.Listener, handler http.Handler, shutdownTimeout time.Duration) error {
+	wrapped := otelhttp.NewHandler(
+		http.TimeoutHandler(LoggingMiddleware(handler), httpTimeoutHandler, "handler timeout"),
 		"",
 		otelhttp.WithPropagators(telemetry.HTTPPropagator),
 		otelhttp.WithFilter(telemetry.IgnoreHealthAndMetrics),
@@ -59,13 +72,37 @@ func SetupAndServe(addr string) error {
 		}),
 	)
 	srv := &http.Server{
-		Addr:         addr,
 		ReadTimeout:  httpTimeoutRead,
 		WriteTimeout: httpTimeoutWrite,
-		Handler:      handler,
+		Handler:      wrapped,
 	}
-	slog.Info("API listening", slog.String("Address", addr))
-	return srv.ListenAndServe()
+	slog.Info("API listening", slog.String("Address", ln.Addr().String()))
+
+	serveErr := make(chan error, 1)
+	go func() {
+		err := srv.Serve(ln)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+		}
+		close(serveErr)
+	}()
+
+	select {
+	case err := <-serveErr:
+		return err
+	case <-ctx.Done():
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	shutdownErr := srv.Shutdown(shutdownCtx)
+	if shutdownErr != nil {
+		shutdownErr = errors.Join(shutdownErr, srv.Close())
+	}
+	if err := <-serveErr; err != nil {
+		return err
+	}
+	return shutdownErr
 }
 
 func LoggingMiddleware(handler http.Handler) http.Handler {
