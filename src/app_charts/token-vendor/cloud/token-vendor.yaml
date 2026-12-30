@@ -3,7 +3,12 @@ kind: Deployment
 metadata:
   name: token-vendor
 spec:
+  {{- if eq .Values.deploy_environment "GCP-testing" }}
+  # IN_MEMORY stores keys per process, so keep a single replica.
   replicas: 1
+  {{- else }}
+  replicas: 2
+  {{- end }}
   selector:
     matchLabels:
       app: token-vendor
