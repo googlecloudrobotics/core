@@ -69,6 +69,15 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app: token-vendor
+              topologyKey: kubernetes.io/hostname
       tolerations:
         - key: "workload-identity"
           operator: "Equal"
