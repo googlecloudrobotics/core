@@ -27,6 +27,7 @@ import (
 	"path"
 	"strings"
 	"syscall"
+	"time"
 
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -121,12 +122,10 @@ func main() {
 	slog.SetDefault(slog.New(logHandler))
 
 	// init components
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
+	shutdownTracer := func(context.Context) error { return nil }
 	if *project != "" && *traceProbability > 0 {
 		tp, err := telemetry.SetupCloudTracing(
-			ctx,
+			context.Background(),
 			*project,
 			"token-vendor",
 			*traceProbability,
@@ -135,11 +134,12 @@ func main() {
 			slog.Error("Failed to setup Cloud Tracing", slog.String("Project", *project), ilog.Err(err))
 			os.Exit(1)
 		}
-		go func() {
-			<-ctx.Done()
-			tp.Shutdown(context.Background())
-		}()
+		shutdownTracer = tp.Shutdown
 	}
+
+	// Keep informers and client dependencies alive until both servers finish draining.
+	ctx, cancelDeps := context.WithCancel(context.Background())
+	defer cancelDeps()
 
 	var rep repository.PubKeyRepository
 	var err error
@@ -224,22 +224,54 @@ func main() {
 	)
 	authv3.RegisterAuthorizationServer(grpcServer, apiv1.NewExtAuthzServer(tv))
 
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	addr := fmt.Sprintf("%s:%d", *bind, *port)
+	serveErr := serveAndDrain(sigCtx, grpcServer, grpcListener, func(ctx context.Context) error {
+		return api.SetupAndServe(ctx, addr)
+	})
+
+	cancelDeps()
+	const traceShutdownTimeout = 5 * time.Second
+	traceCtx, cancelTrace := context.WithTimeout(context.Background(), traceShutdownTimeout)
+	if err := shutdownTracer(traceCtx); err != nil {
+		slog.Error("Failed to shut down Cloud Tracing", ilog.Err(err))
+	}
+	cancelTrace()
+	if serveErr != nil {
+		slog.Error("Server failed", slog.String("IP", addr), ilog.Err(serveErr))
+		os.Exit(1)
+	}
+}
+
+func serveAndDrain(ctx context.Context, grpcServer *grpc.Server, grpcListener net.Listener, serveHTTP func(context.Context) error) error {
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	grpcDone := make(chan error, 1)
 	go func() {
-		<-ctx.Done()
+		slog.Info("gRPC ext_authz listening", slog.String("Address", grpcListener.Addr().String()))
+		err := grpcServer.Serve(grpcListener)
+		if err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			slog.Error("gRPC server failed", ilog.Err(err))
+			cancelRun()
+			grpcDone <- err
+		}
+		close(grpcDone)
+	}()
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		<-runCtx.Done()
+		timer := time.AfterFunc(api.ShutdownTimeout, grpcServer.Stop)
+		defer timer.Stop()
 		grpcServer.GracefulStop()
 	}()
 
-	go func() {
-		slog.Info("gRPC ext_authz listening", slog.String("Address", grpcAddr))
-		if err := grpcServer.Serve(grpcListener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			slog.Error("gRPC server failed", ilog.Err(err))
-		}
-	}()
-
-	// serve API
-	addr := fmt.Sprintf("%s:%d", *bind, *port)
-	if err := api.SetupAndServe(addr); err != nil {
-		slog.Error("Failed to listen", slog.String("IP", addr), ilog.Err(err))
-		os.Exit(1)
-	}
+	httpErr := serveHTTP(runCtx)
+	cancelRun()
+	<-stopDone
+	return errors.Join(httpErr, <-grpcDone)
 }
