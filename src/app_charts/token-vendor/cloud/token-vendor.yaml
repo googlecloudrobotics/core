@@ -77,3 +77,15 @@ spec:
       nodeSelector:
         iam.gke.io/gke-metadata-server-enabled: "true"
       serviceAccountName: token-vendor
+{{- if ne .Values.deploy_environment "GCP-testing" }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: token-vendor
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: token-vendor
+{{- end }}
