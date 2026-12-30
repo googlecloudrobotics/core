@@ -3,7 +3,12 @@ kind: Deployment
 metadata:
   name: token-vendor
 spec:
+  {{- if eq .Values.deploy_environment "GCP-testing" }}
+  # IN_MEMORY stores keys per process, so keep a single replica.
   replicas: 1
+  {{- else }}
+  replicas: 2
+  {{- end }}
   selector:
     matchLabels:
       app: token-vendor
@@ -57,6 +62,11 @@ spec:
             port: 9090
           periodSeconds: 5
           failureThreshold: 2
+        # Keep serving gRPC checks while endpoints drain before SIGTERM calls GracefulStop.
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 10
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -64,6 +74,15 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app: token-vendor
+              topologyKey: kubernetes.io/hostname
       tolerations:
         - key: "workload-identity"
           operator: "Equal"
@@ -72,3 +91,15 @@ spec:
       nodeSelector:
         iam.gke.io/gke-metadata-server-enabled: "true"
       serviceAccountName: token-vendor
+{{- if ne .Values.deploy_environment "GCP-testing" }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: token-vendor
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: token-vendor
+{{- end }}
