@@ -9,21 +9,6 @@ helm_import(
 )
 
 helm_template(
-    name = "prometheus-operator-chart.cloud",
-    chart = ":prometheus-operator-chart",
-    opts = [
-        "--name-template",
-        "prom",
-        # The namespace will later be replaced with the actual one.
-        "--namespace",
-        "HELM-NAMESPACE",
-        "--kube-version",
-        "1.29.0",
-    ],
-    values = ["prometheus-cloud.values.yaml"],
-)
-
-helm_template(
     name = "prometheus-operator-chart.robot",
     chart = ":prometheus-operator-chart",
     opts = [
@@ -40,16 +25,17 @@ helm_template(
 
 app_chart(
     name = "prometheus-cloud",
+    api_version = "v2",
     extra_templates = [
         "//third_party/kube-prometheus-stack:00-crds.yaml",
     ],
     extra_values = ["values-cloud.yaml"],
-    files = [
-        ":prometheus-operator-chart.cloud",
-    ],
     images = {
         "http-relay-server": "//src/go/cmd/http-relay-server:http-relay-server-image",
     },
+    deps = [
+        "//src/app_charts/prometheus:prometheus-operator-chart",
+    ],
 )
 
 app_chart(
@@ -67,9 +53,9 @@ app_chart(
 
 app(
     name = "prometheus",
-    charts = [
-        ":prometheus-cloud",
-        ":prometheus-robot",
-    ],
+    cloud_chart = ":prometheus-cloud",
+    cloud_remote = True,
+    repository = "oci://us-docker.pkg.dev/cloud-robotics-releases/charts",
+    robot_chart = ":prometheus-robot",
     visibility = ["//visibility:public"],
 )

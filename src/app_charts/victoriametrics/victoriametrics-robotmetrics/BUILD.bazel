@@ -31,9 +31,7 @@ app_chart(
 
 app(
     name = "victoriametrics-robotmetrics",
-    charts = [
-        ":victoriametrics-robotmetrics-robot",
-    ],
+    robot_chart = ":victoriametrics-robotmetrics-robot",
     visibility = ["//visibility:public"],
 )
 
