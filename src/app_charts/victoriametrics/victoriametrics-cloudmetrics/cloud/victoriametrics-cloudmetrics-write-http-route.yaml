@@ -1,3 +1,4 @@
+{{- if not (include "victoriametrics-cloudmetrics.isSecondary" .) }}
 {{- $targetService := include "victoriametrics-cloudmetrics.writeTargetService" . -}}
 {{- $targetPort := include "victoriametrics-cloudmetrics.writeTargetPort" . -}}
 {{- $targetPathPrefix := include "victoriametrics-cloudmetrics.writeTargetPathPrefix" . -}}
@@ -83,3 +84,4 @@ spec:
       - name: token-vendor
         namespace: app-token-vendor
         port: 9091
+{{- end }}

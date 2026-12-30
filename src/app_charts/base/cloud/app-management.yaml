@@ -26,6 +26,8 @@ spec:
           registry={{ .Values.registry }},\
           deploy_environment={{ .Values.deploy_environment }},\
           region={{ .Values.region }},\
+          is_primary_region={{ .Values.is_primary_region }},\
+          has_additional_regions={{ .Values.has_additional_regions }},\
           use_tv_verbose={{ .Values.use_tv_verbose }},\
           use_gateway={{ .Values.use_gateway }}"
         - --webhook-port=9876

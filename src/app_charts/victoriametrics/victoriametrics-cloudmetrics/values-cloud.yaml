@@ -108,10 +108,11 @@ vmalert:
     nodeSelector: {}
     tolerations: []
 
-# Where vmagent-vmc remote-writes scraped cloud metrics. Empty (default) means
-# vmagent-central when it is enabled, otherwise vminsert-vmc. To bypass
-# vmagent-central, set it to the vminsert-vmc write URL:
-#   http://vminsert-vmc.<namespace>.svc.cluster.local:8480/insert/0/prometheus/api/v1/write
+# Where vmagent-vmc remote-writes scraped cloud metrics. Empty (default) routes
+# primary regions to intra-cluster vmagent-central (or vminsert-vmc when central
+# is disabled) and secondary regions to the primary cluster over GKE MCS
+# (svc.clusterset.local). Cluster-local .svc.cluster.local overrides are
+# rejected on secondary regions; leave empty in multi-region projects.
 victoriametrics_cloudmetrics_remote_write_url: ""
 
 # Central aggregation vmagent (vmagent-central). Receives all writes (robot
@@ -173,6 +174,12 @@ vmagentCentral:
   serviceAccount:
     annotations: {}
   externalRemoteWrites: []
+
+# Extra Kubernetes manifests rendered on the primary region only (e.g. VMRules
+# or HPAs targeting primary-only workloads).
+extraObjects: []
+# Extra Kubernetes manifests rendered on secondary regions (is_primary_region: false).
+secondaryExtraObjects: []
 
 victoriametrics_cloudmetrics_ingress_auth_url: "http://oauth2-proxy.default.svc.cluster.local/apis/core.token-vendor/v1/token.verify"
 victoriametrics_cloudmetrics_ingress_auth_signin: "https://{{ .Values.domain }}/oauth2/start?rd=$escaped_request_uri"
