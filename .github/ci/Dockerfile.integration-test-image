@@ -1,6 +1,6 @@
 # Image used for integration_test.sh on Cloud Build.
 # Allows access to GKE and to run Bazel commands.
-FROM gcr.io/cloud-builders/kubectl@sha256:a6476e250d958c570d2d00b98997222e66e6da1155b3f13b8122a300c822d665
+FROM gcr.io/cloud-builders/kubectl@sha256:bacdd9afcc16aa6d58e321313f02b75d5a50ac52f56bcbb8b700d81cfa4e9893
 
 # Install Bazelisk
 RUN \
